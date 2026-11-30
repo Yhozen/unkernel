@@ -292,32 +292,43 @@ export function start(): void {
 	/** Worker mode: the worker's latest snapshot of the data disk (spec 0), if it was built. */
 	const workerData = (): DiskState | undefined => (vm instanceof WorkerKernel ? vm.disks.find((d) => d.index === 0 && d.kind === "data") : undefined);
 	/** Where a disk is kept, as the status line says it: "IndexedDB kwdisk:kwdata-v1" or "OPFS kwdisk/kwdata-v1". */
-	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : backend === "turso" ? `a Turso database (${turso?.remote ? "a replica of Turso Cloud" : "local only"})` : `IndexedDB ${store ?? ""}`);
+	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : backend === "turso" ? `a SQLite file in OPFS (${turso?.remote ? `synced to ${turso.label}` : "local only"})` : `IndexedDB ${store ?? ""}`);
 	/** The Turso worker (?datastore=turso, src/turso/): the data disk's database and its sync. */
-	let turso: (TursoWorker & { remote: string | null }) | null = null;
+	let turso: (TursoWorker & { remote: string | null; cloud: "turso" | "r2" | "none"; label: string | null; machine: string }) | null = null;
 	const tursoState: Record<string, any> = {};
 	const ago = (t: number) => { const s = Math.round((Date.now() - t) / 1000); return s < 2 ? "just now" : s < 120 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
 	const tursoLine = () => {
-		if (tursoState.error) return `Turso: ${tursoState.error}`;
-		if (!turso?.remote) return "Saved in a Turso database in this browser (not synced: no Turso Cloud database on the server)";
+		if (tursoState.leaseLost) return `This machine is running on another device now: changes here are not saved to ${turso?.label}. Reload to continue from there`;
+		if (tursoState.error) return `${turso?.label ?? "State"}: ${tursoState.error}`;
+		if (!turso?.remote) return "Saved in a SQLite file in this browser (not synced: no cloud on the server)";
 		const q = tursoState.queuedBlocks ? `, ${tursoState.queuedBlocks} blocks to write` : "";
-		return tursoState.lastPush ? `Synced to Turso Cloud ${ago(tursoState.lastPush)}${q}` : `Saved in this browser, syncing to Turso Cloud${q}`;
+		const m = turso.cloud === "r2" ? ` (machine ${turso.machine})` : "";
+		return tursoState.lastPush ? `Synced to ${turso.label}${m} ${ago(tursoState.lastPush)}${q}` : `Saved in this browser, syncing to ${turso.label}${m}${q}`;
 	};
-	const tursoDetail = () => `${tursoState.commits ?? 0} commits (${fmtSize(tursoState.committedBytes ?? 0)}), ${tursoState.pushes ?? 0} pushes (the last in ${tursoState.pushMs ?? 0} ms), written and pushed by the Turso worker, off the desktop's threads`;
+	const tursoDetail = () => `${tursoState.commits ?? 0} commits (${fmtSize(tursoState.committedBytes ?? 0)}), ${tursoState.pushes ?? 0} pushes (the last in ${tursoState.pushMs ?? 0} ms, ${fmtSize(tursoState.pushBytes ?? 0)} sent in all), written and pushed by the state worker, off the desktop's threads`;
 	async function startTurso(): Promise<string> {
-		const probe = await fetch("/_turso/.config").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { host?: string } | null;
-		const remote = probe?.host ? `${location.origin}/_turso` : null;
-		const t = startTursoWorker({ remote });
-		turso = Object.assign(t, { remote });
+		// which clouds the server offers (/_cloud/.config), and the one this load uses: ?cloud=turso|r2|none, else R2, else Turso
+		const probe = await fetch("/_cloud/.config").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { turso?: { host: string } | null; r2?: boolean } | null;
+		const q = new URLSearchParams(location.search), want = q.get("cloud");
+		const machine = /^[A-Za-z0-9_-]{1,64}$/.test(q.get("machine") ?? "") ? q.get("machine")! : "default";
+		const has = { r2: !!probe?.r2, turso: !!probe?.turso, none: true } as const;
+		const cloud: "turso" | "r2" | "none" = want === "turso" || want === "r2" || want === "none" ? (has[want] ? want : "none") : has.r2 ? "r2" : has.turso ? "turso" : "none";
+		if (want && want !== cloud) ui.toast(`No ${want} on this server: the state stays in this browser`);
+		const remote = cloud === "r2" ? `${location.origin}/_r2` : cloud === "turso" ? `${location.origin}/_turso` : null;
+		const label = cloud === "r2" ? "R2" : cloud === "turso" ? "Turso Cloud" : null;
+		const t = startTursoWorker({ cloud, remote, machine });
+		turso = Object.assign(t, { remote, cloud, label, machine });
 		(KW as unknown as { turso: unknown }).turso = turso;
 		t.onStatus((m) => {
 			Object.assign(tursoState, m);
-			if (m.type === "error") ui.hostLog(`[host] turso: ${m.error}`);
+			if (m.type === "error") ui.hostLog(`[host] ${cloud}: ${m.error}`);
+			if (m.type === "conflict") ui.toast(`This browser had ${m.dropped} changed blocks ${label} never got, on an older state: the cloud's state was taken`);
+			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
 			if (m.type === "pushed" || m.type === "error" || m.type === "committed") dataStatus();
 		});
 		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
 		const r = await t.ready;
-		ui.hostLog(`[host] data disk: Turso worker ready in ${r.ms} ms (${remote ? `a replica of Turso Cloud ${probe!.host}` : "local only: the server has no Turso Cloud database"})`);
+		ui.hostLog(`[host] data disk: state worker ready in ${r.ms} ms (${cloud === "r2" ? `synced to R2, machine ${machine}` : cloud === "turso" ? `a replica of Turso Cloud ${probe!.turso!.host}` : "local only: no cloud"})`);
 		return t.channel;
 	}
 	/** Started once, by whoever needs it first: the suspended session's check (sessionInfo) or the data disk's spec. */

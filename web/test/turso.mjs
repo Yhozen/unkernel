@@ -14,7 +14,9 @@ const port = Number(opt("port", 8090));
 const shots = opt("shots", null);
 if (shots) mkdirSync(shots, { recursive: true });
 const server = flag("start") ? await startServer({ port, dev: true }) : null;
-const base = `${process.env.BASE ?? `http://127.0.0.1:${port}`}/?datastore=turso&worker=1&cpus=1&autohide=0`;
+// CLOUD=r2|turso|none picks the cloud (default: the page's), on R2 a machine of this run's own (MACHINE=)
+const cloudQs = process.env.CLOUD ? `&cloud=${process.env.CLOUD}&machine=${process.env.MACHINE ?? `t${Date.now().toString(36)}`}` : "";
+const base = `${process.env.BASE ?? `http://127.0.0.1:${port}`}/?datastore=turso&worker=1&cpus=1&autohide=0${cloudQs}`;
 const marker = `m${Date.now().toString(36)}`;
 const t0 = performance.now(), at = () => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
 
@@ -32,7 +34,7 @@ async function device(name) {
 		await page.send("Page.navigate", { url: base });
 		await page.waitFor("globalThis.KW?.vm && KW.screenText && /(⇒|[$#]) ?$/m.test(KW.screenText())", `${name}: a shell prompt`, 240000);
 	};
-	page.synced = (since) => page.waitFor(`globalThis.KW?.turso && (window.__tursoPush ??= (KW.turso.onStatus((s) => { if (s.type === 'pushed') window.__lastPush = s.t; }), 1), (window.__lastPush ?? 0) > ${since})`, `${name}: a push to Turso Cloud`, 120000);
+	page.synced = (since) => page.waitFor(`globalThis.KW?.turso && (window.__tursoPush ??= (KW.turso.onStatus((s) => { if (s.type === 'pushed') window.__lastPush = s.t; }), 1), (window.__lastPush ?? 0) > ${since})`, `${name}: a push to the cloud`, 120000);
 	return page;
 }
 
@@ -48,13 +50,13 @@ try {
 	let r = await a.run(`echo "${marker} written in A" > ~/from-a.txt; sync; cat ~/from-a.txt`);
 	ok(r.out.includes(`${marker} written in A`), `A wrote ~/from-a.txt`);
 	await a.synced(since);
-	ok(true, "A's Turso worker pushed it to Turso Cloud");
+	ok(true, "A's state worker pushed it to the cloud");
 	await a.shot?.("turso-a.png");
 	await a.close(); a = null;
 
 	b = await device("B");
 	await b.boot();
-	console.log(`B booted from Turso Cloud (${at()})`);
+	console.log(`B booted from the cloud (${at()})`);
 	r = await b.run("cat ~/from-a.txt");
 	ok(r.out.includes(`${marker} written in A`), `B, another browser, reads A's file: "${r.out}"`);
 	await b.evaluate("KW.turso.onStatus((s) => { if (s.type === 'pushed') window.__lastPush = s.t; }); window.__tursoPush = 1; 0");

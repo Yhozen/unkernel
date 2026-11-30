@@ -5,6 +5,8 @@
 // Turso worker commits and pushes it (the guest idle). Compared for ?datastore=turso and opfs.
 // node web/test/jank.mjs [--port 8090] [--store turso|opfs]
 import { openPage, opt, sleep } from "./lib.mjs";
+// CLOUD=r2|turso|none picks the cloud (default: the page's), on R2 a machine of this run's own (MACHINE=)
+const cloudQs = process.env.CLOUD ? `&cloud=${process.env.CLOUD}&machine=${process.env.MACHINE ?? `t${Date.now().toString(36)}`}` : "";
 const port = Number(opt("port", 8090)), store = opt("store", "turso");
 const page = await openPage(`jank-${store}`);
 const run = async (cmd, ms = 300000) => {
@@ -15,7 +17,7 @@ const run = async (cmd, ms = 300000) => {
 };
 const stats = (gaps) => { const g = [...gaps].sort((x, y) => x - y), q = (p) => g[Math.min(g.length - 1, Math.floor(p * g.length))] ?? 0; return `n=${g.length} p50=${q(0.5)} p99=${q(0.99)} max=${g.at(-1) ?? 0} ms`; };
 try {
-	await page.send("Page.navigate", { url: `http://127.0.0.1:${port}/?datastore=${store}&worker=1&cpus=1&autohide=0` });
+	await page.send("Page.navigate", { url: `http://127.0.0.1:${port}/?datastore=${store}&worker=1&cpus=1&autohide=0${cloudQs}` });
 	await page.waitFor("globalThis.KW?.vm && KW.screenText && /(⇒|[$#]) ?$/m.test(KW.screenText())", "a shell prompt", 240000);
 	await page.evaluate(`window.__long = []; new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__long.push([performance.now(), e.duration]); }).observe({ type: "longtask", buffered: false });
 		window.__ts = []; if (globalThis.KW.turso) KW.turso.onStatus((s) => window.__ts.push([performance.now(), s.type, s.ms ?? 0, s.mb ?? 0])); 0`);

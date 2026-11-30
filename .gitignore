@@ -5,6 +5,7 @@ node_modules/
 __pycache__/
 dist/
 web/.output/
+web/.r2/
 web/.wland-local/
 web/.vercel/
 web/kernel/

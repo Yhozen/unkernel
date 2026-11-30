@@ -63,9 +63,12 @@
 //                                      buttons in Settings). Hiding or leaving the page and
 //                                      Reboot ask the guest to sync first (KW.sync(), the SDK's
 //                                      sync()).
-//   ?datastore=idb|opfs|turso          this load only: where the data disk is kept. Default: turso (a Turso
-//                                      database in OPFS, synced to Turso Cloud by a worker of its own:
-//                                      src/turso/), opfs where it cannot run
+//   ?datastore=idb|opfs|turso          this load only: where the data disk is kept. Default: turso (one
+//                                      SQLite file in OPFS, kept by a worker of its own, src/turso/, and
+//                                      synced to the cloud ?cloud= picks), opfs where it cannot run
+//   ?cloud=r2|turso|none               with datastore=turso: where the state file syncs (src/cloud/). Default:
+//                                      r2 if the server has it (/_cloud/.config), else turso, else none
+//   ?machine=<id>                      with cloud=r2: which machine (a key prefix on R2). Default: default
 //                                      (the SDK's OpfsDisk, extent files in the origin private
 //                                      file system, written by the kernel worker with synchronous
 //                                      handles) in worker mode where OPFS works (a secure context,

@@ -1,4 +1,6 @@
-// The Worker in front of the page's static files (Cloudflare Workers static assets, deploy/dist): the
+// The Worker in front of the page's static files (Cloudflare Workers static assets, deploy/dist): R2 for
+// the machine's state (/_r2/<key>: an R2 bucket, the default cloud; as web/server/r2-dev.ts on the dev
+// server, with the same conditional PUT, which is the lease between devices), /_cloud/.config, the
 // Turso proxy (/_turso/*: the data disk's database in Turso Cloud, its token a secret here, never
 // sent to the page; as web/server/turso-proxy.ts on the dev server) and /vm/* (a guest preview the
 // page's service worker did not answer). Everything else is the assets layer's, with _headers.
@@ -6,7 +8,15 @@ interface Env {
 	ASSETS: { fetch(req: Request): Promise<Response> };
 	TURSO_URL: string;
 	TURSO_TOKEN: string;
+	STATE?: R2Bucket;
 }
+interface R2Bucket {
+	get(key: string): Promise<{ body: ReadableStream; httpEtag: string } | null>;
+	head(key: string): Promise<{ httpEtag: string; size: number } | null>;
+	put(key: string, body: ArrayBuffer, opts?: { onlyIf?: Headers; httpMetadata?: { contentType?: string } }): Promise<{ httpEtag: string } | null>;
+}
+// the same keys as web/server/r2-dev.ts: <machine>/head.json, <machine>/packs/<sha256>, <machine>/sess/<sha256>
+const R2_KEY = /^[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
 const HOP = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "cookie", "authorization", "cf-connecting-ip", "cf-ray", "cf-ipcountry", "cf-visitor", "x-forwarded-for", "x-forwarded-proto", "x-real-ip"]);
 
@@ -25,6 +35,24 @@ async function turso(req: Request, env: Env, url: URL): Promise<Response> {
 	return new Response(r.body, { status: r.status, headers: out });
 }
 
+async function r2(req: Request, env: Env, url: URL): Promise<Response> {
+	if (!env.STATE) return new Response("no R2 bucket bound", { status: 503, headers: ISO });
+	const key = decodeURIComponent(url.pathname.slice("/_r2/".length));
+	if (!R2_KEY.test(key)) return new Response("bad key", { status: 400, headers: ISO });
+	if (req.method === "GET" || req.method === "HEAD") {
+		const o = req.method === "GET" ? await env.STATE.get(key) : await env.STATE.head(key);
+		if (!o) return new Response(null, { status: 404, headers: ISO });
+		return new Response("body" in o ? o.body : null, { headers: { ...ISO, etag: o.httpEtag, "content-type": "application/octet-stream" } });
+	}
+	if (req.method !== "PUT") return new Response(null, { status: 405, headers: ISO });
+	const cond = new Headers();
+	for (const h of ["if-match", "if-none-match"]) { const v = req.headers.get(h); if (v) cond.set(h, v); }
+	// a conditional PUT that fails returns null: 412, the lease taken by another device
+	const o = await env.STATE.put(key, await req.arrayBuffer(), { onlyIf: cond, httpMetadata: { contentType: key.endsWith(".json") ? "application/json" : "application/octet-stream" } });
+	if (!o) return new Response("precondition failed", { status: 412, headers: ISO });
+	return new Response(null, { status: 200, headers: { ...ISO, etag: o.httpEtag } });
+}
+
 const VM_PAGE = `<!doctype html><meta charset="utf-8"><title>unkernel preview</title><body style="font:14px ui-monospace,monospace;max-width:40rem;margin:2rem auto">
 <h1 style="font-size:1rem">This is a preview of a server in an unkernel guest</h1><p>It is answered by the unkernel page that runs that kernel, through its
 service worker, in this browser. Reload normally, or open the preview again from the page. <a href="/">Open unkernel</a></p>`;
@@ -32,6 +60,8 @@ service worker, in this browser. Reload normally, or open the preview again from
 export default {
 	async fetch(req: Request, env: Env): Promise<Response> {
 		const url = new URL(req.url);
+		if (url.pathname === "/_cloud/.config") return Response.json({ turso: env.TURSO_URL && env.TURSO_TOKEN ? { host: new URL(env.TURSO_URL.replace(/^libsql:\/\//, "https://")).host } : null, r2: !!env.STATE }, { headers: ISO });
+		if (url.pathname.startsWith("/_r2/")) return r2(req, env, url);
 		if (url.pathname === "/_turso" || url.pathname.startsWith("/_turso/")) return turso(req, env, url);
 		if (url.pathname.startsWith("/vm/")) return new Response(VM_PAGE, { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "cross-origin-embedder-policy": "require-corp", "cross-origin-opener-policy": "same-origin" } });
 		return env.ASSETS.fetch(req);

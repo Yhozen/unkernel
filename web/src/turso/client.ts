@@ -11,11 +11,16 @@ export interface TursoWorker {
 	terminate(): void;
 }
 
-export function startTursoWorker({ remote = `${location.origin}/_turso`, path = "kwdata-turso.db", pushMs = 2000 }: { remote?: string | null; path?: string; pushMs?: number } = {}): TursoWorker {
+/**
+ * cloud: how the state file reaches the cloud (src/cloud/): "turso" (remote: the /_turso proxy's URL), "r2" (remote:
+ * the /_r2 route's URL, machine: the key prefix) or "none". Each cloud (and each R2 machine) has a file of its own.
+ */
+export function startTursoWorker({ cloud = "turso", remote = `${location.origin}/_turso`, machine = "default", path, pushMs = 2000 }: { cloud?: "turso" | "r2" | "none"; remote?: string | null; machine?: string; path?: string; pushMs?: number } = {}): TursoWorker {
+	path ??= cloud === "r2" ? `kwdata-r2-${machine}.db` : cloud === "none" ? "kwdata-local.db" : "kwdata-turso.db";
 	const channel = `kwturso-${crypto.randomUUID()}`;
 	// (Vite bundles the worker and gives its URL, to which the settings are added as a query)
 	const url = new URL(workerUrl, location.href);
-	const qs = new URLSearchParams({ channel, path, pushms: String(pushMs) });
+	const qs = new URLSearchParams({ channel, path, pushms: String(pushMs), cloud, machine });
 	if (remote) qs.set("remote", remote);
 	for (const [k, v] of qs) url.searchParams.set(k, v);
 	const w = new Worker(url, { type: "module", name: "turso" });

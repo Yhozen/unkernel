@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// The Turso worker: the data disk's store (?datastore=turso). It owns one
-// Turso database, a local replica in OPFS (@tursodatabase/sync-wasm) of a
-// database in Turso Cloud, reached through the page's server
-// (server/turso-proxy.ts adds the token). The kernel worker's TursoStore
+// The state worker: the data disk's store (?datastore=turso). It owns one
+// SQLite file in OPFS (Turso's wasm engine, @tursodatabase/sync-wasm), and the
+// way that file reaches the cloud is a CloudRemote (src/cloud/: ?cloud=turso, a
+// replica of a Turso Cloud database; r2, packs and a head on R2; none). The
+// cloud is reached through the page's server, which holds any secret. The kernel worker's TursoStore
 // (js/web/turso-store.ts) asks it for blocks and hands it saves over a
 // BroadcastChannel; each save is one local transaction, and pushing to the
 // cloud happens here, later and in the background, so neither the guest nor
@@ -13,12 +14,19 @@
 // zeros), meta(k, v) JSON values: identity, initialized, uid, gen, reset,
 // and session rows (src/turso/session.ts) beside them.
 import { installLocalStorage } from "./local-storage.ts";
+import { LeaseLost, type CloudRemote, type LocalDb, type SyncCtx } from "../cloud/remote.ts";
+import { tursoRemote } from "../cloud/turso.ts";
+import { r2Remote } from "../cloud/r2.ts";
+import { noneRemote } from "../cloud/none.ts";
 
 type Req = { id: number; op: string; args: unknown[] };
 const params = new URL(self.location.href).searchParams;
 const name = params.get("channel") ?? "kwturso";
 const path = params.get("path") ?? "kwdata-turso.db";
-const remote = params.get("remote"); // absolute URL of the proxy, or null: local only
+// the cloud: ?cloud=turso&remote=<the /_turso proxy's URL>, ?cloud=r2&remote=<the /_r2 route's URL>&machine=<id>, or none
+const remoteUrl = params.get("remote");
+const cloud = (params.get("cloud") ?? (remoteUrl ? "turso" : "none")) as CloudRemote["kind"];
+const machine = params.get("machine") ?? "default";
 const pushDelay = Number(params.get("pushms") ?? 2000);
 
 // Two channels: "<name>" for the page (sessions, status calls) and "<name>:disk" for the kernel worker's
@@ -28,43 +36,39 @@ const rpc = new BroadcastChannel(name), rpcDisk = new BroadcastChannel(`${name}:
 const status = new BroadcastChannel(`${name}:status`);
 const say = (m: Record<string, unknown>) => status.postMessage({ ...m, t: Date.now() });
 
+const remote: CloudRemote = !remoteUrl || cloud === "none" ? noneRemote() : cloud === "r2" ? r2Remote({ base: remoteUrl, machine, say }) : tursoRemote(remoteUrl, say);
+const syncs = remote.kind !== "none";
 let db: any;
 let ls: { flush(): Promise<void> };
-const state = { commits: 0, committedBytes: 0, queuedBlocks: 0, queuedBytes: 0, pushes: 0, pushMs: 0, pulls: 0, saves: 0, savedBytes: 0, pendingSaves: 0, lastPush: 0, error: null as string | null, remote: !!remote };
+const state = { commits: 0, committedBytes: 0, queuedBlocks: 0, queuedBytes: 0, pushes: 0, pushMs: 0, pushBytes: 0, pulls: 0, pullMs: 0, pullBytes: 0, saves: 0, savedBytes: 0, pendingSaves: 0, lastPush: 0, error: null as string | null, remote: syncs, cloud: remote.kind, label: remote.label, machine: remote.kind === "r2" ? machine : null, leaseLost: false };
 
 async function start() {
 	ls = await installLocalStorage();
-	// The package runs its engine on a page's thread and treats any worker as its own I/O worker
-	// (database-wasm-common isWebWorker(): self instanceof WorkerGlobalScope). Here the engine is meant
-	// to be in this worker, so the check must fail; the I/O worker it starts sees a normal worker scope.
-	(self as unknown as { WorkerGlobalScope: unknown }).WorkerGlobalScope = undefined;
-	const { connect } = await import("@tursodatabase/sync-wasm/vite");
 	const t0 = performance.now();
-	// (a first connect bootstraps the replica from the cloud; it has failed once in a while with "offset is out
-	// of bounds" in the sync engine's fetch, and worked when tried again)
-	for (let attempt = 1; ; attempt++) {
-		try {
-			db = await connect(remote ? { path, url: remote, clientName: "unkernel-page", longPollTimeoutMs: 0 } : { path, url: null as unknown as string });
-			break;
-		} catch (e) {
-			if (attempt >= 4) throw e;
-			say({ type: "retry", what: "connect", attempt, error: (e as Error).message });
-			await new Promise((r) => setTimeout(r, 500 * attempt));
-		}
-	}
+	db = await remote.open(path);
 	await db.exec("CREATE TABLE IF NOT EXISTS blocks (b INTEGER PRIMARY KEY, data BLOB NOT NULL)");
 	await db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
 	// the suspended session (src/session.ts): its meta, the encoded snapshot's head (magic, header, input) and its
 	// 64 KiB memory chunks by index and hash; each chunk gzipped, kept once, written only when new
 	await db.exec("CREATE TABLE IF NOT EXISTS sess (id TEXT PRIMARY KEY, meta TEXT NOT NULL, head BLOB NOT NULL, list TEXT NOT NULL)");
 	await db.exec("CREATE TABLE IF NOT EXISTS sess_chunks (hash TEXT PRIMARY KEY, data BLOB NOT NULL)");
-	if (remote) {
-		const p0 = performance.now();
-		try { await db.pull(); state.pulls++; } catch (e) { state.error = `pull: ${(e as Error).message}`; }
-		say({ type: "pulled", ms: Math.round(performance.now() - p0) });
+	// the blocks committed since the last push, for a remote that does not track changes itself (r2): seq is the commit's
+	if (remote.tracksChanges) {
+		await db.exec("CREATE TABLE IF NOT EXISTS dirty (b INTEGER PRIMARY KEY, seq INTEGER NOT NULL)");
+		seq = Number((await (await st("SELECT max(seq) AS s FROM dirty")).get())?.s ?? 0);
+	}
+	await remote.init?.(ctx);
+	if (syncs) {
+		try {
+			const r = await remote.pull(ctx);
+			state.pulls++; state.pullMs = r.ms; state.pullBytes = Number(r.bytes ?? 0);
+			say({ type: "pulled", ...r });
+		} catch (e) { state.error = `pull: ${(e as Error).message}`; say({ type: "pulled", ms: Math.round(performance.now() - t0), error: state.error }); }
 	}
 	await ls.flush();
 	say({ type: "ready", ms: Math.round(performance.now() - t0), ...state });
+	// r2: take the lease (the head, written as this device's), and send what an earlier load committed and did not push
+	if (remote.tracksChanges && !state.error) schedulePush(0);
 }
 
 // Prepared statements, kept (sync-wasm's prepare() is asynchronous; a statement is reset by each run).
@@ -79,6 +83,10 @@ const newUid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) 
 const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 const gz = async (u: Uint8Array, how: "gzip" | "gunzip") => new Uint8Array(await new Response(new Blob([u as Uint8Array<ArrayBuffer>]).stream().pipeThrough(how === "gzip" ? new CompressionStream("gzip") : new DecompressionStream("gzip"))).arrayBuffer());
 const blob = (u: Uint8Array) => (u.length ? u : new Uint8Array(0));
+// change tracking (remote.tracksChanges): each commit's blocks in dirty(b, seq), in the commit's transaction
+let seq = 0;
+/** Before a statement that rewrites the whole disk (DELETE FROM blocks), and after a seed: every block it held or holds is to push. */
+const markAll = async () => { if (remote.tracksChanges) await (await st("INSERT OR REPLACE INTO dirty (b, seq) SELECT b, ? FROM blocks")).run(++seq); };
 
 // One transaction at a time on the one connection: the operations below and drainLoop() both take this lock.
 let txLock: Promise<void> = Promise.resolve();
@@ -92,6 +100,7 @@ const tx = <T>(fn: () => Promise<T>): Promise<T> => locked(async () => {
 	await db.exec("BEGIN");
 	try { const r = await fn(); await db.exec("COMMIT"); return r; } catch (e) { await db.exec("ROLLBACK").catch(() => {}); throw e; }
 });
+const ctx: SyncCtx = { get db() { return db as LocalDb; }, st, locked, tx, say };
 
 // One request at a time: the store's operations are each one transaction.
 let chain: Promise<unknown> = Promise.resolve();
@@ -109,12 +118,12 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 			let [id, init, gen, uid] = await Promise.all(["identity", "initialized", "gen", "uid"].map(getMeta));
 			if (await getMeta("reset")) {
 				if (!write) return { keys: [], initialized: false, gen: 0 };
-				await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta");
+				await markAll(); await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta");
 				id = init = gen = uid = undefined;
 			}
 			if (id !== undefined && id !== identity) {
 				if (onMismatch !== "clear" || !write) return { keys: [], initialized: !!init, mismatch: String(id) };
-				await db.exec("DELETE FROM blocks");
+				await markAll(); await db.exec("DELETE FROM blocks");
 				await putMeta("initialized", undefined); await putMeta("gen", undefined);
 				const nu = newUid(); await putMeta("uid", nu); await putMeta("identity", identity);
 				return { keys: [], initialized: false, cleared: String(id), gen: 0, uid: nu };
@@ -156,9 +165,10 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 	async seed(entries: Array<[number, Uint8Array]>, identity: string) {
 		const uid = newUid();
 		await tx(async () => {
-			await db.exec("DELETE FROM blocks");
+			await markAll(); await db.exec("DELETE FROM blocks");
 			const put = (await st("INSERT INTO blocks (b, data) VALUES (?, ?)"));
 			for (const [b, v] of entries) await put.run(b, blob(v));
+			await markAll();
 			await putMeta("identity", identity); await putMeta("initialized", true); await putMeta("uid", uid);
 			await putMeta("gen", undefined); await putMeta("reset", undefined);
 		});
@@ -175,7 +185,7 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 		});
 	},
 	async putMeta(entries: Record<string, unknown>) { await tx(async () => { for (const [k, v] of Object.entries(entries)) await putMeta(k, v); }); schedulePush(); },
-	async clear() { await tx(async () => { await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta"); }); schedulePush(); },
+	async clear() { await tx(async () => { await markAll(); await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta"); }); schedulePush(); },
 	async count() { return Number((await (await st("SELECT count(*) AS n FROM blocks")).get()).n); },
 	async readAll() { return (await (await st("SELECT b, data FROM blocks")).all()).map((r: any) => [Number(r.b), new Uint8Array(r.data)]); },
 	// The suspended session (src/session.ts), one at a time. Written after every save the disk had accepted is
@@ -219,7 +229,7 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 	},
 	async sessionGet() {
 		const r = await (await st("SELECT head, list FROM sess WHERE id = 'current'")).get();
-		if (!r) throw new Error("no suspended session in the Turso database");
+		if (!r) throw new Error("no suspended session in the state database");
 		const list = JSON.parse(r.list) as Array<[number, string]>, head = new Uint8Array(r.head), CH = 65536;
 		const out = new Uint8Array(head.length + list.length * (4 + CH)), dv = new DataView(out.buffer);
 		out.set(head, 0);
@@ -248,7 +258,7 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 		if (changed) schedulePush(0);
 	},
 	async sync() { await pushNow(); return { ...state }; },
-	async pull() { const t0 = performance.now(); await locked(() => db.pull()); state.pulls++; await ls.flush(); return { ms: Math.round(performance.now() - t0) }; },
+	async pull() { const r = await remote.pull(ctx); state.pulls++; await ls.flush(); return r; },
 	async stats() { return { ...state, db: await db.stats?.().catch(() => null) }; },
 	async bench2(mb: number, rowKiB: number, perTx: number, pragma = "") {
 		if (pragma) for (const p of pragma.split(";")) if (p) await db.exec(p);
@@ -268,8 +278,8 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 		for (let i = 0; i < n; i += perTx) await tx(async () => { const put = (await st("INSERT OR REPLACE INTO bench (b, data) VALUES (?, ?)")); for (let k = i; k < Math.min(n, i + perTx); k++) { data[0] = k & 255; await put.run(k, data); } });
 		const writeMs = performance.now() - t0;
 		const t1 = performance.now(); await (await st("SELECT sum(length(data)) AS s FROM bench")).get(); const readMs = performance.now() - t1;
-		let pushMs = -1; if (remote) { const t2 = performance.now(); await db.push(); pushMs = performance.now() - t2; }
-		await db.exec("DROP TABLE bench"); if (remote) await db.push();
+		let pushMs = -1; if (remote.kind === "turso") { const t2 = performance.now(); await db.push(); pushMs = performance.now() - t2; }
+		await db.exec("DROP TABLE bench"); if (remote.kind === "turso") await db.push();
 		return { n, perTx, mb: (n * 4096) / 1048576, writeMs: Math.round(writeMs), mbps: +((n * 4096) / 1048576 / (writeMs / 1000)).toFixed(2), readMs: Math.round(readMs), pushMs: Math.round(pushMs) };
 	},
 };
@@ -302,6 +312,7 @@ async function drainLoop() {
 			await tx(async () => {
 				const put = await st("INSERT OR REPLACE INTO blocks (b, data) VALUES (?, ?)"), del = await st("DELETE FROM blocks WHERE b = ?");
 				for (const [b, v] of part) { if (v === DELETED) await del.run(b); else await put.run(b, v); }
+				if (remote.tracksChanges) { const mark = await st("INSERT OR REPLACE INTO dirty (b, seq) VALUES (?, ?)"), n = ++seq; for (const [b] of part) await mark.run(b, n); }
 				if (last && s.gen !== undefined) await putMeta("gen", s.gen);
 			});
 		} catch (e) {
@@ -323,23 +334,26 @@ async function drainLoop() {
 // Pushing: after a save, once nothing was saved for pushDelay ms (or at once), one push at a time.
 let pushTimer: ReturnType<typeof setTimeout> | null = null, pushing: Promise<void> | null = null, again = false;
 function schedulePush(delay = pushDelay) {
-	if (!remote) return;
+	if (!syncs || state.leaseLost) return;
 	if (pushTimer) clearTimeout(pushTimer);
 	pushTimer = setTimeout(() => { pushTimer = null; void pushNow(); }, delay);
 }
 async function pushNow(): Promise<void> {
-	if (!remote) return;
+	if (!syncs || state.leaseLost) return;
 	if (pushing) { again = true; return pushing; }
 	pushing = (async () => {
 		const t0 = performance.now(), pending = state.pendingSaves;
 		say({ type: "pushing", pending });
 		try {
-			await locked(() => db.push());
+			const r = await remote.push(ctx);
+			if (r.skipped) { say({ type: "push-skipped" }); return; }
+			state.pushBytes += Number(r.bytes ?? 0);
 			state.pushes++; state.pendingSaves = Math.max(0, state.pendingSaves - pending); state.lastPush = Date.now(); state.error = null;
 			state.pushMs = Math.round(performance.now() - t0);
 			await ls.flush();
-			say({ type: "pushed", ms: state.pushMs, ...state });
+			say({ type: "pushed", ms: state.pushMs, ...state, push: r });
 		} catch (e) {
+			if (e instanceof LeaseLost) { state.leaseLost = true; state.error = null; say({ type: "lease-lost", ...state }); return; }
 			state.error = `push: ${(e as Error).message}`;
 			say({ type: "error", error: state.error });
 			setTimeout(() => schedulePush(0), 5000);

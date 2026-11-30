@@ -10,7 +10,9 @@ import { mkdirSync } from "node:fs";
 
 const port = Number(opt("port", 8090)), shots = opt("shots", null);
 if (shots) mkdirSync(shots, { recursive: true });
-const base = `${process.env.BASE ?? `http://127.0.0.1:${port}`}/?datastore=turso&worker=1&cpus=1&autohide=0`;
+// CLOUD=r2|turso|none picks the cloud (default: the page's), on R2 a machine of this run's own (MACHINE=)
+const cloudQs = process.env.CLOUD ? `&cloud=${process.env.CLOUD}&machine=${process.env.MACHINE ?? `t${Date.now().toString(36)}`}` : "";
+const base = `${process.env.BASE ?? `http://127.0.0.1:${port}`}/?datastore=turso&worker=1&cpus=1&autohide=0${cloudQs}`;
 const marker = `t${Date.now().toString(36)}`;
 const t0 = performance.now(), at = () => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
 const ok = (c, m) => { if (!c) throw new Error(m); console.log(`  ok  ${m} (${at()})`); };
@@ -44,8 +46,8 @@ try {
 	await a.waitFor("(window.__ts ?? []).some((s) => s.type === 'session-saved')", "A: the session saved in Turso", 120000);
 	const saved = (await a.events()).find((s) => s.type === "session-saved");
 	console.log(`A: suspended; session ${JSON.stringify(saved)} in ${((performance.now() - tS) / 1000).toFixed(1)} s`);
-	await a.waitFor("(() => { const e = window.__ts ?? []; const i = e.findIndex((s) => s.type === 'session-saved'); return e.slice(i).some((s) => s.type === 'pushed'); })()", "A: pushed to Turso Cloud", 120000);
-	ok(true, `A's session pushed to Turso Cloud (${((performance.now() - tS) / 1000).toFixed(1)} s after Suspend)`);
+	await a.waitFor("(() => { const e = window.__ts ?? []; const i = e.findIndex((s) => s.type === 'session-saved'); return e.slice(i).some((s) => s.type === 'pushed'); })()", "A: pushed to the cloud", 120000);
+	ok(true, `A's session pushed to the cloud (${((performance.now() - tS) / 1000).toFixed(1)} s after Suspend)`);
 	await a.shot?.("teleport-a-suspended.png");
 	await a.close(); a = null;
 

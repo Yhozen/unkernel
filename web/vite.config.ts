@@ -60,6 +60,7 @@ import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
 import { tursoProxy } from "./server/turso-proxy.ts";
+import { r2Dev } from "./server/r2-dev.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -186,7 +187,8 @@ export default defineConfig({
 	worker: { format: "es" },
 	plugins: [
 		// Turso Cloud for the data disk (?datastore=turso), its token added on the server (server/turso-proxy.ts)
-		{ name: "unkernel:turso", configureServer(server) { server.middlewares.use(tursoProxy()); } },
+		// and R2's stand-in (/_r2, a folder: server/r2-dev.ts) with /_cloud/.config, which says which clouds there are
+		{ name: "unkernel:turso", configureServer(server) { server.middlewares.use(tursoProxy()); server.middlewares.use(r2Dev()); } },
 		{
 			// __KW_BUILD__ reads the base's banner, so the kernel is picked (and
 			// fetched) first, before the build resolves anything.

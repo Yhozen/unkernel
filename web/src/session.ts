@@ -178,7 +178,7 @@ export async function saveSession(snap: KernelSnapshot, meta: Omit<SessionMeta, 
 	if (turso) {
 		signal?.throwIfAborted();
 		const r = await (await turso()).call<Record<string, number>>("sessionPut", full, bytes);
-		console.log(`[host] session: saved in Turso: ${r.chunks} chunks of 64 KiB, ${r.fresh} new (${r.gzipMiB} MiB gzipped), hashed in ${r.hashMs} ms, written in ${r.writeMs} ms`);
+		console.log(`[host] session: saved in the state file: ${r.chunks} chunks of 64 KiB, ${r.fresh} new (${r.gzipMiB} MiB gzipped), hashed in ${r.hashMs} ms, written in ${r.writeMs} ms`);
 		signal?.throwIfAborted();
 		return bytes.length;
 	}

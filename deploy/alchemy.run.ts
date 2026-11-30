@@ -1,7 +1,8 @@
 // The deployment of this fork's page on Cloudflare (alchemy deploy): the page as static assets
-// (build.sh), and worker.ts in front of /_turso/* and /vm/*. The Turso database and its token come
+// (build.sh), worker.ts in front of /_r2/*, /_cloud/.config, /_turso/* and /vm/*, an R2 bucket for
+// the machines' state (the page's default cloud), at https://unkernel.rccpr.tech. The Turso database and its token come
 // from TURSO_URL and TURSO_TOKEN, or from ~/.config/unkernel-turso/turso.env; the token is bound as
-// a secret. Open to anyone for now: no auth in front of the page or of /_turso.
+// a secret. Open to anyone for now: no auth in front of the page, /_r2 or /_turso.
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
@@ -22,14 +23,16 @@ export default Alchemy.Stack(
 	"UnkernelTurso",
 	{ providers: Cloudflare.providers(), state: Cloudflare.state() },
 	Effect.gen(function* () {
+		const state = yield* Cloudflare.R2.Bucket("State");
 		const site = yield* Cloudflare.Website.StaticSite("Page", {
 			command: "./build.sh",
 			outdir: "dist",
 			memo: false,
 			main: "./worker.ts",
-			assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/_turso", "/_turso/*", "/vm/*"] },
-			env: { TURSO_URL, TURSO_TOKEN: Redacted.make(TURSO_TOKEN) },
+			domain: "unkernel.rccpr.tech",
+			assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/_r2/*", "/_cloud/*", "/_turso", "/_turso/*", "/vm/*"] },
+			env: { TURSO_URL, TURSO_TOKEN: Redacted.make(TURSO_TOKEN), STATE: state },
 		});
-		return { url: site.url };
+		return { url: site.url, bucket: state.bucketName };
 	}),
 );
