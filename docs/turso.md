@@ -85,3 +85,17 @@ month on Pro, because it bills rows written and synced bytes, and a block device
 rewrites a lot. Content-addressed packs on Cloudflare R2 (free egress, conditional
 writes for a lease) with a small Worker come to about $200 a month for the same load.
 The local file can stay SQLite, and so stays one portable file.
+
+## Deployed on Cloudflare (`deploy/`, Alchemy 2 beta)
+
+`cd deploy && npx alchemy deploy --stage prod` runs `build.sh`, which builds the page
+against the release mirror (the kernel and the distro images load from
+mirror.unkernel.dev, which answers any origin). It writes `dist/` with `index.html`
+(taken out of Nitro's renderer template), `_headers` (COOP, COEP, CORP) and no
+precompressed copies. That directory is deployed as Workers static assets, with
+`worker.ts` in front of `/_turso/*` (the Turso proxy; the token is bound as a secret)
+and `/vm/*`. The stage `prod` is at
+https://unkernelturso-page-prod-b3ra2vdgydwz5ipi.bold-math-f3f9.workers.dev. It is open:
+there is no auth in front of the page or of `/_turso`, so anyone with the URL can read
+and write the Turso database. `web/test/turso.mjs` and `web/test/teleport.mjs` pass
+against it (`BASE=<url>`).

@@ -1,0 +1,23 @@
+#!/bin/bash
+# The page's static files for Cloudflare: the page built against the release mirror (the kernel and the
+# distro images load from mirror.unkernel.dev, which answers any origin), into deploy/dist, without the
+# precompressed copies (Cloudflare compresses), with _headers for cross-origin isolation.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+(cd "$here/../web" && KW_LOCAL=0 pnpm build)
+rm -rf "$here/dist"; cp -r "$here/../web/.output/public" "$here/dist"
+# the page itself: Nitro keeps the built index.html in its server (a static renderer template), not in public/
+node -e '
+const s = require("fs").readFileSync(process.argv[1], "utf8");
+const m = s.match(/new HTTPResponse\(("(?:[^"\\]|\\.)*")/);
+if (!m) { console.error("build.sh: no index.html in the renderer template"); process.exit(1); }
+require("fs").writeFileSync(process.argv[2], new Function("return " + m[1])());
+' "$here/../web/.output/server/_chunks/renderer-template.mjs" "$here/dist/index.html"
+find "$here/dist" -type f \( -name '*.gz' -o -name '*.br' -o -name '*.zst' \) -delete
+cat > "$here/dist/_headers" <<'H'
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+H
+echo "dist: $(find "$here/dist" -type f | wc -l) files, $(du -sh "$here/dist" | cut -f1)"

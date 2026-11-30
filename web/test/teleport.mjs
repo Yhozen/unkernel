@@ -10,7 +10,7 @@ import { mkdirSync } from "node:fs";
 
 const port = Number(opt("port", 8090)), shots = opt("shots", null);
 if (shots) mkdirSync(shots, { recursive: true });
-const base = `http://127.0.0.1:${port}/?datastore=turso&worker=1&cpus=1&autohide=0`;
+const base = `${process.env.BASE ?? `http://127.0.0.1:${port}`}/?datastore=turso&worker=1&cpus=1&autohide=0`;
 const marker = `t${Date.now().toString(36)}`;
 const t0 = performance.now(), at = () => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
 const ok = (c, m) => { if (!c) throw new Error(m); console.log(`  ok  ${m} (${at()})`); };

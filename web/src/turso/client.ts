@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // The page's side of the Turso worker (worker.ts): start it, call its
 // operations over its BroadcastChannel, follow its status.
+import workerUrl from "./worker.ts?worker&url";
+
 export interface TursoWorker {
 	channel: string;
 	call<T = unknown>(op: string, ...args: unknown[]): Promise<T>;
@@ -11,10 +13,12 @@ export interface TursoWorker {
 
 export function startTursoWorker({ remote = `${location.origin}/_turso`, path = "kwdata-turso.db", pushMs = 2000 }: { remote?: string | null; path?: string; pushMs?: number } = {}): TursoWorker {
 	const channel = `kwturso-${crypto.randomUUID()}`;
-	const url = new URL("./worker.ts", import.meta.url);
+	// (Vite bundles the worker and gives its URL, to which the settings are added as a query)
+	const url = new URL(workerUrl, location.href);
 	const qs = new URLSearchParams({ channel, path, pushms: String(pushMs) });
 	if (remote) qs.set("remote", remote);
-	const w = new Worker(new URL(`${url.href}${url.search ? "&" : "?"}${qs}`), { type: "module", name: "turso" });
+	for (const [k, v] of qs) url.searchParams.set(k, v);
+	const w = new Worker(url, { type: "module", name: "turso" });
 	const rpc = new BroadcastChannel(channel), status = new BroadcastChannel(`${channel}:status`);
 	let id = 0;
 	const waiting = new Map<number, [(v: any) => void, (e: Error) => void]>();
