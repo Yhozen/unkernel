@@ -21,7 +21,10 @@ const path = params.get("path") ?? "kwdata-turso.db";
 const remote = params.get("remote"); // absolute URL of the proxy, or null: local only
 const pushDelay = Number(params.get("pushms") ?? 2000);
 
-const rpc = new BroadcastChannel(name);
+// Two channels: "<name>" for the page (sessions, status calls) and "<name>:disk" for the kernel worker's
+// TursoStore, so that the disk's blocks never reach the page's thread (a BroadcastChannel delivers every
+// message to every listener on its name, and the page has one there to make its calls).
+const rpc = new BroadcastChannel(name), rpcDisk = new BroadcastChannel(`${name}:disk`);
 const status = new BroadcastChannel(`${name}:status`);
 const say = (m: Record<string, unknown>) => status.postMessage({ ...m, t: Date.now() });
 
@@ -126,8 +129,8 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 		const out: Array<[number, Uint8Array]> = [], rest: number[] = [];
 		// accepted but not yet committed: the newest record wins (a deleted block is absent)
 		for (const b of blocks) {
-			const v = queued.has(b) ? queued.get(b) : committing.has(b) ? committing.get(b) : undefined;
-			if (v === undefined) { if (!queued.has(b) && !committing.has(b)) rest.push(b); }
+			const v = latest.get(b);
+			if (v === undefined) rest.push(b);
 			else if (v !== DELETED) out.push([b, v]);
 		}
 		blocks = rest;
@@ -140,15 +143,16 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 	},
 	// A save is accepted into the write-behind queue (answered at once) and committed by drainLoop().
 	async save(puts: Array<[number, Uint8Array]>, dels: number[] = [], meta?: { gen: number }) {
-		for (const [b, v] of puts) { const old = queued.get(b); if (old && old !== DELETED) queuedBytes -= old.length; queued.set(b, blob(v)); queuedBytes += v.length; }
-		for (const b of dels) { const old = queued.get(b); if (old && old !== DELETED) queuedBytes -= old.length; queued.set(b, DELETED); }
-		if (meta) queuedGen = meta.gen;
-		state.saves++; state.savedBytes += puts.length * 4096; state.queuedBlocks = queued.size; state.queuedBytes = queuedBytes;
+		const entries = new Map<number, Uint8Array>();
+		for (const [b, v] of puts) { const d = blob(v); entries.set(b, d); latest.set(b, d); queuedBytes += d.length; }
+		for (const b of dels) { entries.set(b, DELETED); latest.set(b, DELETED); }
+		saves.push({ entries, gen: meta?.gen });
+		state.saves++; state.savedBytes += puts.length * 4096; state.queuedBlocks = latest.size; state.queuedBytes = queuedBytes;
 		kickDrain();
 		// backpressure: the flush waits while the queue is past its limit
 		while (queuedBytes > QUEUE_LIMIT) await new Promise<void>((r) => drainedWaiters.push(r));
 	},
-	async drain() { while (queued.size || committing.size || queuedGen !== undefined) { kickDrain(); await new Promise<void>((r) => drainedWaiters.push(r)); } },
+	async drain() { while (saves.length) { kickDrain(); await new Promise<void>((r) => drainedWaiters.push(r)); } },
 	async seed(entries: Array<[number, Uint8Array]>, identity: string) {
 		const uid = newUid();
 		await tx(async () => {
@@ -270,45 +274,47 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 	},
 };
 
-// The write-behind queue: block -> its newest record (DELETED: the record goes), in the order saves came.
-// drainLoop() takes everything queued so far as one batch and commits it in one transaction, so what the
-// database holds is always the disk as it was at some flush (a prefix of the saves), which ext4's journal
-// handles as it handles a power cut. `committing` is the batch in flight (reads see it until it commits).
+// The write-behind queue: the saves accepted and not yet committed, in order, each one flush's writes (block ->
+// its record; DELETED: the record goes). drainLoop() commits them in order, a save in transactions of at most
+// TX_BYTES: the database then always holds every save before the one being committed and some of that one's
+// writes, which is what a disk may hold after a power cut between two flushes (writes between flushes have no
+// order), and ext4's journal is made for it. (One transaction for a large save was much slower: 64 MiB in one
+// went at 0.3 MB/s, in 2 MiB ones at about 2: web/test/jank.mjs.) `latest` has the newest queued record of each block, for reads.
 const DELETED = new Uint8Array(0) as Uint8Array & { deleted?: true };
 const QUEUE_LIMIT = Number(params.get("queuemb") ?? 256) * 1048576;
-let queued = new Map<number, Uint8Array>(), committing = new Map<number, Uint8Array>(), queuedBytes = 0;
-let queuedGen: number | undefined, draining = false;
+const TX_BYTES = Number(params.get("txkib") ?? 2048) * 1024;
+type Save = { entries: Map<number, Uint8Array>; gen?: number };
+const saves: Save[] = [];
+const latest = new Map<number, Uint8Array>();
+let queuedBytes = 0, draining = false;
 const drainedWaiters: Array<() => void> = [];
 const wakeDrained = () => { for (const f of drainedWaiters.splice(0)) f(); };
 function kickDrain() { if (!draining) { draining = true; void drainLoop(); } }
 async function drainLoop() {
 	await ready;
-	while (queued.size || queuedGen !== undefined) {
-		committing = queued; queued = new Map();
-		const gen = queuedGen; queuedGen = undefined;
-		let bytes = 0; for (const v of committing.values()) bytes += v.length;
-		queuedBytes -= bytes;
-		const t0 = performance.now();
+	while (saves.length) {
+		const s = saves[0]!;
+		const part: Array<[number, Uint8Array]> = [];
+		let bytes = 0;
+		for (const [b, v] of s.entries) { part.push([b, v]); bytes += v.length + 64; if (bytes >= TX_BYTES) break; }
+		const last = part.length === s.entries.size, t0 = performance.now();
 		try {
 			await tx(async () => {
 				const put = await st("INSERT OR REPLACE INTO blocks (b, data) VALUES (?, ?)"), del = await st("DELETE FROM blocks WHERE b = ?");
-				for (const [b, v] of committing) { if (v === DELETED) await del.run(b); else await put.run(b, v); }
-				if (gen !== undefined) await putMeta("gen", gen);
+				for (const [b, v] of part) { if (v === DELETED) await del.run(b); else await put.run(b, v); }
+				if (last && s.gen !== undefined) await putMeta("gen", s.gen);
 			});
 		} catch (e) {
-			// put it back in front of what came since, and try again shortly
-			for (const [b, v] of queued) committing.set(b, v);
-			queued = committing; queuedBytes += bytes; if (gen !== undefined && queuedGen === undefined) queuedGen = gen;
-			committing = new Map();
 			state.error = `commit: ${(e as Error).message}`; say({ type: "error", error: state.error });
 			await new Promise((r) => setTimeout(r, 1000));
 			continue;
 		}
-		const n = committing.size; committing = new Map();
-		state.commits++; state.committedBytes += bytes; state.pendingSaves++; state.queuedBlocks = queued.size; state.queuedBytes = queuedBytes;
-		say({ type: "committed", blocks: n, mb: +(bytes / 1048576).toFixed(2), ms: Math.round(performance.now() - t0), queued: queued.size });
+		for (const [b, v] of part) { s.entries.delete(b); if (latest.get(b) === v) latest.delete(b); queuedBytes -= v.length; }
+		if (last) saves.shift();
+		state.commits++; state.committedBytes += bytes; state.queuedBlocks = latest.size; state.queuedBytes = queuedBytes;
+		say({ type: "committed", blocks: part.length, mb: +(part.reduce((n, [, v]) => n + v.length, 0) / 1048576).toFixed(2), ms: Math.round(performance.now() - t0), queued: latest.size, saves: saves.length });
 		wakeDrained();
-		schedulePush();
+		if (!saves.length) schedulePush();
 	}
 	draining = false;
 	wakeDrained();
@@ -343,7 +349,7 @@ async function pushNow(): Promise<void> {
 }
 
 const ready = start().catch((e) => { state.error = `start: ${(e as Error)?.message ?? e}`; say({ type: "error", error: state.error }); throw e; });
-rpc.onmessage = (e: MessageEvent<Req>) => {
+const serve = (ch: BroadcastChannel) => (e: MessageEvent<Req>) => {
 	const m = e.data;
 	if (!m || typeof m.op !== "string") return;
 	const run = async () => {
@@ -354,6 +360,8 @@ rpc.onmessage = (e: MessageEvent<Req>) => {
 	};
 	const p = chain.then(run, run);
 	chain = p.catch(() => {});
-	p.then((result) => rpc.postMessage({ re: m.id, ok: true, result }), (err) => rpc.postMessage({ re: m.id, ok: false, error: `${(err as Error)?.name ?? "Error"}: ${(err as Error)?.message ?? err}` }));
+	p.then((result) => ch.postMessage({ re: m.id, ok: true, result }), (err) => ch.postMessage({ re: m.id, ok: false, error: `${(err as Error)?.name ?? "Error"}: ${(err as Error)?.message ?? err}` }));
 };
+rpc.onmessage = serve(rpc);
+rpcDisk.onmessage = serve(rpcDisk);
 self.postMessage({ type: "started", channel: name });

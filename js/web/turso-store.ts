@@ -29,7 +29,8 @@ export class TursoStore implements OverlayStore {
 		// the same on every load and every device (a snapshot records it: a session resumes only on the same store)
 		this.name = name;
 		this.#timeoutMs = timeoutMs;
-		this.#bc = new BroadcastChannel(channel);
+		// the worker's disk channel: the page does not listen there, so blocks never cross its thread
+		this.#bc = new BroadcastChannel(`${channel}:disk`);
 		this.#bc.onmessage = (e: MessageEvent) => {
 			const m = e.data;
 			if (!m || m.re === undefined) return;
