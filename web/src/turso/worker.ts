@@ -51,8 +51,10 @@ async function start() {
 	}
 	await db.exec("CREATE TABLE IF NOT EXISTS blocks (b INTEGER PRIMARY KEY, data BLOB NOT NULL)");
 	await db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
-	await db.exec("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, meta TEXT NOT NULL)");
-	await db.exec("CREATE TABLE IF NOT EXISTS session_chunks (sid TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sid, i))");
+	// the suspended session (src/session.ts): its meta, the encoded snapshot's head (magic, header, input) and its
+	// 64 KiB memory chunks by index and hash; each chunk gzipped, kept once, written only when new
+	await db.exec("CREATE TABLE IF NOT EXISTS sess (id TEXT PRIMARY KEY, meta TEXT NOT NULL, head BLOB NOT NULL, list TEXT NOT NULL)");
+	await db.exec("CREATE TABLE IF NOT EXISTS sess_chunks (hash TEXT PRIMARY KEY, data BLOB NOT NULL)");
 	if (remote) {
 		const p0 = performance.now();
 		try { await db.pull(); state.pulls++; } catch (e) { state.error = `pull: ${(e as Error).message}`; }
@@ -71,6 +73,8 @@ const getMeta = async (k: string) => {
 };
 const putMeta = async (k: string, v: unknown) => (v === undefined ? (await st("DELETE FROM meta WHERE k = ?")).run(k) : (await st("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")).run(k, JSON.stringify(v)));
 const newUid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+const gz = async (u: Uint8Array, how: "gzip" | "gunzip") => new Uint8Array(await new Response(new Blob([u as Uint8Array<ArrayBuffer>]).stream().pipeThrough(how === "gzip" ? new CompressionStream("gzip") : new DecompressionStream("gzip"))).arrayBuffer());
 const blob = (u: Uint8Array) => (u.length ? u : new Uint8Array(0));
 
 // One transaction at a time on the one connection: the operations below and drainLoop() both take this lock.
@@ -170,23 +174,75 @@ const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
 	async clear() { await tx(async () => { await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta"); }); schedulePush(); },
 	async count() { return Number((await (await st("SELECT count(*) AS n FROM blocks")).get()).n); },
 	async readAll() { return (await (await st("SELECT b, data FROM blocks")).all()).map((r: any) => [Number(r.b), new Uint8Array(r.data)]); },
-	// sessions (a suspended machine): src/turso/session.ts
-	async sessionPut(id: string, meta: unknown, chunks: Array<[number, Uint8Array]>, keep: string[] = []) {
+	// The suspended session (src/session.ts), one at a time. Written after every save the disk had accepted is
+	// committed (drain), in one transaction, and pushed at once: a device that pulls gets the session with the disk
+	// it was sealed with. `bytes` is encodeSnapshot()'s: magic, u32 header length, header, input, then records of a
+	// u32 chunk index and 64 KiB of memory.
+	async sessionPut(meta: Record<string, unknown>, bytes: Uint8Array) {
+		const t0 = performance.now();
+		await ops.drain!();
+		const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), magic = 8;
+		const hlen = dv.getUint32(magic, true), header = JSON.parse(new TextDecoder().decode(bytes.subarray(magic + 4, magic + 4 + hlen)));
+		const headEnd = magic + 4 + hlen + header.inputBytes, CH = 65536;
+		const recs: Array<[number, Uint8Array]> = [];
+		for (let p = headEnd; p < bytes.length; p += 4 + CH) recs.push([dv.getUint32(p, true), bytes.subarray(p + 4, p + 4 + CH)]);
+		const hashes = await Promise.all(recs.map(async ([, d]) => hex(await crypto.subtle.digest("SHA-256", d as Uint8Array<ArrayBuffer>))));
+		const have = new Set<string>();
+		for (let i = 0; i < hashes.length; i += 400) {
+			const part = hashes.slice(i, i + 400);
+			for (const r of await (await st(`SELECT hash FROM sess_chunks WHERE hash IN (${part.map(() => "?").join(",")})`)).all(...part)) have.add(r.hash);
+		}
+		const fresh = new Map<string, Uint8Array>();
+		recs.forEach(([, d], i) => { if (!have.has(hashes[i]!) && !fresh.has(hashes[i]!)) fresh.set(hashes[i]!, d); });
+		const zipped = await Promise.all([...fresh].map(async ([h, d]) => [h, await gz(d, "gzip")] as const));
+		const t1 = performance.now();
+		const list = recs.map(([c], i) => [c, hashes[i]]);
 		await tx(async () => {
-			await (await st("INSERT OR REPLACE INTO sessions (id, meta) VALUES (?, ?)")).run(id, JSON.stringify(meta));
-			await (await st("DELETE FROM session_chunks WHERE sid = ?")).run(id);
-			const put = (await st("INSERT INTO session_chunks (sid, i, data) VALUES (?, ?, ?)"));
-			for (const [i, d] of chunks) await put.run(id, i, d);
-			if (keep.length) await (await st(`DELETE FROM sessions WHERE id NOT IN (${keep.map(() => "?").join(",")})`)).run(...keep);
+			const put = await st("INSERT OR IGNORE INTO sess_chunks (hash, data) VALUES (?, ?)");
+			for (const [h, z] of zipped) await put.run(h, z);
+			await (await st("INSERT OR REPLACE INTO sess (id, meta, head, list) VALUES ('current', ?, ?, ?)")).run(JSON.stringify(meta), bytes.slice(0, headEnd), JSON.stringify(list));
+			await db.exec("DELETE FROM sess_chunks WHERE hash NOT IN (SELECT json_extract(j.value, '$[1]') FROM sess, json_each(sess.list) AS j)");
 		});
-		schedulePush(0);
+		const zbytes = zipped.reduce((n, [, z]) => n + z.length, 0);
+		const r = { chunks: recs.length, fresh: fresh.size, gzipMiB: +(zbytes / 1048576).toFixed(2), hashMs: Math.round(t1 - t0), writeMs: Math.round(performance.now() - t1) };
+		say({ type: "session-saved", ...r });
+		void pushNow();
+		return r;
 	},
-	async sessionList() { return (await (await st("SELECT id, meta FROM sessions")).all()).map((r: any) => ({ id: r.id, meta: JSON.parse(r.meta) })); },
-	async sessionGet(id: string) {
-		const rows = await (await st("SELECT i, data FROM session_chunks WHERE sid = ? ORDER BY i")).all(id);
-		return rows.map((r: any) => [Number(r.i), new Uint8Array(r.data)]);
+	async sessionInfo() {
+		const r = await (await st("SELECT meta FROM sess WHERE id = 'current'")).get();
+		return r ? JSON.parse(r.meta) : null;
 	},
-	async sessionDelete(id: string) { await tx(async () => { await (await st("DELETE FROM sessions WHERE id = ?")).run(id); await (await st("DELETE FROM session_chunks WHERE sid = ?")).run(id); }); schedulePush(); },
+	async sessionGet() {
+		const r = await (await st("SELECT head, list FROM sess WHERE id = 'current'")).get();
+		if (!r) throw new Error("no suspended session in the Turso database");
+		const list = JSON.parse(r.list) as Array<[number, string]>, head = new Uint8Array(r.head), CH = 65536;
+		const out = new Uint8Array(head.length + list.length * (4 + CH)), dv = new DataView(out.buffer);
+		out.set(head, 0);
+		const data = new Map<string, Promise<Uint8Array>>();
+		for (let i = 0; i < list.length; i += 400) {
+			const part = [...new Set(list.slice(i, i + 400).map(([, h]) => h))].filter((h) => !data.has(h));
+			if (!part.length) continue;
+			for (const row of await (await st(`SELECT hash, data FROM sess_chunks WHERE hash IN (${part.map(() => "?").join(",")})`)).all(...part)) data.set(row.hash, gz(new Uint8Array(row.data), "gunzip"));
+		}
+		let p = head.length;
+		for (const [c, h] of list) {
+			const d = data.get(h); if (!d) throw new Error(`the session's chunk ${h} is missing`);
+			dv.setUint32(p, c, true); out.set(await d, p + 4); p += 4 + CH;
+		}
+		return out;
+	},
+	async sessionClear(saved?: number) {
+		const changed = await tx(async () => {
+			if (saved !== undefined) {
+				const r = await (await st("SELECT meta FROM sess WHERE id = 'current'")).get();
+				if (!r || JSON.parse(r.meta).saved !== saved) return false;
+			}
+			await db.exec("DELETE FROM sess"); await db.exec("DELETE FROM sess_chunks");
+			return true;
+		});
+		if (changed) schedulePush(0);
+	},
 	async sync() { await pushNow(); return { ...state }; },
 	async pull() { const t0 = performance.now(); await locked(() => db.pull()); state.pulls++; await ls.flush(); return { ms: Math.round(performance.now() - t0) }; },
 	async stats() { return { ...state, db: await db.stats?.().catch(() => null) }; },

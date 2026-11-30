@@ -44,7 +44,7 @@ import { attachPreview, closePreview, openPreview, previewState, previewSupporte
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
-import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
+import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, useTursoSessions, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
@@ -320,6 +320,10 @@ export function start(): void {
 		ui.hostLog(`[host] data disk: Turso worker ready in ${r.ms} ms (${remote ? `a replica of Turso Cloud ${probe!.host}` : "local only: the server has no Turso Cloud database"})`);
 		return t.channel;
 	}
+	/** Started once, by whoever needs it first: the suspended session's check (sessionInfo) or the data disk's spec. */
+	let tursoStart: Promise<string> | null = null;
+	const ensureTurso = () => (tursoStart ??= startTurso());
+	useTursoSessions(cfg.datastore === "turso" ? async () => { await ensureTurso(); return turso!; } : null);
 	/**
 	 * Settings' status line of the data disk: where it is kept (the store, the
 	 * size and what it holds in its details, the title), why it is not saved, or
@@ -536,7 +540,7 @@ export function start(): void {
 			} else if (backend === "turso") {
 				// the Turso worker first: it pulls what Turso Cloud has (another device's disk) before the kernel reads a block
 				let channel: string | null = null;
-				try { channel = await startTurso(); } catch (e) { warn(`Data disk: the Turso worker did not start: ${(e as Error).message}`); ui.toast(`Turso did not start: ${(e as Error).message}`); }
+				try { channel = await ensureTurso(); } catch (e) { warn(`Data disk: the Turso worker did not start: ${(e as Error).message}`); ui.toast(`Turso did not start: ${(e as Error).message}`); }
 				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
 				if (channel) return [{ kind: "data", template: "bundled", mode: "persistent", backend, channel, size, optional: true }];
 				data.reason = "the Turso worker did not start";

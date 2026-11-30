@@ -25,8 +25,9 @@ export class TursoStore implements OverlayStore {
 	#waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 	#timeoutMs: number;
 
-	constructor({ channel, timeoutMs = 120_000 }: TursoStoreOptions) {
-		this.name = `turso:${channel}`;
+	constructor({ channel, timeoutMs = 120_000, name = "turso:kwdata-v1" }: TursoStoreOptions & { name?: string }) {
+		// the same on every load and every device (a snapshot records it: a session resumes only on the same store)
+		this.name = name;
 		this.#timeoutMs = timeoutMs;
 		this.#bc = new BroadcastChannel(channel);
 		this.#bc.onmessage = (e: MessageEvent) => {
