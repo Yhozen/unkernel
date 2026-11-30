@@ -25,6 +25,7 @@
 // With the Tailscale option (?tailscale=1) the network is a spec with the
 // node (tailscale.ts) in both modes; a node that cannot start leaves the boot
 // with the Wisp network only.
+import { startTursoWorker, type TursoWorker } from "./turso/client.ts";
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
@@ -262,7 +263,7 @@ export function start(): void {
 	}
 	/** Worker mode on OPFS: the background removal of the fenced IndexedDB copy's blocks, while it runs. */
 	let oldRemoval: Promise<void> | null = null;
-	const storeName = (b: DataDiskBackend) => (b === "opfs" ? "OPFS" : "IndexedDB");
+	const storeName = (b: DataDiskBackend) => (b === "opfs" ? "OPFS" : b === "turso" ? "Turso" : "IndexedDB");
 	let saveErrorShown = -Infinity, storageFailed = false;
 	/** The last failed save, as Settings' status line says it (dataStatus()). */
 	let saveFailure = "";
@@ -291,7 +292,34 @@ export function start(): void {
 	/** Worker mode: the worker's latest snapshot of the data disk (spec 0), if it was built. */
 	const workerData = (): DiskState | undefined => (vm instanceof WorkerKernel ? vm.disks.find((d) => d.index === 0 && d.kind === "data") : undefined);
 	/** Where a disk is kept, as the status line says it: "IndexedDB kwdisk:kwdata-v1" or "OPFS kwdisk/kwdata-v1". */
-	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : `IndexedDB ${store ?? ""}`);
+	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : backend === "turso" ? `a Turso database (${turso?.remote ? "a replica of Turso Cloud" : "local only"})` : `IndexedDB ${store ?? ""}`);
+	/** The Turso worker (?datastore=turso, src/turso/): the data disk's database and its sync. */
+	let turso: (TursoWorker & { remote: string | null }) | null = null;
+	const tursoState: Record<string, any> = {};
+	const ago = (t: number) => { const s = Math.round((Date.now() - t) / 1000); return s < 2 ? "just now" : s < 120 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
+	const tursoLine = () => {
+		if (tursoState.error) return `Turso: ${tursoState.error}`;
+		if (!turso?.remote) return "Saved in a Turso database in this browser (not synced: no Turso Cloud database on the server)";
+		const q = tursoState.queuedBlocks ? `, ${tursoState.queuedBlocks} blocks to write` : "";
+		return tursoState.lastPush ? `Synced to Turso Cloud ${ago(tursoState.lastPush)}${q}` : `Saved in this browser, syncing to Turso Cloud${q}`;
+	};
+	const tursoDetail = () => `${tursoState.commits ?? 0} commits (${fmtSize(tursoState.committedBytes ?? 0)}), ${tursoState.pushes ?? 0} pushes (the last in ${tursoState.pushMs ?? 0} ms), written and pushed by the Turso worker, off the desktop's threads`;
+	async function startTurso(): Promise<string> {
+		const probe = await fetch("/_turso/.config").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { host?: string } | null;
+		const remote = probe?.host ? `${location.origin}/_turso` : null;
+		const t = startTursoWorker({ remote });
+		turso = Object.assign(t, { remote });
+		(KW as unknown as { turso: unknown }).turso = turso;
+		t.onStatus((m) => {
+			Object.assign(tursoState, m);
+			if (m.type === "error") ui.hostLog(`[host] turso: ${m.error}`);
+			if (m.type === "pushed" || m.type === "error" || m.type === "committed") dataStatus();
+		});
+		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
+		const r = await t.ready;
+		ui.hostLog(`[host] data disk: Turso worker ready in ${r.ms} ms (${remote ? `a replica of Turso Cloud ${probe!.host}` : "local only: the server has no Turso Cloud database"})`);
+		return t.channel;
+	}
 	/**
 	 * Settings' status line of the data disk: where it is kept (the store, the
 	 * size and what it holds in its details, the title), why it is not saved, or
@@ -301,8 +329,10 @@ export function start(): void {
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
 		const show = (persistent: boolean, backend: string | undefined, detail: string, notice: string | undefined) => {
-			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(backend === "opfs" ? "opfs" : "idb")} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
-			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(backend === "opfs" ? "opfs" : "idb")})`, { detail });
+			const b: DataDiskBackend = backend === "opfs" || backend === "turso" ? backend : "idb";
+			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(b)} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
+			else if (persistent && b === "turso") ui.dataStatus(tursoLine(), { detail: `${detail}; ${tursoDetail()}`, tone: tursoState.error ? "warn" : undefined });
+			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(b)})`, { detail });
 			else ui.dataStatus(`In memory only: ${notice ?? "not saved"}.`, { tone: "warn" });
 		};
 		if (w) {
@@ -494,7 +524,7 @@ export function start(): void {
 		else {
 			const lock = diskLock ?? await acquireDiskLock();
 			let why: string | null = null;
-			if (backend === "opfs" && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
+			if ((backend === "opfs" || backend === "turso") && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
 			else if (backend === "opfs") why = await migrationCheck();
 			if (why) {
 				backend = "idb";
@@ -503,6 +533,13 @@ export function start(): void {
 			}
 			if (backend === "idb" && typeof indexedDB === "undefined") {
 				data = { disk: null, lock, backend, reason: "no IndexedDB in this browser" };
+			} else if (backend === "turso") {
+				// the Turso worker first: it pulls what Turso Cloud has (another device's disk) before the kernel reads a block
+				let channel: string | null = null;
+				try { channel = await startTurso(); } catch (e) { warn(`Data disk: the Turso worker did not start: ${(e as Error).message}`); ui.toast(`Turso did not start: ${(e as Error).message}`); }
+				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
+				if (channel) return [{ kind: "data", template: "bundled", mode: "persistent", backend, channel, size, optional: true }];
+				data.reason = "the Turso worker did not start";
 			} else {
 				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
 				return [{ kind: "data", template: "bundled", mode: "persistent", backend, size, optional: true }];

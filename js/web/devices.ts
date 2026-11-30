@@ -39,7 +39,7 @@ export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 				return openDataDisk({ ...common, mode: "snapshot", snapshotLimit: spec.snapshotLimit });
 			}
 			try {
-				return await openDataDisk({ ...common, backend: opfs ? "opfs" : "idb", onError: (e) => ctx.onDiskError(ctx.index, e) });
+				return await openDataDisk({ ...common, backend: opfs ? "opfs" : spec.backend === "turso" ? "turso" : "idb", channel: spec.channel, onError: (e) => ctx.onDiskError(ctx.index, e) });
 			} catch (e) {
 				const err = e as Error;
 				ctx.log(`[host] data disk: not attached persistently: ${err.name}: ${err.message}`);

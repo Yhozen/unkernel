@@ -82,8 +82,10 @@ export interface DataDiskSpec extends SpecCommon {
 	template: Uint8Array | "bundled";
 	/** "persistent" (default; the caller holds the one-tab lock) or "snapshot" (memory only, e.g. another tab owns it; IndexedDB only). */
 	mode?: "persistent" | "snapshot";
-	/** Where it is kept: "idb" (IndexedDB, the default) or "opfs" (OPFS extent files; the kernel worker is a dedicated worker, inline it fails). */
-	backend?: "idb" | "opfs";
+	/** Where it is kept: "idb" (IndexedDB, the default), "opfs" (OPFS extent files; the kernel worker is a dedicated worker, inline it fails) or "turso" (a Turso database the page's Turso worker keeps and syncs: `channel`). */
+	backend?: "idb" | "opfs" | "turso";
+	/** backend "turso": the BroadcastChannel of the page's Turso worker (js/web/turso-store.ts). */
+	channel?: string;
 	/** Store name and format version (default "kwdata", "v1"). */
 	name?: string;
 	version?: string;

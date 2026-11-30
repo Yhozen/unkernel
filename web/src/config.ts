@@ -63,7 +63,9 @@
 //                                      buttons in Settings). Hiding or leaving the page and
 //                                      Reboot ask the guest to sync first (KW.sync(), the SDK's
 //                                      sync()).
-//   ?datastore=idb|opfs                this load only: where the data disk is kept. Default: opfs
+//   ?datastore=idb|opfs|turso          this load only: where the data disk is kept. Default: turso (a Turso
+//                                      database in OPFS, synced to Turso Cloud by a worker of its own:
+//                                      src/turso/), opfs where it cannot run
 //                                      (the SDK's OpfsDisk, extent files in the origin private
 //                                      file system, written by the kernel worker with synchronous
 //                                      handles) in worker mode where OPFS works (a secure context,
@@ -382,7 +384,7 @@ export interface Config {
 	/** The data disk's size in GiB (?datasize=; DATA_SIZE_DEFAULT): openDataDisk()'s `size`. */
 	dataSizeGiB: number;
 	/** Where this load keeps the data disk (?datastore=, datastoreFor()): OPFS in worker mode where it works, else IndexedDB. boot.ts may still fall back to IndexedDB (OPFS refused, a migration that did not fit). */
-	datastore: "idb" | "opfs";
+	datastore: "idb" | "opfs" | "turso";
 	/** Why this load keeps it in IndexedDB although OPFS would be the default or ?datastore=opfs asks for it, or null. */
 	datastoreWhy: string | null;
 	/** ?root=initramfs: safe mode (kw.root=initramfs) for this boot, else null. */
@@ -637,11 +639,12 @@ function takeOnce(key: string): string | null {
  * synchronous file handles), else IndexedDB; with why when it is not OPFS
  * for a reason other than the URL's.
  */
-export function datastoreFor(param: string | null, worker: boolean, blocker: string | null = opfsBlocker()): { datastore: "idb" | "opfs"; why: string | null } {
+export function datastoreFor(param: string | null, worker: boolean, blocker: string | null = opfsBlocker()): { datastore: "idb" | "opfs" | "turso"; why: string | null } {
 	if (param === "idb") return { datastore: "idb", why: null };
-	if (!worker) return { datastore: "idb", why: param === "opfs" ? "OPFS needs worker mode (this load runs the kernel on the page's thread)" : null };
+	if (!worker) return { datastore: "idb", why: param === "opfs" || param === "turso" ? `${param === "turso" ? "Turso" : "OPFS"} needs worker mode (this load runs the kernel on the page's thread)` : null };
 	if (blocker) return { datastore: "idb", why: blocker };
-	return { datastore: "opfs", why: null };
+	// this fork's default: the Turso database (its replica lives in OPFS too)
+	return { datastore: param === "opfs" ? "opfs" : "turso", why: null };
 }
 
 const isCoarse = (): boolean => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;

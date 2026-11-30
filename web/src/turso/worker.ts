@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+// The Turso worker: the data disk's store (?datastore=turso). It owns one
+// Turso database, a local replica in OPFS (@tursodatabase/sync-wasm) of a
+// database in Turso Cloud, reached through the page's server
+// (server/turso-proxy.ts adds the token). The kernel worker's TursoStore
+// (js/web/turso-store.ts) asks it for blocks and hands it saves over a
+// BroadcastChannel; each save is one local transaction, and pushing to the
+// cloud happens here, later and in the background, so neither the guest nor
+// the page waits for the network. Status goes to the page on the channel
+// "<name>:status".
+//
+// Tables: blocks(b, data) the 4 KiB blocks by number (an empty blob reads as
+// zeros), meta(k, v) JSON values: identity, initialized, uid, gen, reset,
+// and session rows (src/turso/session.ts) beside them.
+import { installLocalStorage } from "./local-storage.ts";
+
+type Req = { id: number; op: string; args: unknown[] };
+const params = new URL(self.location.href).searchParams;
+const name = params.get("channel") ?? "kwturso";
+const path = params.get("path") ?? "kwdata-turso.db";
+const remote = params.get("remote"); // absolute URL of the proxy, or null: local only
+const pushDelay = Number(params.get("pushms") ?? 2000);
+
+const rpc = new BroadcastChannel(name);
+const status = new BroadcastChannel(`${name}:status`);
+const say = (m: Record<string, unknown>) => status.postMessage({ ...m, t: Date.now() });
+
+let db: any;
+let ls: { flush(): Promise<void> };
+const state = { commits: 0, committedBytes: 0, queuedBlocks: 0, queuedBytes: 0, pushes: 0, pushMs: 0, pulls: 0, saves: 0, savedBytes: 0, pendingSaves: 0, lastPush: 0, error: null as string | null, remote: !!remote };
+
+async function start() {
+	ls = await installLocalStorage();
+	// The package runs its engine on a page's thread and treats any worker as its own I/O worker
+	// (database-wasm-common isWebWorker(): self instanceof WorkerGlobalScope). Here the engine is meant
+	// to be in this worker, so the check must fail; the I/O worker it starts sees a normal worker scope.
+	(self as unknown as { WorkerGlobalScope: unknown }).WorkerGlobalScope = undefined;
+	const { connect } = await import("@tursodatabase/sync-wasm/vite");
+	const t0 = performance.now();
+	// (a first connect bootstraps the replica from the cloud; it has failed once in a while with "offset is out
+	// of bounds" in the sync engine's fetch, and worked when tried again)
+	for (let attempt = 1; ; attempt++) {
+		try {
+			db = await connect(remote ? { path, url: remote, clientName: "unkernel-page", longPollTimeoutMs: 0 } : { path, url: null as unknown as string });
+			break;
+		} catch (e) {
+			if (attempt >= 4) throw e;
+			say({ type: "retry", what: "connect", attempt, error: (e as Error).message });
+			await new Promise((r) => setTimeout(r, 500 * attempt));
+		}
+	}
+	await db.exec("CREATE TABLE IF NOT EXISTS blocks (b INTEGER PRIMARY KEY, data BLOB NOT NULL)");
+	await db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+	await db.exec("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, meta TEXT NOT NULL)");
+	await db.exec("CREATE TABLE IF NOT EXISTS session_chunks (sid TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sid, i))");
+	if (remote) {
+		const p0 = performance.now();
+		try { await db.pull(); state.pulls++; } catch (e) { state.error = `pull: ${(e as Error).message}`; }
+		say({ type: "pulled", ms: Math.round(performance.now() - p0) });
+	}
+	await ls.flush();
+	say({ type: "ready", ms: Math.round(performance.now() - t0), ...state });
+}
+
+// Prepared statements, kept (sync-wasm's prepare() is asynchronous; a statement is reset by each run).
+const stmts = new Map<string, any>();
+async function st(sql: string) { let s = stmts.get(sql); if (!s) { s = await db.prepare(sql); stmts.set(sql, s); } return s; }
+const getMeta = async (k: string) => {
+	const r = await (await st("SELECT v FROM meta WHERE k = ?")).get(k);
+	return r ? JSON.parse(r.v) : undefined;
+};
+const putMeta = async (k: string, v: unknown) => (v === undefined ? (await st("DELETE FROM meta WHERE k = ?")).run(k) : (await st("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")).run(k, JSON.stringify(v)));
+const newUid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const blob = (u: Uint8Array) => (u.length ? u : new Uint8Array(0));
+
+// One transaction at a time on the one connection: the operations below and drainLoop() both take this lock.
+let txLock: Promise<void> = Promise.resolve();
+async function locked<T>(fn: () => Promise<T>): Promise<T> {
+	const prev = txLock; let release!: () => void;
+	txLock = new Promise<void>((r) => { release = r; });
+	await prev;
+	try { return await fn(); } finally { release(); }
+}
+const tx = <T>(fn: () => Promise<T>): Promise<T> => locked(async () => {
+	await db.exec("BEGIN");
+	try { const r = await fn(); await db.exec("COMMIT"); return r; } catch (e) { await db.exec("ROLLBACK").catch(() => {}); throw e; }
+});
+
+// One request at a time: the store's operations are each one transaction.
+let chain: Promise<unknown> = Promise.resolve();
+const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
+	async identity() {
+		if (await getMeta("reset")) return undefined;
+		return await getMeta("identity");
+	},
+	async meta() {
+		const [identity, initialized, uid, gen, reset, fenced] = await Promise.all(["identity", "initialized", "uid", "gen", "reset", "fenced"].map(getMeta));
+		return { identity, initialized: !!initialized, uid, gen: typeof gen === "number" ? gen : 0, reset: !!reset, fenced };
+	},
+	async open(identity: string, { onMismatch = "refuse", write = true }: { onMismatch?: string; write?: boolean } = {}) {
+		return tx(async () => {
+			let [id, init, gen, uid] = await Promise.all(["identity", "initialized", "gen", "uid"].map(getMeta));
+			if (await getMeta("reset")) {
+				if (!write) return { keys: [], initialized: false, gen: 0 };
+				await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta");
+				id = init = gen = uid = undefined;
+			}
+			if (id !== undefined && id !== identity) {
+				if (onMismatch !== "clear" || !write) return { keys: [], initialized: !!init, mismatch: String(id) };
+				await db.exec("DELETE FROM blocks");
+				await putMeta("initialized", undefined); await putMeta("gen", undefined);
+				const nu = newUid(); await putMeta("uid", nu); await putMeta("identity", identity);
+				return { keys: [], initialized: false, cleared: String(id), gen: 0, uid: nu };
+			}
+			if (id === undefined && write) await putMeta("identity", identity);
+			if (typeof uid !== "string" && write) await putMeta("uid", (uid = newUid()));
+			const rows = await (await st("SELECT b FROM blocks")).all();
+			return { keys: rows.map((r: { b: number }) => Number(r.b)), initialized: !!init, gen: typeof gen === "number" ? gen : 0, uid };
+		});
+	},
+	async getBlocks(blocks: number[]) {
+		const out: Array<[number, Uint8Array]> = [], rest: number[] = [];
+		// accepted but not yet committed: the newest record wins (a deleted block is absent)
+		for (const b of blocks) {
+			const v = queued.has(b) ? queued.get(b) : committing.has(b) ? committing.get(b) : undefined;
+			if (v === undefined) { if (!queued.has(b) && !committing.has(b)) rest.push(b); }
+			else if (v !== DELETED) out.push([b, v]);
+		}
+		blocks = rest;
+		for (let i = 0; i < blocks.length; i += 512) {
+			const part = blocks.slice(i, i + 512);
+			const rows = await (await st(`SELECT b, data FROM blocks WHERE b IN (${part.map(() => "?").join(",")})`)).all(...part);
+			for (const r of rows) out.push([Number(r.b), new Uint8Array(r.data)]);
+		}
+		return out;
+	},
+	// A save is accepted into the write-behind queue (answered at once) and committed by drainLoop().
+	async save(puts: Array<[number, Uint8Array]>, dels: number[] = [], meta?: { gen: number }) {
+		for (const [b, v] of puts) { const old = queued.get(b); if (old && old !== DELETED) queuedBytes -= old.length; queued.set(b, blob(v)); queuedBytes += v.length; }
+		for (const b of dels) { const old = queued.get(b); if (old && old !== DELETED) queuedBytes -= old.length; queued.set(b, DELETED); }
+		if (meta) queuedGen = meta.gen;
+		state.saves++; state.savedBytes += puts.length * 4096; state.queuedBlocks = queued.size; state.queuedBytes = queuedBytes;
+		kickDrain();
+		// backpressure: the flush waits while the queue is past its limit
+		while (queuedBytes > QUEUE_LIMIT) await new Promise<void>((r) => drainedWaiters.push(r));
+	},
+	async drain() { while (queued.size || committing.size || queuedGen !== undefined) { kickDrain(); await new Promise<void>((r) => drainedWaiters.push(r)); } },
+	async seed(entries: Array<[number, Uint8Array]>, identity: string) {
+		const uid = newUid();
+		await tx(async () => {
+			await db.exec("DELETE FROM blocks");
+			const put = (await st("INSERT INTO blocks (b, data) VALUES (?, ?)"));
+			for (const [b, v] of entries) await put.run(b, blob(v));
+			await putMeta("identity", identity); await putMeta("initialized", true); await putMeta("uid", uid);
+			await putMeta("gen", undefined); await putMeta("reset", undefined);
+		});
+		schedulePush();
+		return uid;
+	},
+	async relabel(from: string, to: string, extra: Record<string, unknown> = {}) {
+		return tx(async () => {
+			if (await getMeta("reset") || await getMeta("identity") !== from) return false;
+			await putMeta("identity", to);
+			for (const [k, v] of Object.entries(extra)) await putMeta(k, v);
+			schedulePush();
+			return true;
+		});
+	},
+	async putMeta(entries: Record<string, unknown>) { await tx(async () => { for (const [k, v] of Object.entries(entries)) await putMeta(k, v); }); schedulePush(); },
+	async clear() { await tx(async () => { await db.exec("DELETE FROM blocks"); await db.exec("DELETE FROM meta"); }); schedulePush(); },
+	async count() { return Number((await (await st("SELECT count(*) AS n FROM blocks")).get()).n); },
+	async readAll() { return (await (await st("SELECT b, data FROM blocks")).all()).map((r: any) => [Number(r.b), new Uint8Array(r.data)]); },
+	// sessions (a suspended machine): src/turso/session.ts
+	async sessionPut(id: string, meta: unknown, chunks: Array<[number, Uint8Array]>, keep: string[] = []) {
+		await tx(async () => {
+			await (await st("INSERT OR REPLACE INTO sessions (id, meta) VALUES (?, ?)")).run(id, JSON.stringify(meta));
+			await (await st("DELETE FROM session_chunks WHERE sid = ?")).run(id);
+			const put = (await st("INSERT INTO session_chunks (sid, i, data) VALUES (?, ?, ?)"));
+			for (const [i, d] of chunks) await put.run(id, i, d);
+			if (keep.length) await (await st(`DELETE FROM sessions WHERE id NOT IN (${keep.map(() => "?").join(",")})`)).run(...keep);
+		});
+		schedulePush(0);
+	},
+	async sessionList() { return (await (await st("SELECT id, meta FROM sessions")).all()).map((r: any) => ({ id: r.id, meta: JSON.parse(r.meta) })); },
+	async sessionGet(id: string) {
+		const rows = await (await st("SELECT i, data FROM session_chunks WHERE sid = ? ORDER BY i")).all(id);
+		return rows.map((r: any) => [Number(r.i), new Uint8Array(r.data)]);
+	},
+	async sessionDelete(id: string) { await tx(async () => { await (await st("DELETE FROM sessions WHERE id = ?")).run(id); await (await st("DELETE FROM session_chunks WHERE sid = ?")).run(id); }); schedulePush(); },
+	async sync() { await pushNow(); return { ...state }; },
+	async pull() { const t0 = performance.now(); await locked(() => db.pull()); state.pulls++; await ls.flush(); return { ms: Math.round(performance.now() - t0) }; },
+	async stats() { return { ...state, db: await db.stats?.().catch(() => null) }; },
+	async bench2(mb: number, rowKiB: number, perTx: number, pragma = "") {
+		if (pragma) for (const p of pragma.split(";")) if (p) await db.exec(p);
+		await db.exec("CREATE TABLE IF NOT EXISTS bench (b INTEGER PRIMARY KEY, data BLOB NOT NULL)");
+		const data = new Uint8Array(rowKiB * 1024); for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, Math.min(data.length, i + 32768)));
+		const n = Math.ceil((mb * 1048576) / data.length), t0 = performance.now();
+		const put = await st("INSERT OR REPLACE INTO bench (b, data) VALUES (?, ?)");
+		for (let i = 0; i < n; i += perTx) await tx(async () => { for (let k = i; k < Math.min(n, i + perTx); k++) { data[0] = k & 255; await put.run(k, data); } });
+		const writeMs = performance.now() - t0;
+		await db.exec("DROP TABLE bench");
+		return { mb, rowKiB, perTx, rows: n, writeMs: Math.round(writeMs), mbps: +(mb / (writeMs / 1000)).toFixed(2), pragma };
+	},
+	async bench(n: number, perTx: number) {
+		await db.exec("CREATE TABLE IF NOT EXISTS bench (b INTEGER PRIMARY KEY, data BLOB NOT NULL)");
+		const data = new Uint8Array(4096); crypto.getRandomValues(data.subarray(0, 2048));
+		const t0 = performance.now();
+		for (let i = 0; i < n; i += perTx) await tx(async () => { const put = (await st("INSERT OR REPLACE INTO bench (b, data) VALUES (?, ?)")); for (let k = i; k < Math.min(n, i + perTx); k++) { data[0] = k & 255; await put.run(k, data); } });
+		const writeMs = performance.now() - t0;
+		const t1 = performance.now(); await (await st("SELECT sum(length(data)) AS s FROM bench")).get(); const readMs = performance.now() - t1;
+		let pushMs = -1; if (remote) { const t2 = performance.now(); await db.push(); pushMs = performance.now() - t2; }
+		await db.exec("DROP TABLE bench"); if (remote) await db.push();
+		return { n, perTx, mb: (n * 4096) / 1048576, writeMs: Math.round(writeMs), mbps: +((n * 4096) / 1048576 / (writeMs / 1000)).toFixed(2), readMs: Math.round(readMs), pushMs: Math.round(pushMs) };
+	},
+};
+
+// The write-behind queue: block -> its newest record (DELETED: the record goes), in the order saves came.
+// drainLoop() takes everything queued so far as one batch and commits it in one transaction, so what the
+// database holds is always the disk as it was at some flush (a prefix of the saves), which ext4's journal
+// handles as it handles a power cut. `committing` is the batch in flight (reads see it until it commits).
+const DELETED = new Uint8Array(0) as Uint8Array & { deleted?: true };
+const QUEUE_LIMIT = Number(params.get("queuemb") ?? 256) * 1048576;
+let queued = new Map<number, Uint8Array>(), committing = new Map<number, Uint8Array>(), queuedBytes = 0;
+let queuedGen: number | undefined, draining = false;
+const drainedWaiters: Array<() => void> = [];
+const wakeDrained = () => { for (const f of drainedWaiters.splice(0)) f(); };
+function kickDrain() { if (!draining) { draining = true; void drainLoop(); } }
+async function drainLoop() {
+	await ready;
+	while (queued.size || queuedGen !== undefined) {
+		committing = queued; queued = new Map();
+		const gen = queuedGen; queuedGen = undefined;
+		let bytes = 0; for (const v of committing.values()) bytes += v.length;
+		queuedBytes -= bytes;
+		const t0 = performance.now();
+		try {
+			await tx(async () => {
+				const put = await st("INSERT OR REPLACE INTO blocks (b, data) VALUES (?, ?)"), del = await st("DELETE FROM blocks WHERE b = ?");
+				for (const [b, v] of committing) { if (v === DELETED) await del.run(b); else await put.run(b, v); }
+				if (gen !== undefined) await putMeta("gen", gen);
+			});
+		} catch (e) {
+			// put it back in front of what came since, and try again shortly
+			for (const [b, v] of queued) committing.set(b, v);
+			queued = committing; queuedBytes += bytes; if (gen !== undefined && queuedGen === undefined) queuedGen = gen;
+			committing = new Map();
+			state.error = `commit: ${(e as Error).message}`; say({ type: "error", error: state.error });
+			await new Promise((r) => setTimeout(r, 1000));
+			continue;
+		}
+		const n = committing.size; committing = new Map();
+		state.commits++; state.committedBytes += bytes; state.pendingSaves++; state.queuedBlocks = queued.size; state.queuedBytes = queuedBytes;
+		say({ type: "committed", blocks: n, mb: +(bytes / 1048576).toFixed(2), ms: Math.round(performance.now() - t0), queued: queued.size });
+		wakeDrained();
+		schedulePush();
+	}
+	draining = false;
+	wakeDrained();
+}
+
+// Pushing: after a save, once nothing was saved for pushDelay ms (or at once), one push at a time.
+let pushTimer: ReturnType<typeof setTimeout> | null = null, pushing: Promise<void> | null = null, again = false;
+function schedulePush(delay = pushDelay) {
+	if (!remote) return;
+	if (pushTimer) clearTimeout(pushTimer);
+	pushTimer = setTimeout(() => { pushTimer = null; void pushNow(); }, delay);
+}
+async function pushNow(): Promise<void> {
+	if (!remote) return;
+	if (pushing) { again = true; return pushing; }
+	pushing = (async () => {
+		const t0 = performance.now(), pending = state.pendingSaves;
+		say({ type: "pushing", pending });
+		try {
+			await locked(() => db.push());
+			state.pushes++; state.pendingSaves = Math.max(0, state.pendingSaves - pending); state.lastPush = Date.now(); state.error = null;
+			state.pushMs = Math.round(performance.now() - t0);
+			await ls.flush();
+			say({ type: "pushed", ms: state.pushMs, ...state });
+		} catch (e) {
+			state.error = `push: ${(e as Error).message}`;
+			say({ type: "error", error: state.error });
+			setTimeout(() => schedulePush(0), 5000);
+		}
+	})().finally(() => { pushing = null; if (again) { again = false; schedulePush(0); } });
+	return pushing;
+}
+
+const ready = start().catch((e) => { state.error = `start: ${(e as Error)?.message ?? e}`; say({ type: "error", error: state.error }); throw e; });
+rpc.onmessage = (e: MessageEvent<Req>) => {
+	const m = e.data;
+	if (!m || typeof m.op !== "string") return;
+	const run = async () => {
+		await ready;
+		const f = ops[m.op];
+		if (!f) throw new Error(`unknown op ${m.op}`);
+		return f(...(m.args ?? []));
+	};
+	const p = chain.then(run, run);
+	chain = p.catch(() => {});
+	p.then((result) => rpc.postMessage({ re: m.id, ok: true, result }), (err) => rpc.postMessage({ re: m.id, ok: false, error: `${(err as Error)?.name ?? "Error"}: ${(err as Error)?.message ?? err}` }));
+};
+self.postMessage({ type: "started", channel: name });

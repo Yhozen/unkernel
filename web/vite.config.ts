@@ -59,6 +59,7 @@ import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
+import { tursoProxy } from "./server/turso-proxy.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -184,6 +185,8 @@ export default defineConfig({
 	// The SDK's worker mode (?worker=1): js/web/worker.ts starts a module worker.
 	worker: { format: "es" },
 	plugins: [
+		// Turso Cloud for the data disk (?datastore=turso), its token added on the server (server/turso-proxy.ts)
+		{ name: "unkernel:turso", configureServer(server) { server.middlewares.use(tursoProxy()); } },
 		{
 			// __KW_BUILD__ reads the base's banner, so the kernel is picked (and
 			// fetched) first, before the build resolves anything.
@@ -218,7 +221,7 @@ export default defineConfig({
 			configureServer(server) {
 				server.middlewares.use((req, res, next) => {
 					const url = (req.url ?? "").split("?")[0]!;
-					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html") return next();
+					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html" && url !== "/turso-probe.html") return next();
 					readFile(path.join(import.meta.dirname, url.slice(1)), "utf8")
 						.then((html) => server.transformIndexHtml(url, html))
 						.then((html) => {

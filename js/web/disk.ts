@@ -4,6 +4,7 @@
 // requests) under a copy-on-write overlay that is saved in IndexedDB, and
 // the persistent data disk (an ext4 file system kept in IndexedDB, or in
 // OPFS extent files: core/opfs-disk.ts, web/opfs.ts).
+import { TursoStore } from "./turso-store.ts";
 import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, type KwsparseImage } from "../core/kwsparse.ts";
@@ -413,7 +414,7 @@ export const DATA_DISK_NAME = "kwdata";
 export const DATA_DISK_VERSION = "v1";
 
 /** Where a data disk is kept: "idb" (IndexedDB, the default) or "opfs" (OPFS extent files, in a dedicated worker only). */
-export type DataDiskBackend = "idb" | "opfs";
+export type DataDiskBackend = "idb" | "opfs" | "turso";
 
 export interface DataDiskNameOptions {
 	/** Default "kwdata". */
@@ -488,6 +489,8 @@ export interface OpenDataDiskOptions extends DataDiskNameOptions {
 	onError?: (err: unknown) => void;
 	/** OPFS: how long to wait for a disk another worker still holds (a closing one), in ms (default 5000; then DiskInUseError). */
 	waitMs?: number;
+	/** Turso: the BroadcastChannel of the page's Turso worker, which keeps the store (turso-store.ts). */
+	channel?: string;
 }
 
 /**
@@ -504,7 +507,7 @@ export interface OpenDataDiskOptions extends DataDiskNameOptions {
  * whose making was cut off is made again from the template.
  */
 export function openDataDisk(o: OpenDataDiskOptions & { backend: "opfs" }): Promise<OpfsDisk>;
-export function openDataDisk(o: OpenDataDiskOptions & { backend?: "idb" }): Promise<CowDisk>;
+export function openDataDisk(o: OpenDataDiskOptions & { backend?: "idb" | "turso" }): Promise<CowDisk>;
 export function openDataDisk(o: OpenDataDiskOptions): Promise<CowDisk | OpfsDisk>;
 export function openDataDisk(o: OpenDataDiskOptions): Promise<CowDisk | OpfsDisk> {
 	return o.backend === "opfs" ? openOpfsDataDisk(o) : openIdbDataDisk(o);
@@ -520,11 +523,14 @@ const wantSize = (tpl: KwsparseImage, size: number | undefined) =>
 	size !== undefined && size > 0 ? Math.max(tpl.size, Math.floor(size / BLOCK) * BLOCK) : undefined;
 
 async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, template, mode = "persistent",
-	snapshotLimit = 64 * 1048576, size, log = (m) => console.warn(m), onError }: OpenDataDiskOptions): Promise<CowDisk> {
+	snapshotLimit = 64 * 1048576, size, log = (m) => console.warn(m), onError, backend, channel }: OpenDataDiskOptions): Promise<CowDisk> {
 	const tpl = await decodeTemplate(template);
-	const haveIdb = typeof indexedDB !== "undefined";
+	// backend "turso": the same disk over a TursoStore (the page's Turso worker keeps the database)
+	const turso = backend === "turso";
+	if (turso && !channel) throw new Error("the Turso data disk needs the Turso worker's channel");
+	const haveIdb = turso || typeof indexedDB !== "undefined";
 	const want = wantSize(tpl, size);
-	const { store } = dataDiskStore(0, { name, version, log });
+	const store: IdbStore | TursoStore = turso ? new TursoStore({ channel: channel!, log }) : dataDiskStore(0, { name, version, log }).store;
 	const idOf = (n: number) => dataDiskStore(n, { name, version }).identity;
 
 	if (mode !== "persistent" || !haveIdb) {
@@ -552,7 +558,7 @@ async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERS
 		return d;
 	}
 
-	await warnOtherVersions(name, version, log);
+	if (!turso) await warnOtherVersions(name, version, log);
 	// The saved size (another format's identity: none, and the open below refuses it), grown to `want`.
 	const savedId = await store.identity();
 	if (savedId !== undefined && isFencedIdentity(savedId)) {
@@ -576,7 +582,7 @@ async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERS
 		const uid = await store.seed(tpl.indices.map((b, i) => [b, tpl.block(i).slice()]), identity);
 		d.adoptStore({ keys: new Set(tpl.indices), initialized: true, gen: 0, uid }, identity);
 		d.seeded = true;
-		log(`[host] data disk: created from the template (${tpl.indices.length} blocks) in IndexedDB ${store.name}`);
+		log(`[host] data disk: created from the template (${tpl.indices.length} blocks) in ${turso ? "Turso" : "IndexedDB"} ${store.name}`);
 	} else {
 		d.adoptStore(st, identity);
 	}
