@@ -232,8 +232,11 @@ test("bounded cuts: complete only when nothing changed is left over; a seal refu
 	await new Promise((r) => setTimeout(r, 20));
 	assert.equal(done, false, "no cut while paused");
 	d.snapshotSeal(); // allowed: no cut runs
+	const forced = await t.cut({ all: true }); // the snapshot's own cut runs while paused, ahead of the waiting one
+	assert.equal(forced!.records, 1);
+	assert.equal(done, false);
 	t.resume();
-	assert.equal((await later)!.records, 1);
+	assert.equal(await later, null, "the waiting cut found nothing left");
 });
 
 test("discards are sent as zero blocks; a sweep lets the segments before it go", async () => {

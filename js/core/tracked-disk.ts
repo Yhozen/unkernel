@@ -396,12 +396,14 @@ export class Tracker {
 	/**
 	 * Cut: a segment of the changed (then the sweep's) blocks, at most
 	 * `segmentBlocks` of them (`all`: no limit, for a parked machine). Null if
-	 * there was nothing to send. Cuts run one at a time.
+	 * there was nothing to send. Cuts run one at a time. While paused, a cut
+	 * waits for resume(), except one with `all`: the snapshot's own, made once
+	 * the disks are sealed (no write can come then).
 	 */
-	cut({ all = false }: { all?: boolean } = {}): Promise<SegmentMeta | null> {
+	async cut({ all = false }: { all?: boolean } = {}): Promise<SegmentMeta | null> {
+		if (!all) while (this.#paused) await this.#paused;
 		const run = async () => {
 			if (this.#closed) throw new Error(`${this.disk.name}: not tracked any more`);
-			while (this.#paused) await this.#paused;
 			return this.#cut(all);
 		};
 		const r = this.#chain.then(run, run);

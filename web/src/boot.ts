@@ -1215,6 +1215,10 @@ export function start(): void {
 		let tSnap = 0, tStored = 0, bytes = 0, saved = 0, wrote = false;
 		let nowHeld!: () => void;
 		const holding = new Promise<void>((r) => { nowHeld = r; });
+		// ?datastore=sync: no cut of the disk may run at the snapshot point (it holds the disk); the session's own
+		// cut, once the disks are sealed, runs in saveSession; cuts go on after the commit (the upload, while held).
+		const synced = cfg.datastore === "sync" ? turso : null;
+		if (synced) await synced.call("pause");
 		const p = target.snapshot({
 			commitTimeoutMs: SUSPEND_COMMIT_MS,
 			commit: async (snap, signal) => {
@@ -1227,6 +1231,7 @@ export function start(): void {
 				}, signal);
 				wrote = true;
 				tStored = performance.now() - t0;
+				if (synced) void synced.call("resume");
 				// Committed only after the snapshot was given up (the timeout): the machine runs on past it.
 				if (signal.aborted) {
 					await clearSession(saved).catch(() => { strandedSaved = saved; });
@@ -1256,6 +1261,7 @@ export function start(): void {
 			ui.hostLog(`[host] suspended${autoSuspending ? " in the background" : ""}: ${fmtMiB(bytes)} saved in this browser (parked and copied in ${fmtS(tSnap)}, stored in ${fmtS(tStored - tSnap)}, stopped after ${fmtS(performance.now() - t0)})`);
 			return { bytes, ms: performance.now() - t0 };
 		} catch (e) {
+			if (synced) void synced.call("resume");
 			// Written, but given up after all (the commit's timeout came first): the machine runs on past it, so it is not this machine's.
 			if (wrote && e instanceof SnapshotCommitError) await clearSession(saved).catch(() => { strandedSaved = saved; });
 			if (ended()) throw e;
