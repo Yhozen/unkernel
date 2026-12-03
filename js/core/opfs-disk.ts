@@ -166,7 +166,8 @@ export interface OpfsDiskStats {
 const newUid = (): string => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 let crcTable: Uint32Array | undefined;
-function crc32(b: Uint8Array): number {
+/** CRC-32 (IEEE), as the header slots use (also js/core/tracked-disk.ts's segments). */
+export function crc32(b: Uint8Array): number {
 	if (!crcTable) {
 		crcTable = new Uint32Array(256);
 		for (let n = 0; n < 256; n++) {
@@ -352,6 +353,24 @@ export class OpfsDisk implements BlockDevice {
 	/** The requests waiting on extents, if any (settled()/requestSync() wait for them). */
 	get saving(): Promise<void> | null {
 		return this.#tails.size ? Promise.all(this.#tails.values()).then(noop) : null;
+	}
+
+	/** Extent `x` exists as a file (a missing one reads as zeros). */
+	hasExtent(x: number): boolean {
+		return this.#present.has(x);
+	}
+
+	/**
+	 * Take `uid` and `gen` (another copy's, after its blocks were applied here:
+	 * js/core/tracked-disk.ts, web/src/sync/), so a snapshot made with that copy
+	 * resumes on this one. Nothing may be in flight; the next write starts gen + 1.
+	 */
+	async restamp(uid: string, gen: number): Promise<void> {
+		this.#check();
+		await this.#idle();
+		this.#flushDirty();
+		this.#writeHeader({ ...this.header!, uid, gen });
+		this.#sealed = true;
 	}
 
 	/** Extent files, and the bytes they hold as far as known (what the browser charges for). */
