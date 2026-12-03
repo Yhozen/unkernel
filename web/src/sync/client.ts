@@ -41,6 +41,9 @@ export function startSyncWorker({ machine, base, size, spec, pushMs = 2000 }: { 
 	};
 	const listeners: Array<(s: Record<string, any>) => void> = [];
 	const call = <T = unknown>(op: string, ...args: unknown[]) => new Promise<T>((res, rej) => { const n = ++id; waiting.set(n, [res, rej]); rpc.postMessage({ id: n, op, args }); });
+	/** call() on the worker's own port, moving `transfer` (large bytes: a session) rather than copying them; its answer is moved too. */
+	const callMoving = <T = unknown>(op: string, args: unknown[], transfer: Transferable[] = []) => new Promise<T>((res, rej) => { const n = ++id; waiting.set(n, [res, rej]); w.postMessage({ id: n, op, args }, transfer); });
+	w.addEventListener("message", (e) => rpc.onmessage?.(e as MessageEvent));
 	status.onmessage = (e) => { for (const f of listeners) f(e.data); };
 	const ready = new Promise<Record<string, any>>((res, rej) => {
 		w.addEventListener("error", (e) => rej(new Error(e.message || "the sync worker failed to start")));
@@ -53,7 +56,7 @@ export function startSyncWorker({ machine, base, size, spec, pushMs = 2000 }: { 
 		status.addEventListener("message", onLoad);
 	});
 	return {
-		channel, ready, call,
+		channel, ready, call, callMoving,
 		onStatus: (fn) => { listeners.push(fn); },
 		terminate: () => { w.terminate(); rpc.close(); status.close(); },
 	};

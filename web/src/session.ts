@@ -111,7 +111,7 @@ export interface SessionDevices {
 
 // With the data disk in Turso (?datastore=turso), the session goes to the same database (src/turso/worker.ts),
 // written after the disk's queued saves and pushed with them, so another device pulls both and resumes it.
-let turso: (() => Promise<{ call<T = unknown>(op: string, ...args: unknown[]): Promise<T> }>) | null = null;
+let turso: (() => Promise<{ call<T = unknown>(op: string, ...args: unknown[]): Promise<T>; callMoving?<T = unknown>(op: string, args: unknown[], transfer?: Transferable[]): Promise<T> }>) | null = null;
 export function useTursoSessions(worker: typeof turso): void { turso = worker; }
 
 const reqP = <T>(r: IDBRequest<T>): Promise<T> =>
@@ -160,7 +160,7 @@ export async function sessionInfo(): Promise<SessionMeta | null> {
 
 /** The saved snapshot, decoded. */
 export async function loadSession(): Promise<KernelSnapshot> {
-	if (turso) return decodeSnapshot(await (await turso()).call<Uint8Array>("sessionGet"));
+	if (turso) { const w = await turso(); return decodeSnapshot(await (w.callMoving ? w.callMoving<Uint8Array>("sessionGet", []) : w.call<Uint8Array>("sessionGet"))); }
 	const b = await run("readonly", (s) => reqP(s.get("bytes")));
 	if (!(b instanceof Blob)) throw new Error("the suspended session has no snapshot data");
 	return decodeSnapshot(new Uint8Array(await b.arrayBuffer()));
@@ -173,15 +173,17 @@ export async function loadSession(): Promise<KernelSnapshot> {
  */
 export async function saveSession(snap: KernelSnapshot, meta: Omit<SessionMeta, "fingerprint" | "memoryMiB" | "cpus" | "disks" | "bytes">, signal?: AbortSignal): Promise<number> {
 	const bytes = encodeSnapshot(snap);
-	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>]);
 	const full: SessionMeta = { ...meta, fingerprint: snap.fingerprint, memoryMiB: snap.memory.byteLength / 1048576, cpus: snap.cpus ?? 1, disks: snap.disks, bytes: bytes.length };
 	if (turso) {
 		signal?.throwIfAborted();
-		const r = await (await turso()).call<Record<string, number>>("sessionPut", full, bytes);
+		const w = await turso();
+		// moved to the worker (the bytes are not used here after): a large session is not copied
+		const r = await (w.callMoving ? w.callMoving<Record<string, number>>("sessionPut", [full, bytes], [bytes.buffer as ArrayBuffer]) : w.call<Record<string, number>>("sessionPut", full, bytes));
 		console.log(`[host] session: saved in the state file: ${r.chunks} chunks of 64 KiB, ${r.fresh} new (${r.gzipMiB} MiB gzipped), hashed in ${r.hashMs} ms, written in ${r.writeMs} ms`);
 		signal?.throwIfAborted();
-		return bytes.length;
+		return full.bytes;
 	}
+	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>]);
 	await run("readwrite", (s) => {
 		s.put(blob, "bytes");
 		s.put(full, "meta");

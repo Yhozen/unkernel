@@ -6,6 +6,8 @@ import workerUrl from "./worker.ts?worker&url";
 export interface TursoWorker {
 	channel: string;
 	call<T = unknown>(op: string, ...args: unknown[]): Promise<T>;
+	/** The sync worker's: call() on the worker's port, moving `transfer` and the answer's bytes rather than copying them. */
+	callMoving?<T = unknown>(op: string, args: unknown[], transfer?: Transferable[]): Promise<T>;
 	onStatus(fn: (s: Record<string, any>) => void): void;
 	ready: Promise<Record<string, any>>;
 	terminate(): void;

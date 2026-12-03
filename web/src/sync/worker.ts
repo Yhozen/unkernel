@@ -681,15 +681,22 @@ const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 	},
 };
 
-rpc.onmessage = async (e: MessageEvent<{ id: number; op: string; args: unknown[] }>) => {
-	const { id, op, args } = e.data ?? {};
+/** One operation; `reply` answers on the channel it came from. */
+async function handle(m: { id: number; op: string; args: unknown[] } | undefined, reply: (msg: Record<string, unknown>, transfer?: Transferable[]) => void) {
+	const { id, op, args } = m ?? ({} as never);
 	if (id === undefined || !ops[op]) return;
 	try {
-		rpc.postMessage({ re: id, ok: true, result: await ops[op]!(...(args ?? [])) });
+		const result = await ops[op]!(...(args ?? []));
+		// Large bytes (a session) are moved, not copied: only on the worker's own port.
+		reply({ re: id, ok: true, result }, result instanceof Uint8Array ? [result.buffer as ArrayBuffer] : []);
 	} catch (err) {
 		const msg = (err as Error)?.message ?? String(err);
 		say({ type: "error", error: `${op}: ${msg}` });
-		rpc.postMessage({ re: id, ok: false, error: msg });
+		reply({ re: id, ok: false, error: msg });
 	}
-};
+}
+rpc.onmessage = (e: MessageEvent) => { void handle(e.data, (msg) => rpc.postMessage(msg)); };
+// The page's calls that carry or return large bytes (sessionPut, sessionGet) come on the worker's port, whose
+// postMessage can transfer them: a 500 MiB session is not copied (client.ts callMoving()).
+self.onmessage = (e: MessageEvent) => { void handle(e.data, (msg, transfer) => (self as unknown as Worker).postMessage(msg, transfer ?? [])); };
 say({ type: "loaded" });
