@@ -627,6 +627,8 @@ function sessionMismatch(meta, want) {
 	}
 	return null;
 }
+/** The session's needs a URL can set (sessionUrl()); any other mismatch is not fixed by a reload. */
+const URL_SETTING = { cpus: "cpus", memoryMiB: "mem", codec2: "codec2", wayland: "wayland", net: "net" };
 /** This page's URL with the query a session was saved with. */
 function sessionUrl(meta) {
 	const u = new URL(location.href);
@@ -959,7 +961,7 @@ async function main() {
 		if (bad?.key === "kernel") {
 			log(`session: the one saved ${ago(saved.saved)} cannot resume: ${bad.why}; discarded, booting cold`);
 			await session.clear();
-		} else if (bad && !q.has({ cpus: "cpus", memoryMiB: "mem", codec2: "codec2", wayland: "wayland", net: "net" }[bad.key] ?? "-")) {
+		} else if (bad && URL_SETTING[bad.key] && !q.has(URL_SETTING[bad.key])) {
 			// Not a setting this URL asked for: open it with the session's own
 			log(`session: ${bad.why}; opening it with its own settings`);
 			location.replace(sessionUrl(saved));

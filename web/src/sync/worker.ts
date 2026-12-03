@@ -459,7 +459,9 @@ function adoptDisks(disks: unknown): unknown {
 }
 function adoptMeta(m: Record<string, unknown>): Record<string, unknown> {
 	const data = m.data as { name?: string } | undefined;
-	return { ...m, ...(m.disks ? { disks: adoptDisks(m.disks) } : {}), ...(data?.name ? { data: { ...data, name: adoptName(data.name) } } : {}) };
+	// The Android page's own record of its data disk: the disk's name without the version (NAME).
+	const dataName = data?.name && /^kwm-[A-Za-z0-9_-]+$/.test(data.name) ? NAME : data?.name;
+	return { ...m, ...(m.disks ? { disks: adoptDisks(m.disks) } : {}), ...(data?.name ? { data: { ...data, name: dataName } } : {}) };
 }
 function adoptHeader(head: Uint8Array): Uint8Array {
 	const dv = new DataView(head.buffer, head.byteOffset, head.byteLength), magic = 8;
