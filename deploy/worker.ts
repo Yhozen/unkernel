@@ -3,8 +3,11 @@
 // server, with the same conditional PUT, which is the lease between devices), /_cloud/.config, the
 // Turso proxy (/_turso/*: the data disk's database in Turso Cloud, its token a secret here, never
 // sent to the page; as web/server/turso-proxy.ts on the dev server) and /vm/* (a guest preview the
-// page's service worker did not answer). Everything else is the assets layer's, with _headers.
+// page's service worker did not answer), and the Android page's large files (/android/kernel.wasm, the
+// disk images' pieces…: Undroid's, from its site through the edge cache, as web/server/android-assets.ts on
+// the dev server). Everything else is the assets layer's, with _headers.
 import { collect, GC_GRACE_MS, GC_KEY, type GcStore } from "../web/server/r2-gc.ts";
+import { ANDROID_IMAGE, serveImage } from "../web/server/android-images.ts";
 
 interface Env {
 	ASSETS: { fetch(req: Request): Promise<Response> };
@@ -25,6 +28,23 @@ interface R2Bucket {
 // layout 2 (v2/<machine>/head.json, v2/<machine>/(packs|sess)/<seq>-<device>-<sha256>)
 const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}|m\/\d{1,12}-[0-9a-f]{64}\.json))$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
+/** web/server/android-assets.ts's ANDROID_UPSTREAM: the paths under /android/ answered from the Undroid site. */
+const ANDROID_UPSTREAM = /^\/android\/(kernel\.wasm|base\.cpio|data-preboot-\d+\.kwsparse\.gz|img\/[A-Za-z0-9._/-]+)$/;
+const UNDROID_ORIGIN = "https://undroid.dev";
+
+async function android(req: Request, path: string): Promise<Response> {
+	if ((req.method !== "GET" && req.method !== "HEAD") || path.includes("..")) return new Response(null, { status: 405, headers: ISO });
+	const headers = new Headers();
+	const range = req.headers.get("range");
+	if (range) headers.set("range", range);
+	const r = await fetch(`${UNDROID_ORIGIN}/${path}`, { method: req.method, headers, cf: { cacheEverything: true, cacheTtl: 86400 } } as RequestInit);
+	const out = new Headers();
+	for (const k of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) { const v = r.headers.get(k); if (v) out.set(k, v); }
+	out.set("cross-origin-resource-policy", "same-origin");
+	out.set("cache-control", "no-cache");
+	return new Response(r.body, { status: r.status, headers: out });
+}
+
 const HOP = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "cookie", "authorization", "cf-connecting-ip", "cf-ray", "cf-ipcountry", "cf-visitor", "x-forwarded-for", "x-forwarded-proto", "x-real-ip"]);
 
 async function turso(req: Request, env: Env, url: URL): Promise<Response> {
@@ -86,6 +106,13 @@ export default {
 		if (url.pathname === "/_cloud/.config") return Response.json({ turso: env.TURSO_URL && env.TURSO_TOKEN ? { host: new URL(env.TURSO_URL.replace(/^libsql:\/\//, "https://")).host } : null, r2: !!env.STATE }, { headers: ISO });
 		if (url.pathname.startsWith("/_r2/")) return r2(req, env, url);
 		if (url.pathname === "/_turso" || url.pathname.startsWith("/_turso/")) return turso(req, env, url);
+		const img = ANDROID_IMAGE.exec(url.pathname);
+		if (img) {
+			const get = (p: string) => fetch(`${UNDROID_ORIGIN}/${p}`, { cf: { cacheEverything: true, cacheTtl: 86400 } } as RequestInit);
+			return serveImage(get, img[1]!, req.method, req.headers.get("range")).catch((e: Error) => new Response(e.message, { status: 502, headers: ISO }));
+		}
+		const a = ANDROID_UPSTREAM.exec(url.pathname);
+		if (a) return android(req, a[1]!);
 		if (url.pathname.startsWith("/vm/")) return new Response(VM_PAGE, { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "cross-origin-embedder-policy": "require-corp", "cross-origin-opener-policy": "same-origin" } });
 		return env.ASSETS.fetch(req);
 	},

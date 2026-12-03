@@ -128,7 +128,18 @@ function Storage() {
 			<H3>Data disk</H3>
 			<DataDisk />
 			{KW.config?.datastore === "sync" && <><H3>History</H3><CloudHistory /></>}
+			{KW.config?.datastore === "sync" && <><H3>Other devices</H3><NewAndroid /></>}
 		</>
+	);
+}
+
+/** Another kind of machine, kept in the cloud like this one: an Android device (android/index.html), opened in a tab of its own. */
+function NewAndroid() {
+	return (
+		<div className="flex items-center gap-3">
+			<p className="mr-auto text-[12.5px] text-faint">Android 13 in a tab, its data and suspended state in the cloud: resume it on any computer.</p>
+			<a id="new-android" className="btn btn-sm shrink-0" href="/android/?new" target="_blank" rel="noopener">New Android device</a>
+		</div>
 	);
 }
 

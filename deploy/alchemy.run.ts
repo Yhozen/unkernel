@@ -30,7 +30,7 @@ export default Alchemy.Stack(
 			memo: false,
 			main: "./worker.ts",
 			domain: "unkernel.rccpr.tech",
-			assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/_r2/*", "/_cloud/*", "/_turso", "/_turso/*", "/vm/*"] },
+			assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/_r2/*", "/_cloud/*", "/_turso", "/_turso/*", "/vm/*", "/android/kernel.wasm", "/android/base.cpio", "/android/data-preboot-*", "/android/img/*"] },
 			env: { TURSO_URL, TURSO_TOKEN: Redacted.make(TURSO_TOKEN), STATE: state },
 		});
 		return { url: site.url, bucket: state.bucketName };

@@ -61,6 +61,7 @@ import { kernelPlugin } from "./scripts/kernel-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
 import { tursoProxy } from "./server/turso-proxy.ts";
 import { r2Dev } from "./server/r2-dev.ts";
+import { androidAssets } from "./server/android-assets.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -181,14 +182,14 @@ export default defineConfig({
 	// the pages' bundles are a part of it).
 	environments: {
 		client: { build: { license: { fileName: BUNDLED_LICENSES } } },
-		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html") } } } },
+		pages: { consumer: "client", build: { rollupOptions: { input: { profile: path.join(import.meta.dirname, "profile.html"), "smp-probe": path.join(import.meta.dirname, "smp-probe.html"), "jit-probe": path.join(import.meta.dirname, "jit-probe.html"), android: path.join(import.meta.dirname, "android/index.html") } } } },
 	},
 	// The SDK's worker mode (?worker=1): js/web/worker.ts starts a module worker.
 	worker: { format: "es" },
 	plugins: [
 		// Turso Cloud for the data disk (?datastore=turso), its token added on the server (server/turso-proxy.ts)
 		// and R2's stand-in (/_r2, a folder: server/r2-dev.ts) with /_cloud/.config, which says which clouds there are
-		{ name: "unkernel:turso", configureServer(server) { server.middlewares.use(tursoProxy()); server.middlewares.use(r2Dev()); } },
+		{ name: "unkernel:turso", configureServer(server) { server.middlewares.use(tursoProxy()); server.middlewares.use(r2Dev()); server.middlewares.use(androidAssets()); } },
 		{
 			// __KW_BUILD__ reads the base's banner, so the kernel is picked (and
 			// fetched) first, before the build resolves anything.
@@ -223,8 +224,10 @@ export default defineConfig({
 			configureServer(server) {
 				server.middlewares.use((req, res, next) => {
 					const url = (req.url ?? "").split("?")[0]!;
-					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html" && url !== "/turso-probe.html") return next();
-					readFile(path.join(import.meta.dirname, url.slice(1)), "utf8")
+					// The Android page (android/index.html, src/android/android.js): /android/ and /android/?machine=…
+					const page = url === "/android/" || url === "/android/index.html" ? "android/index.html" : url.slice(1);
+					if (url !== "/profile.html" && url !== "/smp-probe.html" && url !== "/jit-probe.html" && url !== "/turso-probe.html" && page !== "android/index.html") return next();
+					readFile(path.join(import.meta.dirname, page), "utf8")
 						.then((html) => server.transformIndexHtml(url, html))
 						.then((html) => {
 							res.setHeader("content-type", "text/html; charset=utf-8");

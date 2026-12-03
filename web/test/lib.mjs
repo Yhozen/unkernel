@@ -67,12 +67,12 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
  * page.newTab(name) opens another tab in the same browser (same profile);
  * closing the first page ends the browser.
  */
-export async function openPage(name, { shots, profile } = {}) {
+export async function openPage(name, { shots, profile, args: extraArgs = [] } = {}) {
 	const dport = 30000 + Math.floor(Math.random() * 20000);
 	profile ??= path.join(tmpdir(), `kw-chrome-${process.pid}-${name}`);
 	const chrome = spawn(findChrome(), [
 		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${dport}`,
-		`--user-data-dir=${profile}`, "about:blank",
+		`--user-data-dir=${profile}`, ...extraArgs, "about:blank",
 	], { stdio: ["ignore", "ignore", "pipe"] });
 	let target;
 	for (let i = 0; i < 100 && !target; i++) {

@@ -43,6 +43,11 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 
 // ?datastore=sync: the machine's spec first (its head on the cloud, or this browser's copy): its settings win.
 const synced = await machineSpecFor(location.search);
+// Another kind of machine has a page of its own (an Android device: android/index.html).
+if (synced?.spec?.kind === "android") {
+	location.replace(`/android/?machine=${encodeURIComponent(synced.machine)}`);
+	await new Promise(() => {});
+}
 const cfg = (KW.config = readConfig(location.search, undefined, synced?.spec ? specSettings(synced.spec) : {}));
 if (synced && cfg.datastore === "sync") {
 	KW.machine = { id: synced.machine, spec: synced.spec ?? linux.specFrom(cfg), created: !synced.spec };

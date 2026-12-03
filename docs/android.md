@@ -1,0 +1,65 @@
+# An Android device in the cloud (`/android/`)
+
+`/android/` runs Android 13 (LineageOS 20) in the tab. It uses Undroid's page, kernel and images
+(https://github.com/PycKamil/undroid, MIT). The device's state is kept like a Linux machine's
+([cloud.md](cloud.md)): `/data` and its suspended session go to R2. You can suspend it on one computer and
+resume it on another.
+
+| Link | What it opens |
+|---|---|
+| `/android/?new` | A new device, with its own `/data`. Its id goes into the URL. |
+| `/android/?machine=<id>` | That device. Copy link gives this address. |
+| `/android/` | The last device this browser opened. |
+| `/?machine=<id>` of an Android device | Redirects to `/android/`, because the spec's `kind` is `android`. |
+
+Settings, Storage, Other devices, *New Android device* opens one from the Linux page.
+
+## What is kept, and how
+
+- **`/data`**:
+  - It is upstream's OPFS disk, 4 GiB, named after the device (`kwm-<id>`), and tracked by the sync worker
+    (`web/src/sync/`), as a Linux machine's is.
+  - A new device starts from Undroid's pre-booted template. Its first sync sends that disk whole, leaving
+    out zero blocks.
+  - A computer that opens the device pulls the cloud's disk before the boot.
+- **The session**:
+  - **Suspend** stops Android's display path in the guest first (`android-session.sh quiesce`): the SDK
+    cannot save GPU state, and refuses a snapshot while a program holds virgl resources.
+  - The SDK then parks the machine, and the sync worker stores the snapshot. It sends it with the next
+    head, then releases the device (no owner).
+  - On another computer the page pulls the head, resumes the session, and starts the display path again
+    (`wake`).
+  - The kernel, Alpine, Android's init and native services, your processes, `/data` and properties
+    survive. Zygote, system_server, apps and SurfaceFlinger start again.
+- **The spec** (`kind: "android"`): CPUs, memory, `codec2` and `wayland`, as the computer that created the
+  device chose them. They are the defaults where the URL names none, so a resume elsewhere gets the
+  session's settings.
+- **Hand-off**: opening a device that runs on another computer asks *Move it here*. The owner parks it
+  (quiesce, snapshot, hold), the sync worker offers it, and this computer accepts and resumes it.
+  - If nobody answers within 20 s, *Take it* starts from the last state the cloud has.
+  - The owner keeps the device if the asker goes quiet for 30 s.
+
+## Files
+
+| File | What |
+|---|---|
+| `web/android/index.html`, `web/src/android/android.js` | The page, adapted from Undroid's `web/index.html` and `web/android.js` (branch `feat/resume`). |
+| `web/public/android/scripts/` | The guest scripts the page copies into the guest (Undroid's `docker/`). |
+| `web/server/android-assets.ts`, `deploy/worker.ts` | `/android/kernel.wasm`, `base.cpio` and the `/data` template, from https://undroid.dev. The dev server caches them on disk; the edge caches them on Cloudflare. |
+| `web/server/android-images.ts` | `/android/img/NAME.img` with Range requests, assembled on the server from Undroid's 1 MiB pieces. Undroid does this in a service worker, but the SDK reads the images from its kernel worker, whose script is outside `/android/`, so that worker would not see them. |
+| `js/core/gl-gpu.ts` | Undroid's patch 0003, which fits over-wide transfer boxes. Video from Codec2 needs it. |
+| `web/test/android-cloud.mjs` | A boots, writes a file, starts a counter and suspends. B, another browser profile, resumes. |
+
+## Limits
+
+- **GPU state is lost.** A resume starts Android's framework again under a cold JIT, which takes about as
+  long as a boot (minutes). `?headless=1` starts only the allocator and the codecs (docs of Undroid's
+  `docs/resume.md`).
+- **A session is about 500 MiB** and is sent once. Chunks are 64 KiB, deduplicated by hash, so a second
+  suspend sends only what changed.
+- **Same assets on every computer.** The kernel and images are Undroid's current ones, and a session
+  resumes only on the same kernel build: its ETag is in the session's meta.
+- **The network** goes through the page's public Wisp servers. Undroid's own relay only answers
+  undroid.dev.
+- **The `/android/` page is not Effect UI.** It is Undroid's page, kept close to upstream so that its
+  changes port easily.
