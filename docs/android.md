@@ -48,6 +48,23 @@ run is then a fork of it, on any computer, and no run changes the base.
 
 Forks of one base are clones: the same `android_id`, and the same accounts if any are signed in.
 
+## Bring a local device to the cloud
+
+A device that ran on Undroid's own page (undroid.dev, or a local mirror such as `http://127.0.0.1:9335`) keeps
+`/data` in that origin's OPFS (`kwdisk/waydroid-data-preboot-10`). Only a page of that origin can read it. Its
+running state cannot be moved: Undroid's page has no Suspend before `feat/resume`. To move `/data`:
+
+1. **On the old origin**, close the tab running Android: it holds the disk. Then open a page there that does
+   not boot (`/?idle=1`), and paste [`/android/export-data.js`](../web/public/android/export-data.js) into
+   DevTools' console. It reads the disk's files (the same OpfsDisk layout in the SDK of 2026-11-30) and
+   downloads `waydroid-data-preboot-10.kwsparse.gz`: only the blocks that hold data, gzipped.
+2. **On unkernel.rccpr.tech**, open `/android/?new&import=1`, with the settings the device ran with (for
+   example `&cpus=4&mem=2048&codec2=1`; they become the new device's spec). Choose the file. The device boots
+   from it, and its first sync sends the whole disk to R2. That takes as long as your upload of the file.
+
+Test: `web/test/android-import.mjs` (export from one profile, import in another, the file is there, the disk
+reaches R2).
+
 ## Files
 
 | File | What |

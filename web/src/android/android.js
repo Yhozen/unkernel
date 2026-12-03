@@ -523,7 +523,7 @@ const DATA = { template: "./data-preboot-10.kwsparse.gz", size: 4 * 1024 ** 3 };
  * new to the cloud and to this browser starts from the pre-booted template; its first sync sends
  * that whole (zero blocks left out).
  */
-async function dataDisk(sync) {
+async function dataDisk(sync, imported = null) {
 	const where = { name: sync.name, version: sync.version, backend: "opfs" };
 	const size = sync.size ?? DATA.size;
 	const info = await dataDiskInfo(where).catch(() => null);
@@ -531,6 +531,9 @@ async function dataDisk(sync) {
 	if (info?.complete) {
 		template = encodeKwsparse({ size, blocks: [] });
 		log(`/data: ${sync.how === "new" ? "this browser's disk" : `the cloud's disk (${sync.how})`}${info.bytes ? `, ${(info.bytes / 1048576).toFixed(0)} MiB` : ""}`);
+	} else if (imported) {
+		template = imported;
+		log(`/data: a new disk from the imported file (${(template.length / 1048576).toFixed(0)} MiB); it goes to the cloud as it boots`);
 	} else {
 		const res = await fetch(DATA.template);
 		if (!res.ok) throw new Error(`/data template: HTTP ${res.status}`);
@@ -816,6 +819,38 @@ function machineId() {
 	return m;
 }
 
+/**
+ * ?import=1 on a new device: its /data from a file, a local Undroid's disk exported with
+ * /android/export-data.js (a .kwsparse.gz of the same size). Null: start fresh.
+ */
+async function pickImport() {
+	for (;;) {
+		const go = await ui.ask("Start from your /data", "Choose the .kwsparse.gz file exported from your local Undroid (export-data.js). It becomes this device's /data, and the device's first sync uploads it to the cloud.", ["Choose file…", "Start fresh"]);
+		if (go !== "Choose file…") return null;
+		const file = await new Promise((resolve) => {
+			const input = Object.assign(document.createElement("input"), { type: "file", accept: ".gz,.kwsparse" });
+			input.onchange = () => resolve(input.files?.[0] ?? null);
+			input.oncancel = () => resolve(null);
+			input.click();
+		});
+		if (!file) continue;
+		ui.stage(`Reading ${file.name}…`, 5);
+		// Its header first: a kwsparse image of /data's size (gzipped or not).
+		const stream = /\.gz$/.test(file.name) ? file.stream().pipeThrough(new DecompressionStream("gzip")) : file.stream();
+		const reader = stream.getReader();
+		const { value } = await reader.read();
+		reader.cancel().catch(() => {});
+		const magic = value ? new TextDecoder().decode(value.subarray(0, 8)) : "";
+		const size = value && value.length >= 16 ? Number(new DataView(value.buffer, value.byteOffset).getBigUint64(8, true)) : 0;
+		if (magic !== "KWSPARS1" || size !== DATA.size) {
+			await ui.ask("Not a /data export", `${file.name} is ${magic === "KWSPARS1" ? `a disk of ${size / 1048576} MiB, not Undroid's ${DATA.size / 1048576} MiB /data` : "not a kwsparse image"}.`, ["Choose another"]);
+			continue;
+		}
+		log(`import: ${file.name} (${(file.size / 1048576).toFixed(0)} MiB)`);
+		return new Uint8Array(await file.arrayBuffer());
+	}
+}
+
 /** The cloud line: where the device's state is, as the sync worker says. */
 function followCloud(machine) {
 	const st = {};
@@ -947,7 +982,16 @@ async function main() {
 	// eth0: the SDK's user-mode network (DHCP 10.0.2.15, DNS); its TCP goes through the page's Wisp servers (../net.ts).
 	const relay = guestNet() === "0" ? null : [...DEFAULT_WISP_SERVERS];
 	// The machine a saved session must match to resume here
-	const data = await dataDisk({ ...start, channel: cloud.channel });
+	let imported = null;
+	if (q.get("import") === "1") {
+		const had = await dataDiskInfo({ name: start.name, version: start.version, backend: "opfs" }).catch(() => null);
+		if (start.how !== "new" || had?.complete) log("import: this device has a /data already (in the cloud or here); nothing imported");
+		else imported = await pickImport();
+		const u = new URL(location.href);
+		u.searchParams.delete("import");
+		history.replaceState(null, "", u);
+	}
+	const data = await dataDisk({ ...start, channel: cloud.channel }, imported);
 	const want = { kernel, cpus, memoryMiB: mem, codec2, wayland: useWayland, net: !!relay,
 		data: { name: data.name, version: data.version, backend: data.backend } };
 	let resume = null;
