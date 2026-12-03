@@ -26,6 +26,7 @@
 // node (tailscale.ts) in both modes; a node that cannot start leaves the boot
 // with the Wisp network only.
 import { startTursoWorker, type TursoWorker } from "./turso/client.ts";
+import { startSyncWorker } from "./sync/client.ts";
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
@@ -187,6 +188,9 @@ export function start(): void {
 	// Inline it is kept in IndexedDB (attachDataDisk()); in worker mode the
 	// worker builds it from a spec, in OPFS by default (cfg.datastore, dataSpec()).
 	let data: DataAttach | null = null;
+	/** ?machine= (R2's key prefix), and with ?datastore=sync the machine's own disk (kwdisk/kwm-<machine>-v1) and lock. */
+	const machineId = /^[A-Za-z0-9_-]{1,64}$/.test(new URLSearchParams(location.search).get("machine") ?? "") ? new URLSearchParams(location.search).get("machine")! : "default";
+	const lockName = cfg.datastore === "sync" ? `kwm-${machineId}` : undefined;
 	/** The data disk's lock, taken before anything touches the disk (claimDisk()); null: none taken (?data=0, no IndexedDB). */
 	let diskLock: DiskLock | null = null;
 	/** Another tab has the data disk and this one runs without it (claimDisk(): Start without the disk). */
@@ -204,7 +208,7 @@ export function start(): void {
 	 */
 	async function claimDisk(): Promise<void> {
 		if (!cfg.data || (typeof indexedDB === "undefined" && cfg.datastore === "idb")) return;
-		diskLock = await acquireDiskLock();
+		diskLock = await acquireDiskLock(lockName);
 		if (diskLock.held) return;
 		ui.hostLog(`[host] data disk: open in another tab (${diskLock.how})`);
 		unquiet();
@@ -212,8 +216,8 @@ export function start(): void {
 		/** The lock, once the other tab let go of it (never while `signal` is aborted: it is let go again). */
 		const taken = async (signal: AbortSignal): Promise<DiskLock> => {
 			for (;;) {
-				await diskLockFreed(signal);
-				const l = await acquireDiskLock();
+				await diskLockFreed(signal, lockName);
+				const l = await acquireDiskLock(lockName);
 				if (signal.aborted) { l.release?.(); return new Promise<DiskLock>(() => {}); }
 				if (l.held) return l;
 			}
@@ -251,7 +255,7 @@ export function start(): void {
 			const t = await Promise.race([retried, taken(watch.signal)]);
 			watch.abort();
 			if (t !== "retry") { ui.otherTab(null); return gotIt(t); }
-			const l = await acquireDiskLock();
+			const l = await acquireDiskLock(lockName);
 			if (l.held) {
 				diskLock = l;
 				ui.otherTab(null);
@@ -263,7 +267,7 @@ export function start(): void {
 	}
 	/** Worker mode on OPFS: the background removal of the fenced IndexedDB copy's blocks, while it runs. */
 	let oldRemoval: Promise<void> | null = null;
-	const storeName = (b: DataDiskBackend) => (b === "opfs" ? "OPFS" : b === "turso" ? "Turso" : "IndexedDB");
+	const storeName = (b: DataDiskBackend | "sync") => (b === "opfs" || b === "sync" ? "OPFS" : b === "turso" ? "Turso" : "IndexedDB");
 	let saveErrorShown = -Infinity, storageFailed = false;
 	/** The last failed save, as Settings' status line says it (dataStatus()). */
 	let saveFailure = "";
@@ -306,7 +310,27 @@ export function start(): void {
 		return tursoState.lastPush ? `Synced to ${turso.label}${m} ${ago(tursoState.lastPush)}${q}` : `Saved in this browser, syncing to ${turso.label}${m}${q}`;
 	};
 	const tursoDetail = () => `${tursoState.commits ?? 0} commits (${fmtSize(tursoState.committedBytes ?? 0)}), ${tursoState.pushes ?? 0} pushes (the last in ${tursoState.pushMs ?? 0} ms, ${fmtSize(tursoState.pushBytes ?? 0)} sent in all), written and pushed by the state worker, off the desktop's threads`;
+	/** ?datastore=sync: the sync worker's start (pull, claim): the disk's size if the cloud has the machine. */
+	let syncStart: { size: number | null; how: string; name: string; version: string } | null = null;
+	async function startSync(): Promise<string> {
+		const t = startSyncWorker({ machine: machineId, base: `${location.origin}/_r2/v2/${machineId}`, size: cfg.dataSizeGiB * 1073741824 });
+		turso = Object.assign(t, { remote: `${location.origin}/_r2/v2`, cloud: "r2" as const, label: "R2", machine: machineId });
+		(KW as unknown as { turso: unknown }).turso = turso;
+		t.onStatus((m) => {
+			Object.assign(tursoState, m);
+			if (m.type === "error") ui.hostLog(`[host] sync: ${m.error}`);
+			if (m.type === "log") ui.hostLog(`[host] sync: ${m.msg}`);
+			if (m.type === "conflict") ui.toast(`This browser had changes R2 never got, on an older state: the cloud's state was taken`);
+			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
+			if (m.type === "pushed" || m.type === "error") dataStatus();
+		});
+		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
+		syncStart = (await t.ready) as typeof syncStart;
+		ui.hostLog(`[host] data disk: sync worker ready (machine ${machineId}: ${syncStart!.how})`);
+		return t.channel;
+	}
 	async function startTurso(): Promise<string> {
+		if (cfg.datastore === "sync") return startSync();
 		// which clouds the server offers (/_cloud/.config), and the one this load uses: ?cloud=turso|r2|none, else R2, else Turso
 		const probe = await fetch("/_cloud/.config").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { turso?: { host: string } | null; r2?: boolean } | null;
 		const q = new URLSearchParams(location.search), want = q.get("cloud");
@@ -334,7 +358,7 @@ export function start(): void {
 	/** Started once, by whoever needs it first: the suspended session's check (sessionInfo) or the data disk's spec. */
 	let tursoStart: Promise<string> | null = null;
 	const ensureTurso = () => (tursoStart ??= startTurso());
-	useTursoSessions(cfg.datastore === "turso" ? async () => { await ensureTurso(); return turso!; } : null);
+	useTursoSessions(cfg.datastore === "turso" || cfg.datastore === "sync" ? async () => { await ensureTurso(); return turso!; } : null);
 	/**
 	 * Settings' status line of the data disk: where it is kept (the store, the
 	 * size and what it holds in its details, the title), why it is not saved, or
@@ -345,6 +369,7 @@ export function start(): void {
 		const w = d ? undefined : workerData();
 		const show = (persistent: boolean, backend: string | undefined, detail: string, notice: string | undefined) => {
 			const b: DataDiskBackend = backend === "opfs" || backend === "turso" ? backend : "idb";
+			if (persistent && cfg.datastore === "sync" && !saveFailure) { ui.dataStatus(tursoLine(), { detail: `${detail}; ${tursoDetail()}`, tone: tursoState.error ? "warn" : undefined }); return; }
 			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(b)} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
 			else if (persistent && b === "turso") ui.dataStatus(tursoLine(), { detail: `${detail}; ${tursoDetail()}`, tone: tursoState.error ? "warn" : undefined });
 			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(b)})`, { detail });
@@ -531,6 +556,7 @@ export function start(): void {
 	 * the worker opens the store and builds it.
 	 */
 	async function dataSpec(size: number | undefined): Promise<DiskSpec[]> {
+		if (cfg.datastore === "sync") return syncSpec(size);
 		let backend: DataDiskBackend = cfg.datastore;
 		if (cfg.datastoreWhy) ui.hostLog(`[host] data disk: IndexedDB, not OPFS: ${cfg.datastoreWhy}`);
 		if (!cfg.data) data = { disk: null, lock: null, backend, reason: "off (?data=0)" };
@@ -563,6 +589,22 @@ export function start(): void {
 		KW.dataDisk = null;
 		showData(null, 0);
 		return [];
+	}
+	/**
+	 * ?datastore=sync: the machine's OPFS disk, tracked, after the sync worker made it the cloud's
+	 * (its size then is the cloud's, whatever this browser's quota says).
+	 */
+	async function syncSpec(size: number | undefined): Promise<DiskSpec[]> {
+		const lock = diskLock ?? await acquireDiskLock(lockName);
+		const fail = (reason: string) => { data = { disk: null, lock, backend: "opfs", reason }; KW.dataDisk = null; showData(null, 0); return []; };
+		if (!cfg.data) return fail("off (?data=0)");
+		if (otherTab) return fail(OTHER_TAB);
+		if (!(await opfsAvailable())) return fail("the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)");
+		let channel: string;
+		try { channel = await ensureTurso(); }
+		catch (e) { warn(`Data disk: the sync worker did not start: ${(e as Error).message}`); ui.toast(`Sync did not start: ${(e as Error).message}`); return fail("the sync worker did not start"); }
+		data = { disk: null, lock, backend: "opfs", from: "bundled in the kernel", spec: true };
+		return [{ kind: "data", template: "bundled", mode: "persistent", backend: "opfs", name: syncStart!.name, version: syncStart!.version, size: syncStart!.size ?? size, track: { channel }, optional: true }];
 	}
 	/** Worker mode, once booted: what the worker built (or why not), shown like an inline attach. */
 	function workerDataAttached(w: WorkerKernel, ms: number) {
@@ -634,9 +676,10 @@ export function start(): void {
 		location.replace(u);
 	}
 	/** Where import and reset act: the store this load keeps the data disk in. */
-	const dataBackend = (): DataDiskBackend => data?.backend ?? cfg.datastore;
+	const dataBackend = (): DataDiskBackend => data?.backend ?? (cfg.datastore === "sync" ? "opfs" : cfg.datastore);
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
 	KW.importData = async (file) => {
+		if (cfg.datastore === "sync") throw new Error("a synced machine's disk cannot be replaced yet (roll back a checkpoint instead)");
 		const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
 		await takeOverData();
 		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
@@ -649,6 +692,7 @@ export function start(): void {
 	};
 	/** Forget the saved data disk (the next boot starts from the template), then reload. */
 	KW.resetData = async () => {
+		if (cfg.datastore === "sync") throw new Error("a synced machine's disk cannot be reset yet");
 		await takeOverData();
 		if (dataBackend() === "opfs") await resetOpfsDataDisk();
 		else await resetDataDisk();
@@ -1849,6 +1893,7 @@ export function start(): void {
 		// page less the site's other data; a larger disk would fail its writes once the quota is used up. The
 		// saved disk's own bytes (part of the usage) are looked up only when the clamp would apply without them.
 		const dataSize = async () => {
+			if (cfg.datastore === "sync") return cfg.dataSizeGiB * 1073741824; // the cloud's size wins (syncSpec())
 			if (otherTab || (await session.catch(() => null))?.devices?.data) return undefined;
 			const est = await navigator.storage?.estimate?.().catch(() => undefined);
 			let cap = dataSizeCap(est);

@@ -58,8 +58,9 @@ const dec = new TextDecoder();
 /** What a segment holds (its header). */
 export interface SegmentMeta {
 	seq: number;
-	/** The disk's uid when it was cut. */
+	/** The disk's uid and write generation when it was cut. */
 	uid: string;
+	gen: number;
 	/** Nothing changed was left over: the segments up to this one give the disk at this cut. */
 	complete: boolean;
 	/** A sweep ended here: from segment `sweep` on, the segments alone (on an empty disk) give the disk. */
@@ -459,7 +460,7 @@ export class Tracker {
 			const sweepFrom = sweepEnds ? this.#state.sweep! : undefined;
 			this.#state = { ...this.#state, nextSeq: seq + 1 };
 			rewrite(this.#stateFile, encodeState(this.#state));
-			const meta: SegmentMeta = { seq, uid: this.disk.uid ?? "", complete, records, blocks, bytes: body.length, crc: crc32(body), time: Date.now() };
+			const meta: SegmentMeta = { seq, uid: this.disk.uid ?? "", gen: this.disk.gen, complete, records, blocks, bytes: body.length, crc: crc32(body), time: Date.now() };
 			if (sweepFrom !== undefined) meta.sweep = sweepFrom;
 			const head = enc.encode(JSON.stringify(meta));
 			const pre = new Uint8Array(SEGMENT_MAGIC.length + 4);
@@ -656,9 +657,21 @@ export async function resetTracker(dir: OpfsDiskDir, uid: string): Promise<void>
 }
 
 /** What the tracker's files say (null: never tracked), for the sync worker before boot. */
-export async function trackerState(dir: OpfsDiskDir): Promise<{ uid: string; nextSeq: number; sweep: number | null; segments: number[] } | null> {
+export async function trackerState(dir: OpfsDiskDir): Promise<{ uid: string; nextSeq: number; sweep: number | null; segments: number[]; changed: boolean } | null> {
 	const s = decodeState(await readFile(dir, STATE));
 	if (!s) return null;
 	const segments = (await dir.list()).filter((n) => /^s\d{10}$/.test(n)).map((n) => Number(n.slice(1))).sort((a, b) => a - b);
-	return { ...s, segments };
+	const regions = await readFile(dir, REGIONS);
+	// changed: blocks this disk has that no segment holds yet (a region marked)
+	return { ...s, segments, changed: !!regions?.some((b) => b !== 0) };
+}
+
+/** Segment `seq`'s bytes from a tracker's directory (null: gone), for the sync worker. */
+export function readSegmentFile(dir: OpfsDiskDir, seq: number): Promise<Uint8Array | null> {
+	return readFile(dir, segName(seq));
+}
+
+/** Remove segment `seq` (it is in the cloud). */
+export function removeSegmentFile(dir: OpfsDiskDir, seq: number): Promise<void> {
+	return dir.remove(segName(seq));
 }

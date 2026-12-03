@@ -11,8 +11,11 @@ import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tursoConfig } from "./turso-proxy.ts";
 
-/** The keys a page may read and write: <machine>/head.json, <machine>/packs/<sha256>, <machine>/sess/<sha256>. */
-export const R2_KEY = /^[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})$/;
+/**
+ * The keys a page may read and write. Layout 1 (src/cloud/r2.ts): <machine>/head.json, <machine>/packs/<sha256>,
+ * <machine>/sess/<sha256>. Layout 2 (src/sync/): v2/<machine>/head.json, v2/<machine>/(packs|sess)/<seq>-<device>-<sha256>.
+ */
+export const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}))$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
 
 export function r2Dev(dir = process.env.KW_R2_DIR || path.resolve(import.meta.dirname, "../.r2")) {

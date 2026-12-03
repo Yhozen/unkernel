@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: MIT
+// The sync worker (?datastore=sync): a machine's state between this browser
+// and the cloud, off the desktop's threads. The data disk itself is upstream's
+// OPFS disk, written by the kernel worker; this worker
+//   - before the boot (op "start"): reads the cloud's head and makes the local
+//     disk equal to it (applying the packs it lacks, or rebuilding the disk from
+//     them), then takes the machine (the head names this device as its owner);
+//   - while the machine runs: asks the kernel worker's tracker for cuts
+//     (js/core/tracked-disk.ts, js/web/track.ts), uploads each segment as a
+//     pack, and once a cut is complete writes a new head with compare-and-swap;
+//   - keeps the suspended session (src/session.ts's operations) and sends it
+//     with the next head.
+//
+// The cloud (layout 2, under v2/<machine>/): head.json (the disk's packs in
+// order, the session, the owner; written with If-Match, so a device that lost
+// the machine gets 412 and stops), packs/<seq>-<device>-<sha256> (one segment,
+// gzipped) and sess/<seq>-<device>-<sha256> (a session's head, or a bundle of
+// its new chunks). Keys are unique per upload: nothing is ever overwritten.
+//
+// Query: channel, machine, base (the object store's URL), device, dname (the
+// device's name), pushms, size (a new disk's size in bytes).
+import { OpfsDisk } from "../../../js/core/opfs-disk.ts";
+import { applyPack, parseSegment, readSegmentFile, removeSegmentFile, resetTracker, trackerState, type SegmentMeta } from "../../../js/core/tracked-disk.ts";
+import { opfsDiskDir, opfsSyncDir } from "../../../js/web/opfs.ts";
+import type { TrackIn, TrackOut } from "../../../js/web/track.ts";
+import { bundleRecords, CHUNK, encodeBundle, gunzip, gzip, hex, pool, sha, type DiskRef, type Head, type PackRef, type SessRef } from "./codec.ts";
+import { Local, type LocalState } from "./local.ts";
+import { httpObjects } from "./objects.ts";
+
+const q = new URL(location.href).searchParams;
+const channel = q.get("channel")!, machine = q.get("machine") ?? "default", device = q.get("device")!, dname = q.get("dname") ?? device;
+const pushMs = Number(q.get("pushms") ?? 2000);
+const NAME = `kwm-${machine}`, VERSION = "v1", ID = `${NAME}-${VERSION}`;
+const identityOf = (size: number) => `${ID} size=${size} bs=4096`;
+const BUNDLE_MAX = 32 << 20;
+
+const rpc = new BroadcastChannel(channel), statusBc = new BroadcastChannel(`${channel}:status`), track = new BroadcastChannel(`${channel}:track`);
+const objects = httpObjects(q.get("base")!, (what, attempt, error) => say({ type: "retry", what, attempt, error }));
+const local = new Local(`kwsync:${machine}`);
+const state = { pushes: 0, pushMs: 0, pushBytes: 0, lastPush: 0, pulls: 0, leaseLost: false, error: null as string | null, cloud: "r2", label: "R2", machine, device };
+const say = (m: Record<string, unknown>) => { if (m.type === "error") state.error = String(m.error); statusBc.postMessage({ ...m, ...state, t: Date.now() }); };
+
+let st: LocalState;
+let tracker: (TrackOut & { t: "ready" }) | null = null;
+let needSweep = false;
+
+// --- the tracker, in the kernel worker --------------------------------------
+
+let callId = 0;
+const waiting = new Map<number, [(v: unknown) => void, (e: Error) => void]>();
+function trackCall<T>(m: { t: "cut"; all?: boolean } | { t: "pause" }): Promise<T> {
+	return new Promise((res, rej) => {
+		const id = ++callId;
+		waiting.set(id, [res as (v: unknown) => void, rej]);
+		track.postMessage({ ...m, id } as TrackIn);
+	});
+}
+track.onmessage = (e: MessageEvent<TrackOut>) => {
+	const m = e.data;
+	if (m.t === "reply") {
+		const w = waiting.get(m.id);
+		if (!w) return;
+		waiting.delete(m.id);
+		if (m.ok) w[0](m.value);
+		else w[1](new Error(m.error));
+	} else if (m.t === "ready") {
+		tracker = m;
+		// A cloud with no head (a new machine, or one the cloud lost) needs the whole disk: a sweep, unless one runs.
+		if ((needSweep || !st?.head?.disk) && !m.sweeping && !st?.pending.some((p) => p.sweep !== undefined)) track.postMessage({ t: "sweep" } satisfies TrackIn);
+		needSweep = false;
+		schedulePush(0);
+	} else if (m.t === "dirty") schedulePush();
+};
+
+// --- segments to packs -------------------------------------------------------
+
+let syncDirP: ReturnType<typeof opfsSyncDir> | null = null;
+const syncDir = () => (syncDirP ??= opfsSyncDir(ID));
+
+/** Upload the tracker's segments (oldest first) as packs; each is pending until a head names it. */
+async function uploadSegments(): Promise<number> {
+	const dir = await syncDir();
+	const seqs = (await dir.list()).filter((n) => /^s\d{10}$/.test(n)).map((n) => Number(n.slice(1))).sort((a, b) => a - b);
+	let bytes = 0;
+	for (const seq of seqs) {
+		if (st.pending.some((p) => p.device === device && p.seq === seq)) { await removeSegmentFile(dir, seq); continue; }
+		const b = await readSegmentFile(dir, seq);
+		const p = b && parseSegment(b);
+		if (!p) continue; // gone, or still being written (never: cuts are this worker's requests)
+		const z = await gzip(p.body);
+		const key = `packs/${seq}-${device}-${await sha(z)}`;
+		const r = await objects.put(key, z);
+		if (!r.ok) throw new Error(`PUT ${key}: ${r.status}`);
+		const m: SegmentMeta = p.meta;
+		st.pending.push({ key, device, seq, blocks: m.records, bytes: z.length, complete: m.complete, gen: m.gen, uid: m.uid, ...(m.sweep !== undefined ? { sweep: m.sweep } : {}) });
+		await local.setState(st);
+		await removeSegmentFile(dir, seq);
+		bytes += z.length;
+	}
+	return bytes;
+}
+
+// --- the session -------------------------------------------------------------
+
+/** The session as the next head names it: unchanged, or uploaded (its head object and the chunks no live bundle has). */
+async function sessionRef(seq: number): Promise<{ ref: SessRef | null; bytes: number }> {
+	const s = await local.session();
+	if (!s) return { ref: null, bytes: 0 };
+	const cur = st.head?.session;
+	if (cur && cur.meta.saved === s.meta.saved) return { ref: cur, bytes: 0 };
+	const live = new Set(cur?.bundles ?? []);
+	const need = [...new Set(s.list.map(([, h]) => h))];
+	const fresh = need.filter((h) => !(st.bundleOf[h] && live.has(st.bundleOf[h]!)));
+	const data = await local.chunks(fresh);
+	let bytes = 0;
+	const groups: Array<Array<[string, Uint8Array]>> = [[]];
+	let n = 0;
+	for (const h of fresh) {
+		const z = data.get(h);
+		if (!z) throw new Error(`the session's chunk ${h} is missing here`);
+		if (n && n + z.length > BUNDLE_MAX) { groups.push([]); n = 0; }
+		groups.at(-1)!.push([h, z]);
+		n += z.length;
+	}
+	const made = await pool(groups.filter((g) => g.length), 3, async (g) => {
+		const body = encodeBundle(g);
+		const key = `sess/${seq}-${device}-${await sha(body)}`;
+		const r = await objects.put(key, body);
+		if (!r.ok) throw new Error(`PUT ${key}: ${r.status}`);
+		bytes += body.length;
+		for (const [h] of g) st.bundleOf[h] = key;
+		return key;
+	});
+	const headKey = `sess/${seq}-${device}-${await sha(s.head)}`;
+	const r = await objects.put(headKey, s.head);
+	if (!r.ok) throw new Error(`PUT ${headKey}: ${r.status}`);
+	bytes += s.head.length;
+	const bundles = [...new Set([...need.map((h) => st.bundleOf[h]!).filter((k) => live.has(k)), ...made])];
+	return { ref: { meta: s.meta, head: headKey, list: s.list, bundles }, bytes };
+}
+
+/** The cloud's session into this browser (the bundles it names, only the chunks missing here). */
+async function pullSession(ref: SessRef | null): Promise<number> {
+	const cur = await local.session();
+	if (!ref) { if (cur) await local.putSession(null, []); return 0; }
+	if (cur && cur.meta.saved === ref.meta.saved) return 0;
+	const missing = await local.missing(ref.list.map(([, h]) => h));
+	let bytes = 0;
+	const chunks: Array<[string, Uint8Array]> = [];
+	await pool(ref.bundles, 4, async (key) => {
+		const g = await objects.get(key);
+		if (!g) throw new Error(`the session's bundle ${key} is missing in the cloud`);
+		bytes += g.bytes.length;
+		for (const [h, z] of bundleRecords(g.bytes)) {
+			st.bundleOf[h] = key;
+			if (missing.has(h)) { chunks.push([h, z.slice()]); missing.delete(h); }
+		}
+	});
+	if (missing.size) throw new Error(`${missing.size} of the session's chunks are in none of its bundles`);
+	const head = await objects.get(ref.head);
+	if (!head) throw new Error(`the session's head ${ref.head} is missing in the cloud`);
+	await local.putSession({ meta: ref.meta, head: head.bytes, list: ref.list }, chunks);
+	return bytes + head.bytes.length;
+}
+
+// --- pull before the boot ----------------------------------------------------
+
+const samePrefix = (a: PackRef[], b: PackRef[]) => a.length <= b.length && a.every((p, i) => p.key === b[i]!.key);
+
+/** Make the local disk (and session) the cloud's; returns what the page needs for the disk's spec. */
+async function pull(): Promise<{ size: number | null; how: string; packs: number; bytes: number; ms: number }> {
+	const t0 = performance.now();
+	st = await local.state();
+	const got = await objects.get("head.json");
+	if (!got) {
+		if (st.etag) {
+			// This device synced before, and the cloud has nothing now: everything goes again.
+			needSweep = true;
+			st = { ...st, head: null, etag: null, pending: [] };
+			await local.setState(st);
+		}
+		return { size: st.head?.disk?.size ?? null, how: "new", packs: 0, bytes: 0, ms: Math.round(performance.now() - t0) };
+	}
+	const head = JSON.parse(new TextDecoder().decode(got.bytes)) as Head;
+	if (head.v !== 2) throw new Error(`the cloud's head is layout ${head.v}, not 2`);
+	if (st.etag === got.etag) return { size: head.disk?.size ?? null, how: "current", packs: 0, bytes: 0, ms: Math.round(performance.now() - t0) };
+	const ts = await trackerState(await syncDir());
+	const localChanges = !!st.pending.length || !!ts?.segments.length || !!ts?.changed;
+	let how = "session only", packs = 0, bytes = 0;
+	if (head.disk) {
+		const d = head.disk;
+		const disk = await OpfsDisk.open(await opfsDiskDir(ID), { name: `kwdisk:${ID}`, log: (m) => say({ type: "log", msg: m }) });
+		try {
+			const ff = !localChanges && disk.complete && disk.uid === d.uid && disk.size === d.size && !!st.head?.disk && st.head.disk.uid === d.uid && samePrefix(st.head.disk.packs, d.packs);
+			const todo = ff ? d.packs.slice(st.head!.disk!.packs.length) : d.packs;
+			if (!ff) {
+				if (localChanges) say({ type: "conflict", dropped: (ts?.segments.length ?? 0) + st.pending.length });
+				// Rebuilt from an empty disk with the cloud's uid; its gen is set once every pack is in.
+				await disk.format({ identity: d.identity, size: d.size, uid: d.uid, gen: 0, origin: "cloud" });
+			}
+			// Download a few ahead, apply in order.
+			const ahead = 4;
+			const loads = new Map<number, Promise<Uint8Array>>();
+			const load = (i: number) => {
+				if (i < todo.length && !loads.has(i)) loads.set(i, objects.get(todo[i]!.key).then(async (g) => {
+					if (!g) throw new Error(`the pack ${todo[i]!.key} is missing in the cloud`);
+					bytes += g.bytes.length;
+					return gunzip(g.bytes);
+				}));
+			};
+			for (let i = 0; i < todo.length; i++) {
+				for (let k = i; k < i + ahead; k++) load(k);
+				await applyPack(disk, await loads.get(i)!);
+				loads.delete(i);
+				packs++;
+			}
+			const f = disk.flush();
+			if (f instanceof Promise) await f;
+			await disk.restamp(d.uid, d.gen);
+			how = ff ? (packs ? "fast-forward" : "current") : "rebuilt";
+		} finally {
+			disk.close();
+		}
+		// The disk is the cloud's now: nothing of it is to send.
+		await resetTracker(await syncDir(), d.uid);
+	}
+	bytes += await pullSession(head.session);
+	st = { ...st, head, etag: got.etag, pending: [] };
+	await local.setState(st);
+	state.pulls++;
+	const ms = Math.round(performance.now() - t0);
+	say({ type: "pulled", how, packs, bytes, ms });
+	return { size: head.disk?.size ?? null, how, packs, bytes, ms };
+}
+
+/** Name this device as the machine's owner (a head with no other change). */
+async function claim(): Promise<void> {
+	if (!st.head) return; // a new machine: its first push claims it
+	if (st.head.owner?.device === device) return;
+	const head: Head = { ...st.head, seq: st.head.seq + 1, time: Date.now(), device, owner: { device, name: dname, since: Date.now() } };
+	const r = await objects.put("head.json", JSON.stringify(head), { ifMatch: st.etag! });
+	if (!r.ok) throw new Error("the head changed while this device was taking the machine; reload to try again");
+	st = { ...st, head, etag: r.etag };
+	await local.setState(st);
+}
+
+// --- push --------------------------------------------------------------------
+
+let timer: ReturnType<typeof setTimeout> | null = null;
+let pushing: Promise<void> | null = null, again = false;
+function schedulePush(delay = pushMs): void {
+	if (state.leaseLost || !tracker) return;
+	if (timer) clearTimeout(timer);
+	timer = setTimeout(() => { timer = null; void pushNow(); }, delay);
+}
+
+function pushNow(): Promise<void> {
+	if (pushing) { again = true; return pushing; }
+	pushing = push().catch((e: unknown) => {
+		say({ type: "error", error: `push: ${(e as Error)?.message ?? e}` });
+		setTimeout(() => schedulePush(0), 5000);
+	}).finally(() => {
+		pushing = null;
+		if (again && !state.leaseLost) { again = false; void pushNow(); }
+	});
+	return pushing;
+}
+
+async function push(): Promise<void> {
+	if (state.leaseLost || !tracker) return;
+	const t0 = performance.now();
+	let bytes = 0;
+	// Cut until a cut is complete (each takes at most the tracker's bound), uploading as it goes.
+	for (let i = 0; i < 256; i++) {
+		const m = await trackCall<SegmentMeta | null>({ t: "cut" });
+		bytes += await uploadSegments();
+		if (!m || m.complete) break;
+	}
+	bytes += await uploadSegments();
+	const upto = st.pending.findLastIndex((p) => p.complete);
+	const pub = st.pending.slice(0, upto + 1);
+	const s = await local.session();
+	const sessionChanged = (s?.meta.saved ?? null) !== (st.head?.session?.meta.saved ?? null);
+	if (!pub.length && !sessionChanged && st.head?.owner?.device === device) { say({ type: "push-skipped" }); return; }
+	let disk: DiskRef | null = st.head?.disk ?? null;
+	if (pub.length) {
+		const last = pub.at(-1)!;
+		let list: PackRef[] = [...(disk?.packs ?? []), ...pub.map(({ key, device, seq, blocks, bytes }) => ({ key, device, seq, blocks, bytes }))];
+		const sw = pub.findLast((p) => p.sweep !== undefined);
+		if (sw) {
+			const i = list.findIndex((p) => p.device === device && p.seq === sw.sweep);
+			if (i >= 0) list = list.slice(i);
+			else say({ type: "log", msg: `the sweep's first pack (${sw.sweep}) is not in the list; not compacted` });
+		} else if (!disk) {
+			say({ type: "log", msg: "waiting for the first sweep before the first head" });
+			return;
+		}
+		const size = disk?.size ?? Number(q.get("size"));
+		disk = { name: NAME, version: VERSION, size, identity: identityOf(size), uid: last.uid, gen: last.gen, packs: list };
+	}
+	const seq = (st.head?.seq ?? 0) + 1;
+	const sess = await sessionRef(seq);
+	bytes += sess.bytes;
+	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
+	const r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
+	if (!r.ok) {
+		state.leaseLost = true;
+		say({ type: "lease-lost" });
+		return;
+	}
+	st = { ...st, head, etag: r.etag, pending: st.pending.slice(upto + 1) };
+	await local.setState(st);
+	state.pushes++;
+	state.pushMs = Math.round(performance.now() - t0);
+	state.pushBytes += bytes;
+	state.lastPush = Date.now();
+	state.error = null;
+	say({ type: "pushed", ms: state.pushMs, bytes, packs: pub.length, seq });
+}
+
+// --- the page's operations ---------------------------------------------------
+
+const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
+	/** Before the boot: the cloud's state here, the machine claimed. */
+	async start() {
+		await local.open();
+		const r = await pull();
+		await claim();
+		say({ type: "ready", ms: r.ms, how: r.how });
+		track.postMessage({ t: "hello" } satisfies TrackIn);
+		return { size: r.size, how: r.how, name: NAME, version: VERSION };
+	},
+	async sync() { await pushNow(); return { ...state }; },
+	async stats() { return { ...state, pending: st?.pending.length ?? 0, head: st?.head ? { seq: st.head.seq, packs: st.head.disk?.packs.length ?? 0 } : null }; },
+	/** No cut starts until resume (before a snapshot: a cut holds the disk). */
+	async pause() { if (tracker) await trackCall({ t: "pause" }); },
+	async resume() { track.postMessage({ t: "resume" } satisfies TrackIn); },
+
+	// The suspended session (src/session.ts). `bytes` is encodeSnapshot()'s: magic, u32 header length, header,
+	// input, then records of a u32 chunk index and 64 KiB of memory. The disk is cut whole first (the kernel is
+	// parked), so the next head carries the session with the disk it was sealed with.
+	async sessionPut(meta: Record<string, unknown>, bytes: Uint8Array) {
+		const t0 = performance.now();
+		if (tracker) await trackCall({ t: "cut", all: true });
+		const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), magic = 8;
+		const hlen = dv.getUint32(magic, true), header = JSON.parse(new TextDecoder().decode(bytes.subarray(magic + 4, magic + 4 + hlen))) as { inputBytes: number };
+		const headEnd = magic + 4 + hlen + header.inputBytes;
+		const recs: Array<[number, Uint8Array]> = [];
+		for (let p = headEnd; p < bytes.length; p += 4 + CHUNK) recs.push([dv.getUint32(p, true), bytes.subarray(p + 4, p + 4 + CHUNK)]);
+		const hashes = await Promise.all(recs.map(async ([, d]) => hex(await crypto.subtle.digest("SHA-256", d as Uint8Array<ArrayBuffer>))));
+		const missing = await local.missing(hashes);
+		const fresh = new Map<string, Uint8Array>();
+		recs.forEach(([, d], i) => { const h = hashes[i]!; if (missing.has(h) && !fresh.has(h)) fresh.set(h, d); });
+		const zipped = await Promise.all([...fresh].map(async ([h, d]) => [h, await gzip(d)] as [string, Uint8Array]));
+		const t1 = performance.now();
+		await local.putSession({ meta, head: bytes.slice(0, headEnd), list: recs.map(([c], i) => [c, hashes[i]!]) }, zipped);
+		const zbytes = zipped.reduce((n, [, z]) => n + z.length, 0);
+		const r = { chunks: recs.length, fresh: fresh.size, gzipMiB: +(zbytes / 1048576).toFixed(2), hashMs: Math.round(t1 - t0), writeMs: Math.round(performance.now() - t1) };
+		say({ type: "session-saved", ...r });
+		schedulePush(0);
+		return r;
+	},
+	async sessionInfo() {
+		if (!local.db) await local.open();
+		return (await local.session())?.meta ?? null;
+	},
+	async sessionGet() {
+		const s = await local.session();
+		if (!s) throw new Error("no suspended session in this browser");
+		const data = await local.chunks(s.list.map(([, h]) => h));
+		const out = new Uint8Array(s.head.length + s.list.length * (4 + CHUNK)), dv = new DataView(out.buffer);
+		out.set(s.head, 0);
+		let p = s.head.length;
+		const plain = new Map<string, Promise<Uint8Array>>();
+		for (const [c, h] of s.list) {
+			const z = data.get(h);
+			if (!z) throw new Error(`the session's chunk ${h} is missing`);
+			if (!plain.has(h)) plain.set(h, gunzip(z));
+			dv.setUint32(p, c, true);
+			out.set(await plain.get(h)!, p + 4);
+			p += 4 + CHUNK;
+		}
+		return out;
+	},
+	async sessionClear(saved?: number) {
+		const s = await local.session();
+		if (!s || (saved !== undefined && s.meta.saved !== saved)) return;
+		await local.putSession(null, []);
+		schedulePush(0);
+	},
+};
+
+rpc.onmessage = async (e: MessageEvent<{ id: number; op: string; args: unknown[] }>) => {
+	const { id, op, args } = e.data ?? {};
+	if (id === undefined || !ops[op]) return;
+	try {
+		rpc.postMessage({ re: id, ok: true, result: await ops[op]!(...(args ?? [])) });
+	} catch (err) {
+		const msg = (err as Error)?.message ?? String(err);
+		say({ type: "error", error: `${op}: ${msg}` });
+		rpc.postMessage({ re: id, ok: false, error: msg });
+	}
+};
+say({ type: "loaded" });

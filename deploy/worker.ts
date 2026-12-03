@@ -15,8 +15,9 @@ interface R2Bucket {
 	head(key: string): Promise<{ httpEtag: string; size: number } | null>;
 	put(key: string, body: ArrayBuffer, opts?: { onlyIf?: Headers; httpMetadata?: { contentType?: string } }): Promise<{ httpEtag: string } | null>;
 }
-// the same keys as web/server/r2-dev.ts: <machine>/head.json, <machine>/packs/<sha256>, <machine>/sess/<sha256>
-const R2_KEY = /^[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})$/;
+// the same keys as web/server/r2-dev.ts: layout 1 (<machine>/head.json, <machine>/(packs|sess)/<sha256>) and
+// layout 2 (v2/<machine>/head.json, v2/<machine>/(packs|sess)/<seq>-<device>-<sha256>)
+const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}))$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
 const HOP = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "cookie", "authorization", "cf-connecting-ip", "cf-ray", "cf-ipcountry", "cf-visitor", "x-forwarded-for", "x-forwarded-proto", "x-real-ip"]);
 
