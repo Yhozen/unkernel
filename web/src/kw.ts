@@ -79,6 +79,13 @@ export interface KWGlobal {
 	t0: number;
 	/** ?datastore=sync: the machine (?machine=) and its spec (src/machine/): `created` when this load makes it. */
 	machine?: { id: string; spec: MachineSpec; created: boolean };
+	/** ?datastore=sync: the machine's history (src/sync/history.ts) and going back in it (boot.ts). */
+	cloud?: {
+		history(): Promise<{ seq: number; owner: { device: string; name: string } | null; entries: Array<Record<string, unknown> & { seq: number; time: number; reason: string; dname: string; session: boolean; bytes: number }> }>;
+		checkpoint(label?: string): Promise<{ seq: number }>;
+		rollback(seq: number, opts?: { confirm?: boolean }): Promise<boolean>;
+		onChange(fn: () => void): () => void;
+	};
 	errors: KWError[];
 	ui: Ui | null;
 	started: boolean;

@@ -30,7 +30,7 @@
 // this boot's.
 // Rendered all the time (into its element, sysapps.ts), so its ids are always in
 // the document, as the old dialog's were.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KW } from "../kw.ts";
 import { connectSerial, disconnectSerial, useSerial } from "../serial.ts";
 import { addBluetoothDevice, forgetBluetoothDevice, parseUuids, setBluetoothAdapter, setBluetoothUuids, useBluetooth, type AdapterId, type BluetoothView } from "../bluetooth.ts";
@@ -126,8 +126,53 @@ function Storage() {
 			<StorageOptions />
 			<H3>Data disk</H3>
 			<DataDisk />
+			{KW.config?.datastore === "sync" && <><H3>History</H3><CloudHistory /></>}
 		</>
 	);
+}
+
+type HistoryEl = HTMLElement & { items?: unknown[]; now?: number; busy?: boolean; note?: string };
+
+/** A synced machine's checkpoints: <kw-history> (Effect UI, cloud-ui/history.ts), fed and answered here. */
+function CloudHistory() {
+	const ref = useRef<HistoryEl>(null);
+	useEffect(() => {
+		let live = true;
+		// KW.cloud is set by boot.ts, which may start after this renders.
+		const ready = new Promise<NonNullable<typeof KW.cloud>>((res) => { const t = setInterval(() => { if (KW.cloud) { clearInterval(t); res(KW.cloud); } }, 100); });
+		const cloud = { history: () => ready.then((c) => c.history()), checkpoint: (l?: string) => ready.then((c) => c.checkpoint(l)), rollback: (n: number) => ready.then((c) => c.rollback(n)) };
+		const el = () => ref.current;
+		const refresh = async () => {
+			const h = await cloud.history().catch(() => null);
+			const e = el();
+			if (!live || !h || !e) return;
+			// Only the fields the element's schema has (an optional one left out, not undefined).
+			e.items = h.entries.map((x) => ({
+				seq: x.seq, time: x.time, reason: x.reason, dname: x.dname, session: x.session, bytes: x.bytes,
+				...(typeof x.label === "string" ? { label: x.label } : {}), ...(typeof x.rolledBackFrom === "number" ? { rolledBackFrom: x.rolledBackFrom } : {}),
+			}));
+			e.now = Date.now();
+		};
+		const busy = (b: boolean, note = "") => { const e = el(); if (e) { e.busy = b; e.note = note; } };
+		const onSave = (ev: Event) => {
+			const label = (ev as CustomEvent<{ label: string }>).detail.label;
+			busy(true);
+			cloud.checkpoint(label || undefined).then(() => { busy(false); void refresh(); }, (err: Error) => busy(false, err.message));
+		};
+		const onRestore = (ev: Event) => {
+			const seq = (ev as CustomEvent<{ seq: number }>).detail.seq;
+			cloud.rollback(seq).catch((err: Error) => busy(false, err.message));
+		};
+		void import("../cloud-ui/history.ts").then((m) => { m.defineHistory(); void refresh(); });
+		const e = el();
+		e?.addEventListener("save", onSave);
+		e?.addEventListener("restore", onRestore);
+		let off = () => {};
+		void ready.then((c) => { if (live) off = c.onChange(() => void refresh()); });
+		const tick = setInterval(() => { const x = el(); if (x) x.now = Date.now(); }, 30000);
+		return () => { live = false; off(); clearInterval(tick); e?.removeEventListener("save", onSave); e?.removeEventListener("restore", onRestore); };
+	}, []);
+	return <kw-history id="cloud-history" ref={ref} />;
 }
 
 function Network() {
@@ -152,9 +197,12 @@ function DataDisk() {
 			<p id="data-safe-note" hidden={!safeNote} className="mb-3 border-l-2 border-warn pl-3 text-fg">{safeNote}</p>
 			<div className="flex flex-wrap gap-2">
 				<button id="data-export" type="button" className="btn btn-sm" title="Download /data as a .kwsparse.gz file" onClick={() => ui.dataExport()}>Export</button>
-				<button id="data-import" type="button" className="btn btn-sm" title="Replace /data with an exported file"
-					onClick={async () => { if (await ui.dataImport() && file.current) { file.current.value = ""; file.current.click(); } }}>Import…</button>
-				<button id="data-reset" type="button" className="btn btn-sm" title="Start /data again from an empty file system" onClick={() => ui.dataReset()}>Reset</button>
+				{/* A synced machine goes back with History's Restore instead (its disk is the cloud's). */}
+				{KW.config?.datastore !== "sync" && <>
+					<button id="data-import" type="button" className="btn btn-sm" title="Replace /data with an exported file"
+						onClick={async () => { if (await ui.dataImport() && file.current) { file.current.value = ""; file.current.click(); } }}>Import…</button>
+					<button id="data-reset" type="button" className="btn btn-sm" title="Start /data again from an empty file system" onClick={() => ui.dataReset()}>Reset</button>
+				</>}
 				<button id="data-safe" type="button" className="btn btn-sm"
 					title={safe ? "Reboot with the overlay root and your changes on the data disk" : "Reboot with the plain image as the root (kw.root=initramfs), to repair an overlay root"}
 					onClick={() => ui.safeModeToggle()}>{safe ? "Leave safe mode" : "Safe mode"}</button>

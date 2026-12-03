@@ -697,7 +697,9 @@ export function createUi(cfg: Config) {
 	}
 	/** The options differ from the settings this load booted with (the Reboot button says so). */
 	function optionsChanged(): boolean {
-		const sorted = (s: Record<string, string>) => JSON.stringify(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)));
+		// A synced machine's own settings (src/machine/) are not the Options' to change: its spec sets them every load.
+		const fixed = new Set(Object.keys((window as { KW?: { machine?: { spec: { settings: Record<string, string> } } } }).KW?.machine?.spec.settings ?? {}));
+		const sorted = (s: Record<string, string>) => JSON.stringify(Object.entries(s).filter(([k]) => !fixed.has(k)).sort(([a], [b]) => a.localeCompare(b)));
 		return sorted(nextSettings()) !== sorted(cfg.settings) || !!$.get().options.tsauthkey.trim() || exitPending($.get().options);
 	}
 	let rebooting = false;

@@ -10,11 +10,12 @@ export type PutResult = { ok: true; etag: string } | { ok: false; status: number
 
 export interface ObjectStore {
 	get(key: string): Promise<Got | null>;
+	exists(key: string): Promise<boolean>;
 	put(key: string, body: Uint8Array | string, cond?: { ifMatch?: string; ifNoneMatch?: "*" }): Promise<PutResult>;
 }
 
 export function httpObjects(base: string, onRetry?: (what: string, attempt: number, err: string) => void): ObjectStore {
-	async function http(method: "GET" | "PUT", key: string, body?: Uint8Array | string, headers: Record<string, string> = {}): Promise<Response> {
+	async function http(method: "GET" | "HEAD" | "PUT", key: string, body?: Uint8Array | string, headers: Record<string, string> = {}): Promise<Response> {
 		for (let attempt = 1; ; attempt++) {
 			try {
 				const r = await fetch(`${base}/${key}`, { method, body: body as BodyInit | undefined, headers, cache: "no-store" });
@@ -33,6 +34,12 @@ export function httpObjects(base: string, onRetry?: (what: string, attempt: numb
 			if (r.status === 404) return null;
 			if (!r.ok) throw new Error(`GET ${key}: ${r.status}`);
 			return { bytes: new Uint8Array(await r.arrayBuffer()), etag: r.headers.get("etag") ?? "" };
+		},
+		async exists(key) {
+			const r = await http("HEAD", key);
+			if (r.status === 404) return false;
+			if (!r.ok) throw new Error(`HEAD ${key}: ${r.status}`);
+			return true;
 		},
 		async put(key, body, cond = {}) {
 			const headers: Record<string, string> = { "content-type": typeof body === "string" ? "application/json" : "application/octet-stream" };

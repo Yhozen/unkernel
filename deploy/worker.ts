@@ -4,8 +4,12 @@
 // Turso proxy (/_turso/*: the data disk's database in Turso Cloud, its token a secret here, never
 // sent to the page; as web/server/turso-proxy.ts on the dev server) and /vm/* (a guest preview the
 // page's service worker did not answer). Everything else is the assets layer's, with _headers.
+import { collect, GC_GRACE_MS, GC_KEY, type GcStore } from "../web/server/r2-gc.ts";
+
 interface Env {
 	ASSETS: { fetch(req: Request): Promise<Response> };
+	/** The collector's grace in ms (default 24 h: web/server/r2-gc.ts). */
+	GC_GRACE_MS?: string;
 	TURSO_URL: string;
 	TURSO_TOKEN: string;
 	STATE?: R2Bucket;
@@ -13,11 +17,13 @@ interface Env {
 interface R2Bucket {
 	get(key: string): Promise<{ body: ReadableStream; httpEtag: string } | null>;
 	head(key: string): Promise<{ httpEtag: string; size: number } | null>;
-	put(key: string, body: ArrayBuffer, opts?: { onlyIf?: Headers; httpMetadata?: { contentType?: string } }): Promise<{ httpEtag: string } | null>;
+	put(key: string, body: ArrayBuffer | string, opts?: { onlyIf?: Headers; httpMetadata?: { contentType?: string } }): Promise<{ httpEtag: string } | null>;
+	list(opts: { prefix: string; cursor?: string; limit?: number }): Promise<{ objects: Array<{ key: string }>; truncated: boolean; cursor?: string }>;
+	delete(keys: string[]): Promise<void>;
 }
 // the same keys as web/server/r2-dev.ts: layout 1 (<machine>/head.json, <machine>/(packs|sess)/<sha256>) and
 // layout 2 (v2/<machine>/head.json, v2/<machine>/(packs|sess)/<seq>-<device>-<sha256>)
-const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}))$/;
+const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}|m\/\d{1,12}-[0-9a-f]{64}\.json))$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
 const HOP = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "cookie", "authorization", "cf-connecting-ip", "cf-ray", "cf-ipcountry", "cf-visitor", "x-forwarded-for", "x-forwarded-proto", "x-real-ip"]);
 
@@ -39,6 +45,22 @@ async function turso(req: Request, env: Env, url: URL): Promise<Response> {
 async function r2(req: Request, env: Env, url: URL): Promise<Response> {
 	if (!env.STATE) return new Response("no R2 bucket bound", { status: 503, headers: ISO });
 	const key = decodeURIComponent(url.pathname.slice("/_r2/".length));
+	if (GC_KEY.test(key)) {
+		if (req.method !== "POST") return new Response(null, { status: 405, headers: ISO });
+		const bucket = env.STATE;
+		const store: GcStore = {
+			async get(k) { const o = await bucket.get(k); return o ? { text: await new Response(o.body).text(), etag: o.httpEtag } : null; },
+			async put(k, body) { await bucket.put(k, body, { httpMetadata: { contentType: "application/json" } }); },
+			async list(prefix) {
+				const out: string[] = [];
+				let cursor: string | undefined;
+				do { const r = await bucket.list({ prefix, cursor, limit: 1000 }); out.push(...r.objects.map((o) => o.key)); cursor = r.truncated ? r.cursor : undefined; } while (cursor);
+				return out;
+			},
+			async delete(keys) { for (let i = 0; i < keys.length; i += 1000) await bucket.delete(keys.slice(i, i + 1000)); },
+		};
+		return Response.json(await collect(store, key.split("/")[1]!, { grace: Number(env.GC_GRACE_MS) || GC_GRACE_MS }), { headers: ISO });
+	}
 	if (!R2_KEY.test(key)) return new Response("bad key", { status: 400, headers: ISO });
 	if (req.method === "GET" || req.method === "HEAD") {
 		const o = req.method === "GET" ? await env.STATE.get(key) : await env.STATE.head(key);

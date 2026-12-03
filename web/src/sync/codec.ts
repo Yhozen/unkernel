@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What the sync worker (worker.ts) shares: hashing, gzip, the session's
 // bundle records, a bounded pool, and the head's shape (layout 2).
+import type { HistoryEntry } from "./history.ts";
 
 /** A pack: one segment of the tracked disk (js/core/tracked-disk.ts), gzipped, at packs/<seq>-<device>-<sha256>. */
 export interface PackRef { key: string; device: string; seq: number; blocks: number; bytes: number }
@@ -25,6 +26,8 @@ export interface Head {
 	owner: Owner | null;
 	/** What the machine is (src/machine/spec.ts): written by the device that made it, kept by every head after. */
 	spec?: unknown;
+	/** Its checkpoints, oldest first, as retain() keeps them (src/sync/history.ts). */
+	history?: HistoryEntry[];
 }
 
 export const BUNDLE_MAGIC = "KWSESS1\n";

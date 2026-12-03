@@ -24,6 +24,7 @@ import { applyPack, parseSegment, readSegmentFile, removeSegmentFile, resetTrack
 import { opfsDiskDir, opfsSyncDir } from "../../../js/web/opfs.ts";
 import type { TrackIn, TrackOut } from "../../../js/web/track.ts";
 import { bundleRecords, CHUNK, encodeBundle, gunzip, gzip, hex, pool, sha, type DiskRef, type Head, type PackRef, type SessRef } from "./codec.ts";
+import { retain, type Checkpoint, type HistoryEntry, type Reason } from "./history.ts";
 import { Local, type LocalState } from "./local.ts";
 import { httpObjects } from "./objects.ts";
 
@@ -33,6 +34,10 @@ const pushMs = Number(q.get("pushms") ?? 2000);
 const NAME = `kwm-${machine}`, VERSION = "v1", ID = `${NAME}-${VERSION}`;
 const identityOf = (size: number) => `${ID} size=${size} bs=4096`;
 const BUNDLE_MAX = 32 << 20;
+/** A checkpoint at most this often when nothing else asks for one. */
+const AUTO_CHECKPOINT_MS = 10 * 60_000;
+/** Pending packs older than this are checked before a head names them (the collector's grace is 24 h). */
+const STALE_PENDING_MS = 6 * 3600_000;
 
 const rpc = new BroadcastChannel(channel), statusBc = new BroadcastChannel(`${channel}:status`), track = new BroadcastChannel(`${channel}:track`);
 const objects = httpObjects(q.get("base")!, (what, attempt, error) => say({ type: "retry", what, attempt, error }));
@@ -43,6 +48,10 @@ const say = (m: Record<string, unknown>) => { if (m.type === "error") state.erro
 let st: LocalState;
 let tracker: (TrackOut & { t: "ready" }) | null = null;
 let needSweep = false;
+/** A checkpoint asked for (Save checkpoint), made by the next push. */
+let wanted: { reason: Reason; label?: string; done: (e: HistoryEntry | null) => void } | null = null;
+/** After a rollback: nothing more is pushed from this load (the page reloads). */
+let frozen = false;
 /** The machine's spec for a head that has none yet (a new machine: the page's, given to start). */
 let newSpec: unknown = null;
 
@@ -94,7 +103,7 @@ async function uploadSegments(): Promise<number> {
 		const r = await objects.put(key, z);
 		if (!r.ok) throw new Error(`PUT ${key}: ${r.status}`);
 		const m: SegmentMeta = p.meta;
-		st.pending.push({ key, device, seq, blocks: m.records, bytes: z.length, complete: m.complete, gen: m.gen, uid: m.uid, ...(m.sweep !== undefined ? { sweep: m.sweep } : {}) });
+		st.pending.push({ key, device, seq, blocks: m.records, bytes: z.length, complete: m.complete, gen: m.gen, uid: m.uid, at: Date.now(), ...(m.sweep !== undefined ? { sweep: m.sweep } : {}) });
 		await local.setState(st);
 		await removeSegmentFile(dir, seq);
 		bytes += z.length;
@@ -196,7 +205,7 @@ async function pull(): Promise<{ size: number | null; how: string; packs: number
 			const ff = !localChanges && disk.complete && disk.uid === d.uid && disk.size === d.size && !!st.head?.disk && st.head.disk.uid === d.uid && samePrefix(st.head.disk.packs, d.packs);
 			const todo = ff ? d.packs.slice(st.head!.disk!.packs.length) : d.packs;
 			if (!ff) {
-				if (localChanges) say({ type: "conflict", dropped: (ts?.segments.length ?? 0) + st.pending.length });
+				if (localChanges && !st.quiet) say({ type: "conflict", dropped: (ts?.segments.length ?? 0) + st.pending.length });
 				// Rebuilt from an empty disk with the cloud's uid; its gen is set once every pack is in.
 				await disk.format({ identity: d.identity, size: d.size, uid: d.uid, gen: 0, origin: "cloud" });
 			}
@@ -227,7 +236,7 @@ async function pull(): Promise<{ size: number | null; how: string; packs: number
 		await resetTracker(await syncDir(), d.uid);
 	}
 	bytes += await pullSession(head.session);
-	st = { ...st, head, etag: got.etag, pending: [] };
+	st = { ...st, head, etag: got.etag, pending: [], quiet: false };
 	await local.setState(st);
 	state.pulls++;
 	const ms = Math.round(performance.now() - t0);
@@ -251,7 +260,7 @@ async function claim(): Promise<void> {
 let timer: ReturnType<typeof setTimeout> | null = null;
 let pushing: Promise<void> | null = null, again = false;
 function schedulePush(delay = pushMs): void {
-	if (state.leaseLost || !tracker) return;
+	if (state.leaseLost || frozen || !tracker) return;
 	if (timer) clearTimeout(timer);
 	timer = setTimeout(() => { timer = null; void pushNow(); }, delay);
 }
@@ -268,8 +277,19 @@ function pushNow(): Promise<void> {
 	return pushing;
 }
 
+/** Write checkpoint object m/<seq>-<sha256>.json and return its entry for the head's history. */
+async function checkpoint(seq: number, reason: Reason, disk: DiskRef | null, session: SessRef | null, spec: unknown, extra: { label?: string; rolledBackFrom?: number } = {}): Promise<HistoryEntry> {
+	const time = Date.now();
+	const cp: Checkpoint = { v: 1, machine, seq, parent: st.head?.history?.at(-1)?.seq ?? null, time, device, reason, ...extra, spec, disk, session };
+	const body = JSON.stringify(cp);
+	const key = `m/${seq}-${await sha(new TextEncoder().encode(body))}.json`;
+	const r = await objects.put(key, body);
+	if (!r.ok) throw new Error(`PUT ${key}: ${r.status}`);
+	return { seq, key, time, reason, device, dname, session: !!session, bytes: disk?.packs.reduce((n, p) => n + p.bytes, 0) ?? 0, ...extra };
+}
+
 async function push(): Promise<void> {
-	if (state.leaseLost || !tracker) return;
+	if (state.leaseLost || frozen || !tracker) return;
 	const t0 = performance.now();
 	let bytes = 0;
 	// Cut until a cut is complete (each takes at most the tracker's bound), uploading as it goes.
@@ -279,11 +299,21 @@ async function push(): Promise<void> {
 		if (!m || m.complete) break;
 	}
 	bytes += await uploadSegments();
+	// Packs uploaded long ago may be gone (the collector deletes what no head named for 24 h): then send everything.
+	const old = st.pending.filter((p) => Date.now() - (p.at ?? 0) > STALE_PENDING_MS);
+	for (const p of old) {
+		if (await objects.exists(p.key)) continue;
+		say({ type: "log", msg: `pack ${p.key} was uploaded long ago and is gone; sending the whole disk again` });
+		st = { ...st, pending: [] };
+		await local.setState(st);
+		track.postMessage({ t: "sweep" } satisfies TrackIn);
+		return;
+	}
 	const upto = st.pending.findLastIndex((p) => p.complete);
 	const pub = st.pending.slice(0, upto + 1);
 	const s = await local.session();
 	const sessionChanged = (s?.meta.saved ?? null) !== (st.head?.session?.meta.saved ?? null);
-	if (!pub.length && !sessionChanged && st.head?.owner?.device === device) { say({ type: "push-skipped" }); return; }
+	if (!pub.length && !sessionChanged && !wanted && st.head?.owner?.device === device) { say({ type: "push-skipped" }); return; }
 	let disk: DiskRef | null = st.head?.disk ?? null;
 	if (pub.length) {
 		const last = pub.at(-1)!;
@@ -303,13 +333,26 @@ async function push(): Promise<void> {
 	const seq = (st.head?.seq ?? 0) + 1;
 	const sess = await sessionRef(seq);
 	bytes += sess.bytes;
-	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec: st.head?.spec ?? newSpec ?? undefined, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
+	const spec = st.head?.spec ?? newSpec ?? undefined;
+	// A checkpoint: asked for, a new session (a suspend), or the first in AUTO_CHECKPOINT_MS.
+	const lastCp = st.head?.history?.at(-1)?.time ?? 0;
+	const ask = wanted;
+	const reason: Reason | null = ask?.reason ?? (sessionChanged && sess.ref ? "suspend" : Date.now() - lastCp >= AUTO_CHECKPOINT_MS ? "auto" : null);
+	let history = st.head?.history ?? [];
+	let entry: HistoryEntry | null = null;
+	if (reason && disk) {
+		entry = await checkpoint(seq, reason, disk, sess.ref, spec, ask?.label ? { label: ask.label } : {});
+		history = retain([...history, entry], Date.now());
+	}
+	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec, history, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
 	const r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
 	if (!r.ok) {
 		state.leaseLost = true;
 		say({ type: "lease-lost" });
+		ask?.done(null);
 		return;
 	}
+	if (ask && ask === wanted) { wanted = null; ask.done(entry); }
 	st = { ...st, head, etag: r.etag, pending: st.pending.slice(upto + 1) };
 	await local.setState(st);
 	state.pushes++;
@@ -317,7 +360,7 @@ async function push(): Promise<void> {
 	state.pushBytes += bytes;
 	state.lastPush = Date.now();
 	state.error = null;
-	say({ type: "pushed", ms: state.pushMs, bytes, packs: pub.length, seq });
+	say({ type: "pushed", ms: state.pushMs, bytes, packs: pub.length, seq, ...(entry ? { checkpoint: entry } : {}) });
 }
 
 // --- the page's operations ---------------------------------------------------
@@ -334,6 +377,47 @@ const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 		return { size: r.size, how: r.how, name: NAME, version: VERSION, spec: st.head?.spec ?? null };
 	},
 	async sync() { await pushNow(); return { ...state }; },
+	/** The machine's checkpoints, newest first, and the head they belong to. */
+	async history() {
+		return { seq: st?.head?.seq ?? 0, owner: st?.head?.owner ?? null, entries: [...(st?.head?.history ?? [])].reverse() };
+	},
+	/** A checkpoint now (with the next push), optionally labelled (labelled ones are always kept). */
+	async checkpoint(label?: string) {
+		if (frozen || state.leaseLost) throw new Error("this machine is not this browser's to save now");
+		const p = new Promise<HistoryEntry | null>((done) => { wanted = { reason: "manual", ...(label ? { label: String(label).slice(0, 80) } : {}), done }; });
+		await pushNow();
+		const e = await p;
+		if (!e) throw new Error("the checkpoint was not saved (another device has the machine)");
+		return e;
+	},
+	/**
+	 * Go back to checkpoint `seq`: what this device has is pushed and kept as a checkpoint ("before
+	 * rollback"), then a new head names the old checkpoint's disk and session (never the head moved back).
+	 * Nothing more is pushed from this load; the page reloads, and the next start rebuilds the disk from it.
+	 */
+	async rollback(seq: number) {
+		if (frozen || state.leaseLost) throw new Error("this machine is not this browser's to roll back now");
+		await pushNow();
+		frozen = true;
+		const cur = st.head;
+		if (!cur) throw new Error("the machine has no head yet");
+		const to = cur.history?.find((e) => e.seq === seq);
+		if (!to) throw new Error(`checkpoint ${seq} is not in the machine's history`);
+		const g = await objects.get(to.key);
+		if (!g) throw new Error(`checkpoint ${seq} is missing in the cloud`);
+		const cp = JSON.parse(new TextDecoder().decode(g.bytes)) as Checkpoint;
+		const before = await checkpoint(cur.seq + 1, "before-rollback", cur.disk, cur.session, cur.spec);
+		const after: HistoryEntry = { ...to, seq: cur.seq + 2, time: Date.now(), reason: "rollback", device, dname, rolledBackFrom: to.seq };
+		delete after.label;
+		const head: Head = { ...cur, seq: cur.seq + 2, time: Date.now(), device, disk: cp.disk, session: cp.session, history: retain([...(cur.history ?? []), before, after], Date.now()), owner: { device, name: dname, since: Date.now() } };
+		const r = await objects.put("head.json", JSON.stringify(head), { ifMatch: st.etag! });
+		if (!r.ok) { frozen = false; throw new Error("the machine changed meanwhile; try again"); }
+		// st keeps the old head and etag: the next start sees another head and rebuilds the disk from it.
+		st = { ...st, quiet: true };
+		await local.setState(st);
+		say({ type: "rolled-back", to: seq, seq: head.seq });
+		return { seq: head.seq, from: seq };
+	},
 	async stats() { return { ...state, pending: st?.pending.length ?? 0, head: st?.head ? { seq: st.head.seq, packs: st.head.disk?.packs.length ?? 0 } : null }; },
 	/** No cut starts until resume (before a snapshot: a cut holds the disk). */
 	async pause() { if (tracker) await trackCall({ t: "pause" }); },

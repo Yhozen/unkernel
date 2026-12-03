@@ -11,7 +11,9 @@ export interface LocalState {
 	head: Head | null;
 	etag: string | null;
 	/** Uploaded segments not yet named by a head, oldest first. */
-	pending: Array<PackRef & { complete: boolean; sweep?: number; gen: number; uid: string }>;
+	pending: Array<PackRef & { complete: boolean; sweep?: number; gen: number; uid: string; at?: number }>;
+	/** A rollback from this browser: its next pull drops local changes without calling it a conflict. */
+	quiet?: boolean;
 	/** Which bundle on the cloud holds a session chunk (sha256 to key), as far as this device knows. */
 	bundleOf: Record<string, string>;
 }

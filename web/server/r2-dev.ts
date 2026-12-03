@@ -6,16 +6,17 @@
 // the same route from an R2 bucket. Also /_cloud/.config: which clouds the
 // page may use ({ turso: { host } | null, r2: true }).
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { collect, GC_GRACE_MS, GC_KEY, type GcStore } from "./r2-gc.ts";
 import { tursoConfig } from "./turso-proxy.ts";
 
 /**
  * The keys a page may read and write. Layout 1 (src/cloud/r2.ts): <machine>/head.json, <machine>/packs/<sha256>,
  * <machine>/sess/<sha256>. Layout 2 (src/sync/): v2/<machine>/head.json, v2/<machine>/(packs|sess)/<seq>-<device>-<sha256>.
  */
-export const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}))$/;
+export const R2_KEY = /^(?:[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/[0-9a-f]{64})|v2\/[A-Za-z0-9_-]{1,64}\/(head\.json|(packs|sess)\/\d{1,12}-[A-Za-z0-9_-]{1,40}-[0-9a-f]{64}|m\/\d{1,12}-[0-9a-f]{64}\.json))$/;
 const ISO = { "cross-origin-resource-policy": "same-origin", "cache-control": "no-store" };
 
 export function r2Dev(dir = process.env.KW_R2_DIR || path.resolve(import.meta.dirname, "../.r2")) {
@@ -31,6 +32,24 @@ export function r2Dev(dir = process.env.KW_R2_DIR || path.resolve(import.meta.di
 		}
 		if (!u.startsWith("/_r2/")) return next();
 		const key = decodeURIComponent(u.slice("/_r2/".length));
+		// The collector of a synced machine (server/r2-gc.ts); KW_GC_GRACE_MS shortens its grace for tests.
+		if (GC_KEY.test(key)) {
+			if (req.method !== "POST") { res.writeHead(405, ISO).end(); return; }
+			const store: GcStore = {
+				get: async (k) => { const b = read(k); return b ? { text: b.toString("utf8"), etag: etagOf(b) } : null; },
+				put: async (k, body) => { mkdirSync(path.dirname(file(k)), { recursive: true }); writeFileSync(file(k), body); },
+				list: async (prefix) => {
+					const out: string[] = [];
+					const walk = (rel: string) => { let names: string[] = []; try { names = readdirSync(file(rel)); } catch { return; } for (const n of names) { const k = `${rel}${n}`; try { readdirSync(file(k)); walk(`${k}/`); } catch { if (!n.endsWith(".tmp")) out.push(k); } } };
+					walk(prefix);
+					return out;
+				},
+				delete: async (keys) => { for (const k of keys) rmSync(file(k), { force: true }); },
+			};
+			const r = await collect(store, key.split("/")[1]!, { grace: Number(process.env.KW_GC_GRACE_MS) || GC_GRACE_MS });
+			res.writeHead(200, { ...ISO, "content-type": "application/json" }).end(JSON.stringify(r));
+			return;
+		}
 		if (!R2_KEY.test(key)) { res.writeHead(400, ISO).end("bad key"); return; }
 		if (req.method === "GET" || req.method === "HEAD") {
 			const b = read(key);

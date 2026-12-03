@@ -675,6 +675,31 @@ export function start(): void {
 		u.searchParams.delete("reset");
 		location.replace(u);
 	}
+	// ?datastore=sync: the machine's history, a checkpoint now, and going back to one (src/sync/; the panel is
+	// cloud-ui/history.ts in Settings' Storage section). A rollback reloads the page: the next start rebuilds the
+	// disk from the checkpoint and offers its session, if it has one.
+	if (cfg.datastore === "sync") {
+		const w = async () => { await ensureTurso(); return turso!; };
+		const changed = new Set<() => void>();
+		void w().then((t) => t.onStatus((m) => { if (m.type === "pushed" || m.type === "rolled-back" || m.type === "ready") for (const f of changed) f(); }), () => {});
+		KW.cloud = {
+			history: async () => (await w()).call("history"),
+			checkpoint: async (label) => (await w()).call("checkpoint", label),
+			rollback: async (seq, { confirm = true } = {}) => {
+				if (confirm && !(await ui.ask({
+					title: "restore",
+					msg: `Go back to checkpoint #${seq}? The machine stops and boots as it was then. What it has now is saved as a checkpoint first, so you can come back to it.`,
+					ok: "Restore", danger: true,
+				}))) return false;
+				ui.setState("running", "Restoring", "saving");
+				const r = await (await w()).call<{ seq: number }>("rollback", seq);
+				ui.hostLog(`[host] sync: restored checkpoint #${seq} (head ${r.seq}); reloading`);
+				reloadPage();
+				return true;
+			},
+			onChange: (fn) => { changed.add(fn); return () => { changed.delete(fn); }; },
+		};
+	}
 	/** Where import and reset act: the store this load keeps the data disk in. */
 	const dataBackend = (): DataDiskBackend => data?.backend ?? (cfg.datastore === "sync" ? "opfs" : cfg.datastore);
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
