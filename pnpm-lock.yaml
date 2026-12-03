@@ -177,6 +177,16 @@ importers:
         version: 7.0.2
 
   web:
+    dependencies:
+      '@effect/ui':
+        specifier: https://pkg.pr.new/Effect-TS/ui/@effect/ui@main
+        version: https://pkg.pr.new/Effect-TS/ui/@effect/ui@main(effect@4.2.0)
+      '@effect/ui-kit':
+        specifier: https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main
+        version: https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main(@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@main(effect@4.2.0))(effect@4.2.0)
+      effect:
+        specifier: ^4.2.0
+        version: 4.2.0
     devDependencies:
       '@fontsource-variable/geist':
         specifier: 5.3.0
@@ -228,6 +238,19 @@ importers:
         version: 0.1.0-261125-0023837
 
 packages:
+
+  '@effect/ui-kit@https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main':
+    resolution: {integrity: sha512-Kl8+x6zhnYh47dsz+74TpyFOIloYq073ssR+9yjTv8ZBW38c8VoyrxluT8YSejRK8Rb08HkDNsIum4HqFfqxSQ==, tarball: https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main}
+    version: 0.0.0
+    peerDependencies:
+      '@effect/ui': ^0.0.0
+      effect: ^4.1.6
+
+  '@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@main':
+    resolution: {integrity: sha512-NWpUOSgnBrGWucyyeeN10r/F8CuUrTZjkt6h518n++mvXsNNBkvVKx79VgTYmpD5DbsN2J5M42Yug7NpJtD5YA==, tarball: https://pkg.pr.new/Effect-TS/ui/@effect/ui@main}
+    version: 0.0.0
+    peerDependencies:
+      effect: ^4.1.4
 
   '@emnapi/core@1.8.1':
     resolution: {integrity: sha512-AvT9QFpxK0Zd8J0jopedNm+w/2fIzvtPKPjqyw9jwvBaReTTqPBk9Hixaz7KbjimP+QNz605/XnjFcDAL2pqBg==}
@@ -877,6 +900,9 @@ packages:
       oxc-resolver:
         optional: true
 
+  effect@4.2.0:
+    resolution: {integrity: sha512-F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ==}
+
   enhanced-resolve@5.27.0:
     resolution: {integrity: sha512-Do6BB2xzlcc/odFg+XEYyneAx4T/WfywO71yw9ePS2tVfRsf7JVR4mUeELadIeHzixkzbG5DpluiEFPi2WGfYQ==}
     engines: {node: '>=10.13.0'}
@@ -1194,6 +1220,15 @@ packages:
     engines: {node: '>=14.18.0'}
 
 snapshots:
+
+  '@effect/ui-kit@https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main(@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@main(effect@4.2.0))(effect@4.2.0)':
+    dependencies:
+      '@effect/ui': https://pkg.pr.new/Effect-TS/ui/@effect/ui@main(effect@4.2.0)
+      effect: 4.2.0
+
+  '@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@main(effect@4.2.0)':
+    dependencies:
+      effect: 4.2.0
 
   '@emnapi/core@1.8.1':
     dependencies:
@@ -1612,6 +1647,8 @@ snapshots:
   detect-libc@2.1.2: {}
 
   dts-resolver@3.0.0: {}
+
+  effect@4.2.0: {}
 
   enhanced-resolve@5.27.0:
     dependencies:

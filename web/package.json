@@ -27,5 +27,10 @@
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "wland": "0.1.0-261125-0023837"
+  },
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+    "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@main",
+    "effect": "^4.2.0"
   }
 }
