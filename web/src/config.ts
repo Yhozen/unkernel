@@ -657,10 +657,12 @@ const isMobileUA = (): boolean => typeof navigator !== "undefined" && /Android|i
 /** A touch device or a mobile user agent (Config.mobile). */
 export const isMobile = (): boolean => isCoarse() || isMobileUA();
 
-export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings()): Config {
+export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings(), machine: Record<string, string> = {}): Config {
 	const url = new URLSearchParams(search);
 	const params = new URLSearchParams(saved);
 	for (const k of SETTING_NAMES) if (url.has(k)) params.set(k, url.get(k)!);
+	// A synced machine's own settings (src/machine/spec.ts) win over the URL's and the saved ones.
+	for (const [k, v] of Object.entries(machine)) if (SETTING_NAMES.includes(k)) params.set(k, v);
 	if (params.get("net") === "0") params.set("wisp", "0");
 	params.delete("net");
 	const coarse = isCoarse();

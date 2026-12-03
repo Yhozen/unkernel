@@ -19,7 +19,7 @@ export function deviceIdentity(): { device: string; name: string } {
 	return { device, name: localStorage.getItem("kw.deviceName") || `${browser}${os ? ` on ${os}` : ""}` };
 }
 
-export function startSyncWorker({ machine, base, size, pushMs = 2000 }: { machine: string; base: string; size?: number; pushMs?: number }): TursoWorker {
+export function startSyncWorker({ machine, base, size, spec, pushMs = 2000 }: { machine: string; base: string; size?: number; spec?: unknown; pushMs?: number }): TursoWorker {
 	const channel = `kwsync-${crypto.randomUUID()}`;
 	const { device, name } = deviceIdentity();
 	const url = new URL(workerUrl, location.href);
@@ -48,7 +48,7 @@ export function startSyncWorker({ machine, base, size, pushMs = 2000 }: { machin
 		const onLoad = (e: MessageEvent) => {
 			if (e.data?.type !== "loaded") return;
 			status.removeEventListener("message", onLoad);
-			call<Record<string, any>>("start").then(res, rej);
+			call<Record<string, any>>("start", spec).then(res, rej);
 		};
 		status.addEventListener("message", onLoad);
 	});

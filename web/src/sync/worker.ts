@@ -43,6 +43,8 @@ const say = (m: Record<string, unknown>) => { if (m.type === "error") state.erro
 let st: LocalState;
 let tracker: (TrackOut & { t: "ready" }) | null = null;
 let needSweep = false;
+/** The machine's spec for a head that has none yet (a new machine: the page's, given to start). */
+let newSpec: unknown = null;
 
 // --- the tracker, in the kernel worker --------------------------------------
 
@@ -301,7 +303,7 @@ async function push(): Promise<void> {
 	const seq = (st.head?.seq ?? 0) + 1;
 	const sess = await sessionRef(seq);
 	bytes += sess.bytes;
-	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
+	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec: st.head?.spec ?? newSpec ?? undefined, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
 	const r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
 	if (!r.ok) {
 		state.leaseLost = true;
@@ -322,13 +324,14 @@ async function push(): Promise<void> {
 
 const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 	/** Before the boot: the cloud's state here, the machine claimed. */
-	async start() {
+	async start(spec?: unknown) {
+		newSpec = spec ?? null;
 		await local.open();
 		const r = await pull();
 		await claim();
 		say({ type: "ready", ms: r.ms, how: r.how });
 		track.postMessage({ t: "hello" } satisfies TrackIn);
-		return { size: r.size, how: r.how, name: NAME, version: VERSION };
+		return { size: r.size, how: r.how, name: NAME, version: VERSION, spec: st.head?.spec ?? null };
 	},
 	async sync() { await pushNow(); return { ...state }; },
 	async stats() { return { ...state, pending: st?.pending.length ?? 0, head: st?.head ? { seq: st.head.seq, packs: st.head.disk?.packs.length ?? 0 } : null }; },

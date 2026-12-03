@@ -15,6 +15,7 @@
 import type { Config } from "./config.ts";
 import type { CowDisk, JitStats, KernelHandle } from "./sdk.ts";
 import type { Ui } from "./ui.ts";
+import type { MachineSpec } from "./machine/spec.ts";
 
 export interface KWError {
 	t: number;
@@ -76,6 +77,8 @@ export interface TerminalsApi {
 
 export interface KWGlobal {
 	t0: number;
+	/** ?datastore=sync: the machine (?machine=) and its spec (src/machine/): `created` when this load makes it. */
+	machine?: { id: string; spec: MachineSpec; created: boolean };
 	errors: KWError[];
 	ui: Ui | null;
 	started: boolean;

@@ -12,6 +12,8 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./components/App.tsx";
 import { readConfig } from "./config.ts";
+import { linux } from "./machine/linux.ts";
+import { cacheSpec, machineSpecFor, specSettings } from "./machine/spec.ts";
 import { initDrop } from "./drop.ts";
 import { KW } from "./kw.ts";
 import { previewEscape } from "./preview.ts";
@@ -39,7 +41,13 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 	document.addEventListener("fullscreenchange", fit);
 }
 
-const cfg = (KW.config = readConfig());
+// ?datastore=sync: the machine's spec first (its head on the cloud, or this browser's copy): its settings win.
+const synced = await machineSpecFor(location.search);
+const cfg = (KW.config = readConfig(location.search, undefined, synced?.spec ? specSettings(synced.spec) : {}));
+if (synced) {
+	KW.machine = { id: synced.machine, spec: synced.spec ?? linux.specFrom(cfg), created: !synced.spec };
+	cacheSpec(synced.machine, KW.machine.spec);
+}
 const ui = createUi(cfg);
 KW.ui = ui;
 // The desktop theme first (themes/index.ts: a saved one other than the page's own is a chunk to fetch), so the first render is its.

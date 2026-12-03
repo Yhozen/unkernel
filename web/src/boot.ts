@@ -313,7 +313,7 @@ export function start(): void {
 	/** ?datastore=sync: the sync worker's start (pull, claim): the disk's size if the cloud has the machine. */
 	let syncStart: { size: number | null; how: string; name: string; version: string } | null = null;
 	async function startSync(): Promise<string> {
-		const t = startSyncWorker({ machine: machineId, base: `${location.origin}/_r2/v2/${machineId}`, size: cfg.dataSizeGiB * 1073741824 });
+		const t = startSyncWorker({ machine: machineId, base: `${location.origin}/_r2/v2/${machineId}`, size: cfg.dataSizeGiB * 1073741824, spec: KW.machine?.spec });
 		turso = Object.assign(t, { remote: `${location.origin}/_r2/v2`, cloud: "r2" as const, label: "R2", machine: machineId });
 		(KW as unknown as { turso: unknown }).turso = turso;
 		t.onStatus((m) => {

@@ -23,6 +23,8 @@ export interface Head {
 	disk: DiskRef | null;
 	session: SessRef | null;
 	owner: Owner | null;
+	/** What the machine is (src/machine/spec.ts): written by the device that made it, kept by every head after. */
+	spec?: unknown;
 }
 
 export const BUNDLE_MAGIC = "KWSESS1\n";
