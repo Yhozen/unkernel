@@ -78,6 +78,31 @@ page (main thread)              kernel worker                                  s
   and deleted once it has stayed unnamed for 24 h, after reading the head again. Packs a device uploaded more
   than 6 h ago are checked before a head names them; if one is gone, the whole disk is sent again.
 
+## Forks (copy on write)
+
+*Fork* on a checkpoint in History (`KW.cloud.fork(seq)`, the sync worker's `fork`) makes a new machine
+from it, and opens it in a new tab. Nothing is copied:
+
+- **The fork's head names the parent's objects**, as keys relative to its own prefix:
+  `../<parent>/packs/…` and `../<parent>/sess/…`. Fetch resolves them to the parent's. A fork of a fork
+  keeps naming the first machine's keys. From then on the fork writes only its own packs. Its next full
+  copy (a sweep) leaves the parent's behind.
+- **The disk is the parent's at that checkpoint** under the fork's own name (`kwm-<fork>`), with the same
+  `uid` and `gen`. A session suspended on the parent records the parent's disk, so the sync worker renames
+  those records when it hands the session over (`adoptHeader`, `adoptMeta`), and the SDK's check of the disk
+  against the snapshot holds.
+- **With a session** (a Suspend's checkpoint), the fork resumes the parent's running machine: a clone, with
+  the same processes, memory, hostname and keys. Without one, it boots the disk.
+- **The parent's checkpoint is pinned** before the fork's head is written: its entry lists the fork
+  (`forks`).
+  - `retain()` keeps such an entry for good, so the parent's collector keeps what it names.
+  - A head the parent writes over the pin keeps it (`mergeForks()`).
+  - The fork's collector lists only its own prefix, so it never deletes the parent's objects.
+- **Each browser downloads a fork's disk in full.** Forks share storage in R2, not in OPFS.
+- **Test**: `web/test/sync-fork.mjs` makes two forks of a suspended machine. Each resumes the parent's
+  running state (about 5 s) and writes a file of its own; the parent resumes as it was, with neither
+  file. `web/test/fork.test.ts` covers retention, the merge and both collectors.
+
 ## Hand-off
 
 The head's compare-and-swap is the only coordinator. There is no other server component:

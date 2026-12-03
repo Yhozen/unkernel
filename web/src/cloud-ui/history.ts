@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // <kw-history>: a synced machine's checkpoints (src/sync/history.ts), newest first, with Save checkpoint (an
-// optional label: labelled ones are always kept) and Restore. An Effect UI component published as a custom
+// optional label: labelled ones are always kept), Restore and Fork (a new machine from that checkpoint,
+// copy on write). An Effect UI component published as a custom
 // element in the page's light DOM, so the page's classes style it; Settings' Storage section mounts it
-// (components/Settings.tsx). It only renders and emits: "save" { label } and "restore" { seq }; the page
+// (components/Settings.tsx). It only renders and emits: "save" { label }, "restore" { seq } and "fork" { seq }; the page
 // does the rest (KW.cloud).
 import { UiSchema } from "@effect/ui";
 import { BrowserHost, Html } from "@effect/ui/html";
@@ -17,6 +18,8 @@ const Entry = Schema.Struct({
 	session: Schema.Boolean,
 	bytes: Schema.Number,
 	rolledBackFrom: Schema.optional(Schema.Number),
+	forks: Schema.optional(Schema.Number),
+	forkedFrom: Schema.optional(Schema.String),
 });
 type Entry = typeof Entry.Type;
 
@@ -24,14 +27,16 @@ const Msg = UiSchema.TaggedEnum({
 	TypedLabel: { text: Schema.String },
 	ClickedSave: {},
 	ClickedRestore: { seq: Schema.Number },
+	ClickedFork: { seq: Schema.Number },
 });
 const Events = UiSchema.TaggedEnum({
 	Save: { label: Schema.String },
 	Restore: { seq: Schema.Number },
+	Fork: { seq: Schema.Number },
 });
 
 const WHAT: Record<string, string> = {
-	auto: "Autosave", suspend: "Suspended", manual: "Saved", handoff: "Moved", "before-rollback": "Before a restore", rollback: "Restored",
+	auto: "Autosave", suspend: "Suspended", manual: "Saved", handoff: "Moved", "before-rollback": "Before a restore", rollback: "Restored", fork: "Forked",
 };
 
 function ago(t: number, now: number): string {
@@ -57,6 +62,7 @@ export const History = Html.component({
 		TypedLabel: ($, { text }) => $.set({ label: text }),
 		ClickedSave: ($) => $.set({ label: "" }).emit(Events.Save({ label: $.model.label.trim() })),
 		ClickedRestore: ($, { seq }) => $.emit(Events.Restore({ seq })),
+		ClickedFork: ($, { seq }) => $.emit(Events.Fork({ seq })),
 	},
 	view: (h, model) => {
 		const { items, now, busy, note } = h.props;
@@ -69,9 +75,12 @@ export const History = Html.component({
 						i === 0 ? h.span.class("shrink-0 text-[11px] text-faint").children("· latest") : null,
 					),
 					h.span.class("truncate text-[11.5px] text-faint").attr("title", new Date(e.time).toLocaleString()).children(
-						`${ago(e.time, now)} · ${e.dname} · ${size(e.bytes)}${e.session ? " · running state" : ""}`,
+						`${ago(e.time, now)} · ${e.dname} · ${size(e.bytes)}${e.session ? " · running state" : ""}${e.forkedFrom ? ` · from ${e.forkedFrom}` : ""}${e.forks ? ` · ${e.forks} fork${e.forks > 1 ? "s" : ""}` : ""}`,
 					),
 				),
+				h.button.class("btn btn-sm shrink-0 opacity-70 group-hover:opacity-100").attr("type", "button")
+					.attr("title", e.session ? `A new machine from #${e.seq}, resuming its running state (copy on write: nothing is copied)` : `A new machine from #${e.seq}, booting its disk (copy on write: nothing is copied)`)
+					.disabled(busy).on("click", Msg.ClickedFork({ seq: e.seq })).children("Fork"),
 				h.button.class("btn btn-sm shrink-0 opacity-70 group-hover:opacity-100").attr("type", "button").attr("title", `Go back to #${e.seq}`)
 					.disabled(busy).on("click", Msg.ClickedRestore({ seq: e.seq })).children("Restore"),
 			);

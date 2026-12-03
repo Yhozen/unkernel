@@ -748,7 +748,7 @@ export function start(): void {
 	if (cfg.datastore === "sync") {
 		const w = async () => { await ensureTurso(); return turso!; };
 		const changed = new Set<() => void>();
-		void w().then((t) => t.onStatus((m) => { if (m.type === "pushed" || m.type === "rolled-back" || m.type === "ready") for (const f of changed) f(); }), () => {});
+		void w().then((t) => t.onStatus((m) => { if (m.type === "pushed" || m.type === "rolled-back" || m.type === "ready" || m.type === "forked") for (const f of changed) f(); }), () => {});
 		KW.cloud = {
 			history: async () => (await w()).call("history"),
 			checkpoint: async (label) => (await w()).call("checkpoint", label),
@@ -763,6 +763,11 @@ export function start(): void {
 				ui.hostLog(`[host] sync: restored checkpoint #${seq} (head ${r.seq}); reloading`);
 				reloadPage();
 				return true;
+			},
+			fork: async (seq) => {
+				const r = await (await w()).call<{ machine: string; from: number; session: boolean }>("fork", seq);
+				ui.hostLog(`[host] sync: forked checkpoint #${seq} into ${r.machine}${r.session ? ", with its running state" : ""} (copy on write)`);
+				return r;
 			},
 			onChange: (fn) => { changed.add(fn); return () => { changed.delete(fn); }; },
 		};

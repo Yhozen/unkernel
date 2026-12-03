@@ -4,7 +4,9 @@
 //   starts a counter in the host userland, and suspends: the session and the disk go to R2.
 //   B (another profile: another computer) opens the same link and resumes it: the counter goes on, the
 //   file is there, and Android's display comes back (its GPU state is not saved: it starts again).
-// node web/test/android-cloud.mjs [--port 8090] [--shots dir]   (BASE=https://… for a deployed site)
+//   FORK=1: B opens a fork of the device instead (copy on write, src/sync/worker.ts fork()), made from A's
+//   suspend checkpoint after A suspended: it resumes the same way, and the device itself is left as it was.
+// node web/test/android-cloud.mjs [--port 8090] [--shots dir]   (BASE=https://… for a deployed site; FORK=1)
 import { mkdirSync } from "node:fs";
 import { openPage, opt, sleep } from "./lib.mjs";
 
@@ -48,11 +50,19 @@ try {
 	await a.shot("2-a-suspended.png");
 	const h = await (await fetch(`${base}/_r2/v2/${machine}/head.json`, { cache: "no-store" })).json();
 	ok(h.session && !h.owner && h.spec?.kind === "android", `the head: a session, no owner, spec kind ${h.spec?.kind} (${h.disk?.packs?.length} packs)`);
+	let open = machine;
+	if (process.env.FORK) {
+		const cp = h.history.filter((e) => e.session).at(-1);
+		const f = JSON.parse(await a.evaluate(`KW.fork(${cp.seq}).then((r) => JSON.stringify(r))`));
+		const fh = await (await fetch(`${base}/_r2/v2/${f.machine}/head.json`, { cache: "no-store" })).json();
+		ok(f.session && fh.spec?.kind === "android" && fh.disk.packs.every((p) => p.key.startsWith(`../${machine}/`)), `forked #${cp.seq} into ${f.machine}: its head names the device's ${fh.disk.packs.length} packs, nothing copied`);
+		open = f.machine;
+	}
 	await a.close(); pages.splice(pages.indexOf(a), 1);
 
 	const b = await computer("B"); pages.push(b);
 	const tB = performance.now();
-	await b.send("Page.navigate", { url: `${base}/android/?machine=${machine}` });
+	await b.send("Page.navigate", { url: `${base}/android/?machine=${open}` });
 	await b.logHas(/session: resumed in/);
 	ok(true, `B: resumed ${((performance.now() - tB) / 1000).toFixed(1)} s after opening the link`);
 	await sleep(2000);
@@ -65,6 +75,10 @@ try {
 	// the launcher, once Android's "Phone is starting" is gone (the framework started again)
 	await sleep(Number(process.env.SETTLE_MS ?? 45000));
 	await b.shot("3-b-resumed.png");
+	if (process.env.FORK) {
+		const after = await (await fetch(`${base}/_r2/v2/${machine}/head.json`, { cache: "no-store" })).json();
+		ok(after.session && !after.owner && after.seq === h.seq, `the device itself is as A left it (head ${after.seq}, its session, no owner)`);
+	}
 	console.log(`PASS (${at()})`);
 } catch (e) {
 	console.log(`FAIL: ${e.message.slice(0, 2000)}`);

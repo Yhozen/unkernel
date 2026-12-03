@@ -39,6 +39,15 @@ Settings, Storage, Other devices, *New Android device* opens one from the Linux 
   - If nobody answers within 20 s, *Take it* starts from the last state the cloud has.
   - The owner keeps the device if the asker goes quiet for 30 s.
 
+## Forks
+
+*Fork* (next to Copy link) makes a new device from this one's newest checkpoint with a running state (a
+Suspend makes one), copy on write ([cloud.md](cloud.md#forks-copy-on-write)), and opens it in a new tab.
+For example: set up a base once (Codec2 on, the bench files in `/data/local/tmp`) and Suspend. Each test
+run is then a fork of it, on any computer, and no run changes the base.
+
+Forks of one base are clones: the same `android_id`, and the same accounts if any are signed in.
+
 ## Files
 
 | File | What |

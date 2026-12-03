@@ -152,7 +152,7 @@ function CloudHistory() {
 		let live = true;
 		// KW.cloud is set by boot.ts, which may start after this renders.
 		const ready = new Promise<NonNullable<typeof KW.cloud>>((res) => { const t = setInterval(() => { if (KW.cloud) { clearInterval(t); res(KW.cloud); } }, 100); });
-		const cloud = { history: () => ready.then((c) => c.history()), checkpoint: (l?: string) => ready.then((c) => c.checkpoint(l)), rollback: (n: number) => ready.then((c) => c.rollback(n)) };
+		const cloud = { history: () => ready.then((c) => c.history()), checkpoint: (l?: string) => ready.then((c) => c.checkpoint(l)), rollback: (n: number) => ready.then((c) => c.rollback(n)), fork: (n: number) => ready.then((c) => c.fork(n)) };
 		const el = () => ref.current;
 		const refresh = async () => {
 			const h = await cloud.history().catch(() => null);
@@ -162,6 +162,8 @@ function CloudHistory() {
 			e.items = h.entries.map((x) => ({
 				seq: x.seq, time: x.time, reason: x.reason, dname: x.dname, session: x.session, bytes: x.bytes,
 				...(typeof x.label === "string" ? { label: x.label } : {}), ...(typeof x.rolledBackFrom === "number" ? { rolledBackFrom: x.rolledBackFrom } : {}),
+				...(Array.isArray(x.forks) && x.forks.length ? { forks: x.forks.length } : {}),
+				...(x.forkedFrom && typeof (x.forkedFrom as { machine?: unknown }).machine === "string" ? { forkedFrom: `${(x.forkedFrom as { machine: string }).machine} #${(x.forkedFrom as { seq: number }).seq}` } : {}),
 			}));
 			e.now = Date.now();
 		};
@@ -175,14 +177,27 @@ function CloudHistory() {
 			const seq = (ev as CustomEvent<{ seq: number }>).detail.seq;
 			cloud.rollback(seq).catch((err: Error) => busy(false, err.message));
 		};
+		/** Fork: the new machine opens in a tab of its own (opened now, while the click still allows it; pointed at the fork once it exists). */
+		const onFork = (ev: Event) => {
+			const seq = (ev as CustomEvent<{ seq: number }>).detail.seq;
+			const tab = window.open("about:blank", "_blank");
+			busy(true, `Forking #${seq}…`);
+			cloud.fork(seq).then((r) => {
+				const url = `${location.pathname}?machine=${encodeURIComponent(r.machine)}`;
+				if (tab) tab.location.href = url;
+				busy(false, `Forked #${seq} into ${r.machine}${r.session ? " (it resumes the running state)" : ""}${tab ? "" : `: open ${url}`}`);
+				void refresh();
+			}, (err: Error) => { tab?.close(); busy(false, err.message); });
+		};
 		void import("../cloud-ui/history.ts").then((m) => { m.defineHistory(); void refresh(); });
 		const e = el();
 		e?.addEventListener("save", onSave);
 		e?.addEventListener("restore", onRestore);
+		e?.addEventListener("fork", onFork);
 		let off = () => {};
 		void ready.then((c) => { if (live) off = c.onChange(() => void refresh()); });
 		const tick = setInterval(() => { const x = el(); if (x) x.now = Date.now(); }, 30000);
-		return () => { live = false; off(); clearInterval(tick); e?.removeEventListener("save", onSave); e?.removeEventListener("restore", onRestore); };
+		return () => { live = false; off(); clearInterval(tick); e?.removeEventListener("save", onSave); e?.removeEventListener("restore", onRestore); e?.removeEventListener("fork", onFork); };
 	}, []);
 	return <kw-history id="cloud-history" ref={ref} />;
 }

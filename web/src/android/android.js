@@ -835,6 +835,29 @@ function followCloud(machine) {
 	line();
 	document.getElementById("machine-id").textContent = machine;
 	document.getElementById("machine").hidden = false;
+	// Fork: a new device from the newest checkpoint with a running state (a Suspend makes one), else the
+	// newest; copy on write (src/sync/worker.ts fork()). It opens in a new tab, opened now while the click allows it.
+	const fork = document.getElementById("machine-fork");
+	fork.onclick = async () => {
+		const tab = window.open("about:blank", "_blank");
+		fork.disabled = true;
+		fork.textContent = "Forking…";
+		try {
+			const { entries } = await cloud.call("history");
+			const cp = entries.find((e) => e.session) ?? entries[0];
+			if (!cp) throw new Error("nothing saved yet: Suspend once, then fork");
+			const r = await cloud.call("fork", cp.seq);
+			const url = `${location.pathname}?machine=${encodeURIComponent(r.machine)}`;
+			log(`fork: checkpoint #${cp.seq} (${cp.session ? "with its running state" : "its disk"}, ${ago(cp.time)}) is ${r.machine}`);
+			if (tab) tab.location.href = url; else location.assign(url);
+			fork.textContent = "Forked";
+		} catch (e) {
+			tab?.close();
+			log(`fork: ${e?.message || e}`);
+			fork.textContent = "Fork failed";
+		}
+		setTimeout(() => { fork.textContent = "Fork"; fork.disabled = false; }, 2500);
+	};
 	const copy = document.getElementById("machine-copy");
 	copy.onclick = async () => {
 		const u = new URL(location.href);
@@ -907,6 +930,7 @@ async function main() {
 	if (start.spec && start.spec.kind !== "android") { location.replace(`/?machine=${encodeURIComponent(machineName)}`); return; }
 	if (start.spec?.settings) specSettings = start.spec.settings;
 	log(`cloud: device ${machineName} (${start.how}${start.spec ? `, created ${new Date(start.spec.created).toLocaleString()}` : ", new"})`);
+	window.KW = { ...(window.KW ?? {}), fork: async (seq) => cloud.call("fork", seq), history: () => cloud.call("history") };
 	const force = start.busy ? await moveHere(start.busy) : false;
 	await cloud.call("begin", { force });
 	followCloud(machineName);
@@ -1016,7 +1040,7 @@ async function main() {
 	wireInput(vm, box);
 	autotaps(vm);
 	// The app flushes the guest's disks on quit and when hidden (KW.sync()).
-	window.KW = { started: true, sync: (opts) => vm.sync(opts), stats: () => vm.stats(), wayland: () => ({ ...wl, activeWin: !!wl.activeWin }), audio: () => audio.stats() };
+	window.KW = { ...window.KW, started: true, sync: (opts) => vm.sync(opts), stats: () => vm.stats(), wayland: () => ({ ...wl, activeWin: !!wl.activeWin }), audio: () => audio.stats() };
 
 	// Format concise JIT and block I/O telemetry from vm.stats().
 	const fmtStats = () => {

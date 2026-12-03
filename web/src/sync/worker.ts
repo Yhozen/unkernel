@@ -33,7 +33,7 @@ import { applyPack, parseSegment, readSegmentFile, removeSegmentFile, resetTrack
 import { opfsDiskDir, opfsSyncDir } from "../../../js/web/opfs.ts";
 import type { TrackIn, TrackOut } from "../../../js/web/track.ts";
 import { bundleRecords, CHUNK, encodeBundle, gunzip, gzip, hex, pool, sha, type DiskRef, type Head, type PackRef, type SessRef } from "./codec.ts";
-import { retain, type Checkpoint, type HistoryEntry, type Reason } from "./history.ts";
+import { foreignKey, mergeForks, retain, type Checkpoint, type HistoryEntry, type Reason } from "./history.ts";
 import { Local, type LocalState } from "./local.ts";
 import { httpObjects } from "./objects.ts";
 
@@ -377,6 +377,7 @@ async function push(): Promise<void> {
 	const head: Head = {
 		v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec, history, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() },
 		want: st.head?.want ?? null, offer: off ?? st.head?.offer ?? null, accepted: null,
+		...(st.head?.forkedFrom ? { forkedFrom: st.head.forkedFrom } : {}),
 	};
 	let r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
 	if (!r.ok && st.head) {
@@ -384,7 +385,8 @@ async function push(): Promise<void> {
 		const g = await objects.get("head.json");
 		const cur = g && parse(g.bytes);
 		if (cur && sameState(cur, st.head) && cur.owner?.device === device) {
-			Object.assign(head, { want: cur.want ?? null, offer: off ?? cur.offer ?? null });
+			// ... or pinned a checkpoint for a fork (fork()): kept.
+			Object.assign(head, { want: cur.want ?? null, offer: off ?? cur.offer ?? null, history: mergeForks(head.history ?? [], cur.history) });
 			r = await objects.put("head.json", JSON.stringify(head), { ifMatch: g!.etag });
 			if (cur.want && cur.want.device !== device && handing !== cur.want.id) { handing = cur.want.id; say({ type: "handoff-request", want: cur.want }); }
 		}
@@ -441,6 +443,38 @@ async function update(f: (h: Head) => Head | null, tries = 5): Promise<{ head: H
 		if (r.ok) return { head: next, etag: r.etag };
 	}
 	return null;
+}
+
+// --- a fork's session ---------------------------------------------------------
+
+/**
+ * A session suspended on another machine (a fork resumes its parent's) records that machine's data disk
+ * (store kwdisk:kwm-<parent>-v1, its identity): this machine's disk is the same content with the same uid and
+ * generation (the pull made it so), under this machine's name. The records are renamed, so the SDK's check
+ * of the disk against the snapshot holds. A session of this machine is unchanged.
+ */
+const adoptName = (x: string) => x.replace(/kwm-[A-Za-z0-9_-]+-v1\b/g, ID);
+function adoptDisks(disks: unknown): unknown {
+	return Array.isArray(disks) ? disks.map((d) => (d && typeof d === "object" ? { ...d, name: adoptName(String((d as { name: string }).name)), identity: adoptName(String((d as { identity: string }).identity)) } : d)) : disks;
+}
+function adoptMeta(m: Record<string, unknown>): Record<string, unknown> {
+	const data = m.data as { name?: string } | undefined;
+	return { ...m, ...(m.disks ? { disks: adoptDisks(m.disks) } : {}), ...(data?.name ? { data: { ...data, name: adoptName(data.name) } } : {}) };
+}
+function adoptHeader(head: Uint8Array): Uint8Array {
+	const dv = new DataView(head.buffer, head.byteOffset, head.byteLength), magic = 8;
+	const hlen = dv.getUint32(magic, true);
+	const text = new TextDecoder().decode(head.subarray(magic + 4, magic + 4 + hlen));
+	const header = JSON.parse(text) as { disks?: unknown };
+	const next = JSON.stringify({ ...header, disks: adoptDisks(header.disks) });
+	if (next === text) return head;
+	const h = new TextEncoder().encode(next), rest = head.subarray(magic + 4 + hlen);
+	const out = new Uint8Array(magic + 4 + h.length + rest.length);
+	out.set(head.subarray(0, magic), 0);
+	new DataView(out.buffer).setUint32(magic, h.length, true);
+	out.set(h, magic + 4);
+	out.set(rest, magic + 4 + h.length);
+	return out;
 }
 
 // --- the page's operations ---------------------------------------------------
@@ -622,6 +656,44 @@ const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 		say({ type: "rolled-back", to: seq, seq: head.seq });
 		return { seq: head.seq, from: seq };
 	},
+	/**
+	 * A new machine from checkpoint `seq` (copy on write): its head names this machine's packs and session
+	 * chunks as they were at that checkpoint (`../<this>/<key>`), nothing is copied, and from then on it writes
+	 * only its own. The checkpoint is pinned first (its entry lists the fork, so retain() and the collector keep
+	 * it and what it names for good). With a session, the fork resumes it: a clone of the machine as it was.
+	 */
+	async fork(seq: number) {
+		if (!frozen && !state.leaseLost) await pushNow();
+		const g0 = await objects.get("head.json");
+		const cur = g0 ? parse(g0.bytes) : null;
+		const e = cur?.history?.find((x) => x.seq === seq);
+		if (!e) throw new Error(`checkpoint ${seq} is not in the machine's history`);
+		const g = await objects.get(e.key);
+		if (!g) throw new Error(`checkpoint ${seq} is missing in the cloud`);
+		const cp = JSON.parse(new TextDecoder().decode(g.bytes)) as Checkpoint;
+		if (!cp.disk) throw new Error(`checkpoint ${seq} has no disk`);
+		const child = `${machine.slice(0, 48)}-${Array.from(crypto.getRandomValues(new Uint8Array(5)), (b) => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("")}`;
+		// Pinned before the fork's head names anything (the collector never sees its objects unnamed).
+		const pinned = await update((h) => (h.history?.some((x) => x.seq === seq)
+			? { ...h, history: h.history.map((x) => (x.seq === seq ? { ...x, forks: [...new Set([...(x.forks ?? []), child])] } : x)) } : null));
+		if (!pinned) throw new Error(`checkpoint ${seq} could not be pinned (it left the history)`);
+		if (st.head && sameState(pinned.head, st.head)) { st = { ...st, head: pinned.head, etag: pinned.etag }; await local.setState(st); }
+		const size = cp.disk.size;
+		const disk: DiskRef = { ...cp.disk, name: `kwm-${child}`, identity: `kwm-${child}-${VERSION} size=${size} bs=4096`, packs: cp.disk.packs.map((p) => ({ ...p, key: foreignKey(machine, p.key) })) };
+		const session: SessRef | null = cp.session ? { ...cp.session, head: foreignKey(machine, cp.session.head), bundles: cp.session.bundles.map((b) => foreignKey(machine, b)) } : null;
+		const to = httpObjects(q.get("base")!.replace(/[^/]+$/, child));
+		const time = Date.now(), forkedFrom = { machine, seq };
+		const body = JSON.stringify({ v: 1, machine: child, seq: 1, parent: null, time, device, reason: "fork", forkedFrom, spec: cp.spec, disk, session } satisfies Checkpoint);
+		const key = `m/1-${await sha(new TextEncoder().encode(body))}.json`;
+		const w = await to.put(key, body);
+		if (!w.ok) throw new Error(`PUT ${key}: ${w.status}`);
+		const entry: HistoryEntry = { seq: 1, key, time, reason: "fork", device, dname, session: !!session, bytes: disk.packs.reduce((n, p) => n + p.bytes, 0), forkedFrom, ...(e.label ? { label: e.label } : {}) };
+		const head: Head = { v: 2, seq: 1, time, device, disk, session, spec: cp.spec, history: [entry], owner: null, forkedFrom };
+		const r = await to.put("head.json", JSON.stringify(head), { ifNoneMatch: "*" });
+		if (!r.ok) throw new Error(`the fork's head could not be written (${r.status})`);
+		say({ type: "forked", machine: child, from: seq });
+		return { machine: child, from: seq, session: !!session, spec: cp.spec ?? null };
+	},
 	async stats() { return { ...state, pending: st?.pending.length ?? 0, head: st?.head ? { seq: st.head.seq, packs: st.head.disk?.packs.length ?? 0 } : null }; },
 	/** No cut starts until resume (before a snapshot: a cut holds the disk). */
 	async pause() { if (tracker) await trackCall({ t: "pause" }); },
@@ -653,15 +725,17 @@ const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 	},
 	async sessionInfo() {
 		if (!local.db) await local.open();
-		return (await local.session())?.meta ?? null;
+		const m = (await local.session())?.meta ?? null;
+		return m ? adoptMeta(m) : null;
 	},
 	async sessionGet() {
 		const s = await local.session();
 		if (!s) throw new Error("no suspended session in this browser");
 		const data = await local.chunks(s.list.map(([, h]) => h));
-		const out = new Uint8Array(s.head.length + s.list.length * (4 + CHUNK)), dv = new DataView(out.buffer);
-		out.set(s.head, 0);
-		let p = s.head.length;
+		const sh = adoptHeader(s.head);
+		const out = new Uint8Array(sh.length + s.list.length * (4 + CHUNK)), dv = new DataView(out.buffer);
+		out.set(sh, 0);
+		let p = sh.length;
 		const plain = new Map<string, Promise<Uint8Array>>();
 		for (const [c, h] of s.list) {
 			const z = data.get(h);

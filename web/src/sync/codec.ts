@@ -34,6 +34,8 @@ export interface Head {
 	offer?: { id: string; to: string; at: number; seen?: number; declined?: boolean } | null;
 	/** ... and the asker took it (the owner then stops). Exactly one of the two head writes, the asker's accept or the owner's taking it back, wins. */
 	accepted?: string | null;
+	/** A fork: the machine and checkpoint it was made from (its packs and session chunks are named as ../<machine>/…). */
+	forkedFrom?: { machine: string; seq: number } | null;
 }
 
 export const BUNDLE_MAGIC = "KWSESS1\n";

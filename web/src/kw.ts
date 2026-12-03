@@ -84,6 +84,8 @@ export interface KWGlobal {
 		history(): Promise<{ seq: number; owner: { device: string; name: string } | null; entries: Array<Record<string, unknown> & { seq: number; time: number; reason: string; dname: string; session: boolean; bytes: number }> }>;
 		checkpoint(label?: string): Promise<{ seq: number }>;
 		rollback(seq: number, opts?: { confirm?: boolean }): Promise<boolean>;
+		/** A new machine from checkpoint `seq`, copy on write (src/sync/worker.ts fork()); open it at ?machine=<machine>. */
+		fork(seq: number): Promise<{ machine: string; from: number; session: boolean }>;
 		onChange(fn: () => void): () => void;
 	};
 	errors: KWError[];
