@@ -109,7 +109,7 @@ export interface KWGlobal {
 	 * Save the running machine in this browser and stop it (session.ts); the next load resumes it.
 	 * `hold`: saved, then held at its snapshot point instead of stopped (a suspend in the background; boot.ts).
 	 */
-	suspend?: (opts?: { hold?: boolean }) => Promise<{ bytes: number; ms: number; held?: boolean }>;
+	suspend?: (opts?: { hold?: boolean; handoff?: { id: string; to: string; name: string } }) => Promise<{ bytes: number; ms: number; held?: boolean; moved?: boolean }>;
 	/** Pause by hand (boot.ts, autosuspend.ts Pause): save and hold until continuePaused(); a failure is a toast (the system runs on). */
 	pause?: () => void;
 	/** End a pause by hand: the machine goes on where it was, and its saved session is deleted. */

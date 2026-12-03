@@ -24,6 +24,7 @@ try {
 		if ((await head()).seq === before) throw new Error("A never pushed the change it had before the tab went away");
 	});
 	ok((await head()).seq > before, "A sent the change the tracker had recorded");
+	await a.suspend();
 	await a.close(); a = null;
 	b = await device("B");
 	await b.boot();

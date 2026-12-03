@@ -20,7 +20,7 @@ try {
 	const tS = performance.now();
 	const r = await a.evaluate("KW.suspend().then((r) => JSON.stringify(r), (e) => 'ERR ' + e.message)");
 	ok(!String(r).startsWith("ERR"), `A suspended while dd wrote: ${r}`);
-	await a.waitFor("(() => { const e = window.__ts ?? []; const i = e.findIndex((s) => s.type === 'session-saved'); return i >= 0 && e.slice(i).some((s) => s.type === 'pushed'); })()", "A: the session in R2", 180000);
+	await a.waitFor("(() => { const e = window.__ts ?? []; const i = e.findIndex((s) => s.type === 'session-saved'); return i >= 0 && e.slice(i).some((s) => s.type === 'released'); })()", "A: the session in R2, the machine released", 180000);
 	const saved = (await a.statuses()).find((s) => s.type === "session-saved");
 	ok(true, `A's session in R2 ${((performance.now() - tS) / 1000).toFixed(1)} s after Suspend (${saved.chunks} chunks, ${saved.gzipMiB} MiB gzipped)`);
 	const h = await head();

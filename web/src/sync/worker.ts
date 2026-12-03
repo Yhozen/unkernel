@@ -17,6 +17,15 @@
 // gzipped) and sess/<seq>-<device>-<sha256> (a session's head, or a bundle of
 // its new chunks). Keys are unique per upload: nothing is ever overwritten.
 //
+// Hand-off: a device that opens a machine another device owns asks for it (`want` in the head); the owner's
+// worker, which reads the head every 2 s, tells its page, which parks the machine (a snapshot held: the disk cut
+// whole and the session stored), sends everything with a head that `offer`s it, and waits. The asker pulls,
+// checks, and writes `accepted` with compare-and-swap; the owner stops. With no word from the asker for 30 s on
+// the owner's clock, the owner writes the head back to itself: exactly one of the two writes wins, so the
+// machine never runs in two places (cryosleep's hand-off without this fence could leave two). An owner that
+// cannot reach the cloud stays parked. A suspend that stops the machine releases it (owner null), so the
+// next device takes it at once.
+//
 // Query: channel, machine, base (the object store's URL), device, dname (the
 // device's name), pushms, size (a new disk's size in bytes).
 import { OpfsDisk } from "../../../js/core/opfs-disk.ts";
@@ -42,12 +51,23 @@ const STALE_PENDING_MS = 6 * 3600_000;
 const rpc = new BroadcastChannel(channel), statusBc = new BroadcastChannel(`${channel}:status`), track = new BroadcastChannel(`${channel}:track`);
 const objects = httpObjects(q.get("base")!, (what, attempt, error) => say({ type: "retry", what, attempt, error }));
 const local = new Local(`kwsync:${machine}`);
-const state = { pushes: 0, pushMs: 0, pushBytes: 0, lastPush: 0, pulls: 0, leaseLost: false, error: null as string | null, cloud: "r2", label: "R2", machine, device };
+const state = { pushes: 0, pushMs: 0, pushBytes: 0, lastPush: 0, pulls: 0, leaseLost: false, error: null as string | null, cloud: "r2", label: "R2", machine, device, moved: null as string | null };
+const parse = (b: Uint8Array) => JSON.parse(new TextDecoder().decode(b)) as Head;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+/** The same state of the machine (only the hand-off's fields may differ: those writes keep the seq). */
+const sameState = (a: Head, b: Head) => a.seq === b.seq && a.owner?.device === b.owner?.device;
 const say = (m: Record<string, unknown>) => { if (m.type === "error") state.error = String(m.error); statusBc.postMessage({ ...m, ...state, t: Date.now() }); };
 
 let st: LocalState;
 let tracker: (TrackOut & { t: "ready" }) | null = null;
 let needSweep = false;
+/** The next head offers the machine (the hand-off). */
+let offering: Head["offer"] = null;
+/** The want this device's page was told about (once each). */
+let handing: string | null = null;
+/** "Run here anyway" while parked and offline. */
+let forceKeep = false;
 /** A checkpoint asked for (Save checkpoint), made by the next push. */
 let wanted: { reason: Reason; label?: string; done: (e: HistoryEntry | null) => void } | null = null;
 /** After a rollback: nothing more is pushed from this load (the page reloads). */
@@ -245,10 +265,11 @@ async function pull(): Promise<{ size: number | null; how: string; packs: number
 }
 
 /** Name this device as the machine's owner (a head with no other change). */
-async function claim(): Promise<void> {
+async function claim(force = false): Promise<void> {
 	if (!st.head) return; // a new machine: its first push claims it
 	if (st.head.owner?.device === device) return;
-	const head: Head = { ...st.head, seq: st.head.seq + 1, time: Date.now(), device, owner: { device, name: dname, since: Date.now() } };
+	if (st.head.owner && !force) throw new Error(`the machine runs on ${st.head.owner.name}`);
+	const head: Head = { ...st.head, seq: st.head.seq + 1, time: Date.now(), device, owner: { device, name: dname, since: Date.now() }, want: null, offer: null, accepted: null };
 	const r = await objects.put("head.json", JSON.stringify(head), { ifMatch: st.etag! });
 	if (!r.ok) throw new Error("the head changed while this device was taking the machine; reload to try again");
 	st = { ...st, head, etag: r.etag };
@@ -344,8 +365,23 @@ async function push(): Promise<void> {
 		entry = await checkpoint(seq, reason, disk, sess.ref, spec, ask?.label ? { label: ask.label } : {});
 		history = retain([...history, entry], Date.now());
 	}
-	const head: Head = { v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec, history, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() } };
-	const r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
+	const off = offering;
+	offering = null;
+	const head: Head = {
+		v: 2, seq, time: Date.now(), device, disk, session: sess.ref, spec, history, owner: { device, name: dname, since: st.head?.owner?.device === device ? st.head.owner.since : Date.now() },
+		want: st.head?.want ?? null, offer: off ?? st.head?.offer ?? null, accepted: null,
+	};
+	let r = await objects.put("head.json", JSON.stringify(head), st.etag ? { ifMatch: st.etag } : { ifNoneMatch: "*" });
+	if (!r.ok && st.head) {
+		// Another device may have written only a hand-off field (a want): then this head goes on top of it.
+		const g = await objects.get("head.json");
+		const cur = g && parse(g.bytes);
+		if (cur && sameState(cur, st.head) && cur.owner?.device === device) {
+			Object.assign(head, { want: cur.want ?? null, offer: off ?? cur.offer ?? null });
+			r = await objects.put("head.json", JSON.stringify(head), { ifMatch: g!.etag });
+			if (cur.want && cur.want.device !== device && handing !== cur.want.id) { handing = cur.want.id; say({ type: "handoff-request", want: cur.want }); }
+		}
+	}
 	if (!r.ok) {
 		state.leaseLost = true;
 		say({ type: "lease-lost" });
@@ -363,18 +399,170 @@ async function push(): Promise<void> {
 	say({ type: "pushed", ms: state.pushMs, bytes, packs: pub.length, seq, ...(entry ? { checkpoint: entry } : {}) });
 }
 
+// --- hand-off ----------------------------------------------------------------
+
+let polling: ReturnType<typeof setInterval> | null = null;
+/** While this device owns the machine: read the head every 2 s for a device that wants it. */
+function startPolling(): void {
+	polling ??= setInterval(() => void poll().catch(() => {}), 2000);
+}
+async function poll(): Promise<void> {
+	if (frozen || state.leaseLost || pushing || !st?.head || st.head.owner?.device !== device) return;
+	const g = await objects.get("head.json");
+	if (!g || g.etag === st.etag) return;
+	const h = parse(g.bytes);
+	if (!sameState(h, st.head)) {
+		if (h.owner?.device !== device) { state.leaseLost = true; say({ type: "lease-lost" }); }
+		return;
+	}
+	st = { ...st, head: h, etag: g.etag };
+	await local.setState(st);
+	if (h.want && h.want.device !== device && handing !== h.want.id && Date.now() - h.want.at < 120_000) {
+		handing = h.want.id;
+		say({ type: "handoff-request", want: h.want });
+	}
+}
+
+/** Write `f(head)` over the head as it is now (compare-and-swap, a few tries); false if `f` says no (null). */
+async function update(f: (h: Head) => Head | null, tries = 5): Promise<{ head: Head; etag: string } | null> {
+	for (let i = 0; i < tries; i++) {
+		const g = await objects.get("head.json");
+		if (!g) return null;
+		const next = f(parse(g.bytes));
+		if (!next) return null;
+		const r = await objects.put("head.json", JSON.stringify(next), { ifMatch: g.etag });
+		if (r.ok) return { head: next, etag: r.etag };
+	}
+	return null;
+}
+
 // --- the page's operations ---------------------------------------------------
 
 const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
-	/** Before the boot: the cloud's state here, the machine claimed. */
+	/**
+	 * Before the boot: the cloud's state here. `busy`: another device owns the machine (the page asks to move
+	 * it: request, accept, or takeover); then begin.
+	 */
 	async start(spec?: unknown) {
 		newSpec = spec ?? null;
 		await local.open();
 		const r = await pull();
-		await claim();
-		say({ type: "ready", ms: r.ms, how: r.how });
+		const o = st.head?.owner;
+		const busy = o && o.device !== device ? { owner: o, time: st.head!.time } : null;
+		return { size: r.size, how: r.how, name: NAME, version: VERSION, spec: st.head?.spec ?? null, busy };
+	},
+	/** The machine is this device's (claimed if nobody owns it): pushes and the hand-off's watch start. */
+	async begin({ force = false }: { force?: boolean } = {}) {
+		await claim(force);
+		say({ type: "ready", how: "begun" });
 		track.postMessage({ t: "hello" } satisfies TrackIn);
-		return { size: r.size, how: r.how, name: NAME, version: VERSION, spec: st.head?.spec ?? null };
+		startPolling();
+		return { owner: st.head?.owner ?? null };
+	},
+	/**
+	 * The asker: ask the owner for the machine and wait (up to `waitMs`) for its offer; then download it
+	 * (the disk's packs and the session), telling the owner it is still coming. Nothing is taken yet.
+	 */
+	async request({ waitMs = 20_000 }: { waitMs?: number } = {}) {
+		const id = newId();
+		const w = await update((h) => (h.owner?.device === device ? null : { ...h, want: { device, name: dname, id, at: Date.now() }, offer: null, accepted: null }));
+		if (!w) return { offered: false, why: "mine" };
+		say({ type: "handoff-asked", id, owner: w.head.owner?.name ?? null });
+		const until = Date.now() + waitMs;
+		let h = w.head;
+		for (;;) {
+			await sleep(1000);
+			const g = await objects.get("head.json").catch(() => null);
+			if (g) h = parse(g.bytes);
+			if (h.offer?.id === id && h.offer.to === device) break;
+			if (!h.want || h.want.id !== id) return { offered: false, why: h.offer?.declined ? "declined" : "kept", owner: h.owner?.name ?? null };
+			if (!h.owner) return { offered: false, why: "released", owner: null };
+			if (Date.now() > until) return { offered: false, why: "no answer", owner: h.owner?.name ?? null, time: h.time };
+		}
+		say({ type: "handoff-offered", id });
+		let seen = Date.now();
+		const keepAlive = setInterval(() => {
+			if (Date.now() - seen < 4000) return;
+			seen = Date.now();
+			void update((x) => (x.offer?.id === id ? { ...x, offer: { ...x.offer, seen: Date.now() } } : null), 1).catch(() => {});
+		}, 1000);
+		try {
+			const r = await pull();
+			return { offered: true, id, how: r.how, bytes: r.bytes, ms: r.ms, session: (await local.session())?.meta ?? null, owner: h.owner?.name ?? null };
+		} finally {
+			clearInterval(keepAlive);
+		}
+	},
+	/** The asker takes it: owner, `accepted` (the owner stops on it). Fails if the owner took it back meanwhile. */
+	async accept(id: string) {
+		const r = await update((h) => (h.offer?.id === id && h.offer.to === device ? { ...h, owner: { device, name: dname, since: Date.now() }, accepted: id, offer: null, want: null } : null));
+		if (!r) throw new Error("the other device kept the machine");
+		st = { ...st, head: r.head, etag: r.etag };
+		await local.setState(st);
+		say({ type: "handoff-accepted", id });
+		return { owner: r.head.owner };
+	},
+	/** The asker will not take what was offered (it cannot run it here): the owner goes on at once. */
+	async decline(id: string) {
+		await update((h) => (h.offer?.id === id ? { ...h, offer: { ...h.offer, declined: true } } : null));
+	},
+	/** Take the machine from its last state in the cloud without the owner (it does not answer): its newer changes are lost. */
+	async takeover() {
+		const g = await objects.get("head.json");
+		if (!g) throw new Error("the machine has no head");
+		st = { ...st, head: parse(g.bytes), etag: g.etag };
+		await claim(true);
+		return { owner: st.head!.owner };
+	},
+	/**
+	 * The owner, parked (called from the snapshot's hold, after the commit cut the disk whole and stored the
+	 * session): send everything with a head that offers the machine to `to`, then wait for the asker. "stop":
+	 * it took the machine. "continue": it declined, or was not heard from for 30 s and this device wrote the
+	 * head back to itself first. Offline, it waits (forceKeep: "run here anyway").
+	 */
+	async offer(id: string, to: string) {
+		offering = { id, to, at: Date.now() };
+		const saved = new Promise<HistoryEntry | null>((done) => { wanted = { reason: "handoff", done }; });
+		await pushNow();
+		if (!(await saved)) { offering = null; return state.leaseLost ? "stop" : "continue"; }
+		say({ type: "handoff-offering", id });
+		let heard = Date.now(), lastSeen = 0;
+		const keep = async (h: Head, etag: string) => {
+			const next: Head = { ...h, owner: { device, name: dname, since: h.owner?.since ?? Date.now() }, offer: null, want: null, accepted: null, session: null };
+			const r = await objects.put("head.json", JSON.stringify(next), { ifMatch: etag });
+			if (!r.ok) return false;
+			st = { ...st, head: next, etag: r.etag };
+			await local.setState(st);
+			handing = null;
+			say({ type: "handoff-kept", id });
+			return true;
+		};
+		for (;;) {
+			await sleep(1000);
+			const g = await objects.get("head.json").catch(() => null);
+			if (!g) {
+				if (forceKeep) { forceKeep = false; say({ type: "handoff-kept", id, offline: true }); return "continue"; }
+				continue; // offline: stay parked
+			}
+			const h = parse(g.bytes);
+			if (h.accepted === id || (h.owner && h.owner.device !== device)) {
+				frozen = true;
+				state.moved = h.owner?.name ?? "another device";
+				say({ type: "moved", to: state.moved });
+				return "stop";
+			}
+			if (h.offer?.seen && h.offer.seen !== lastSeen) { lastSeen = h.offer.seen; heard = Date.now(); }
+			if ((!h.offer || h.offer.id !== id || h.offer.declined || Date.now() - heard > 30_000 || forceKeep) && await keep(h, g.etag)) { forceKeep = false; return "continue"; }
+		}
+	},
+	/** Parked and offline: run here anyway (the asker may take the last state in the cloud: two copies then). */
+	async keepHere() { forceKeep = true; },
+	/** After a suspend that stopped the machine: its state is in the cloud; nobody owns it now, so the next device takes it at once. */
+	async release() {
+		await pushNow();
+		const r = await update((h) => (h.owner?.device === device ? { ...h, owner: null, want: null, offer: null } : null));
+		if (r) { st = { ...st, head: r.head, etag: r.etag }; await local.setState(st); frozen = true; say({ type: "released" }); }
+		return !!r;
 	},
 	async sync() { await pushNow(); return { ...state }; },
 	/** The machine's checkpoints, newest first, and the head they belong to. */

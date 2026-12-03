@@ -28,6 +28,12 @@ export interface Head {
 	spec?: unknown;
 	/** Its checkpoints, oldest first, as retain() keeps them (src/sync/history.ts). */
 	history?: HistoryEntry[];
+	/** Hand-off (worker.ts): another device asks for the machine, ... */
+	want?: { device: string; name: string; id: string; at: number } | null;
+	/** ... the owner, parked with its state in the head, offers it (`seen`: the asker is downloading, `declined`: it will not take it), ... */
+	offer?: { id: string; to: string; at: number; seen?: number; declined?: boolean } | null;
+	/** ... and the asker took it (the owner then stops). Exactly one of the two head writes, the asker's accept or the owner's taking it back, wins. */
+	accepted?: string | null;
 }
 
 export const BUNDLE_MAGIC = "KWSESS1\n";

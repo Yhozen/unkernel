@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A synced machine (?datastore=sync) across browsers: A makes a new machine and writes a file; its sync
-// worker sends the whole disk once (a sweep) and the change; B (another profile) rebuilds the disk from the
-// cloud and reads it, then appends; A, loaded again in the same browser, takes only B's packs (fast-forward)
-// and reads both lines; C, a fresh browser, rebuilds it and reads both too.
+// worker sends the whole disk once (a sweep) and the change; A suspends (which releases the machine). B
+// (another profile) rebuilds the disk from the cloud, resumes it and reads the file, then appends and
+// suspends; A, loaded again in the same browser, takes only B's packs (fast-forward) and reads both lines; C,
+// a fresh browser, rebuilds it and reads both too.
 // node web/test/sync-files.mjs [--port 8090]   (BASE=https://... for a deployed page)
 import { at, device, head, machine, ok } from "./sync-lib.mjs";
 
@@ -18,6 +19,8 @@ try {
 	await a.pushedAfter(since);
 	let h = await head();
 	ok(h?.disk?.packs.length >= 1 && h.owner?.device, `A's head: ${h.disk.packs.length} packs (${(h.disk.packs.reduce((n, p) => n + p.bytes, 0) / 1048576).toFixed(1)} MiB), owner ${h.owner.name}`);
+	await a.suspend();
+	ok((await head()).owner === null, "A suspended: the machine is released");
 
 	b = await device("B");
 	r = await b.boot();
@@ -27,13 +30,15 @@ try {
 	since = Date.now();
 	await b.run(`echo "${marker} answered in B" >> ~/from-a.txt; sync`);
 	await b.pushedAfter(since);
-	ok((await head()).owner.device !== h.owner.device, "the head names B as the owner now");
+	ok((await head()).owner.device !== h.owner.device, "the head named B as the owner");
+	await b.suspend();
 	await b.close(); b = null;
 
 	r = await a.boot();
 	ok(r.how === "fast-forward", `A, loaded again, applied only B's packs (${r.how})`);
 	out = await a.run("cat ~/from-a.txt");
 	ok(out.includes(`${marker} answered in B`), `A reads both lines: "${out.replace(/\n/g, " | ")}"`);
+	await a.suspend();
 	await a.close(); a = null;
 
 	c = await device("C");

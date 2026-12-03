@@ -27,11 +27,12 @@
 // with the Wisp network only.
 import { startTursoWorker, type TursoWorker } from "./turso/client.ts";
 import { startSyncWorker } from "./sync/client.ts";
+import { canResume } from "./machine/spec.ts";
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, glBlocker, vkAdapterBlocker, vkBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -302,6 +303,7 @@ export function start(): void {
 	const tursoState: Record<string, any> = {};
 	const ago = (t: number) => { const s = Math.round((Date.now() - t) / 1000); return s < 2 ? "just now" : s < 120 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
 	const tursoLine = () => {
+		if (tursoState.moved) return `This machine moved to ${tursoState.moved}. Reload to bring it back here`;
 		if (tursoState.leaseLost) return `This machine is running on another device now: changes here are not saved to ${turso?.label}. Reload to continue from there`;
 		if (tursoState.error) return `${turso?.label ?? "State"}: ${tursoState.error}`;
 		if (!turso?.remote) return "Saved in a SQLite file in this browser (not synced: no cloud on the server)";
@@ -322,12 +324,75 @@ export function start(): void {
 			if (m.type === "log") ui.hostLog(`[host] sync: ${m.msg}`);
 			if (m.type === "conflict") ui.toast(`This browser had changes R2 never got, on an older state: the cloud's state was taken`);
 			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
-			if (m.type === "pushed" || m.type === "error") dataStatus();
+			if (m.type === "pushed" || m.type === "error" || m.type === "handoff-kept" || m.type === "released") dataStatus();
+			// The machine stopped here (its disk state is gone with it): the line says where it went.
+			if (m.type === "moved") ui.dataStatus(tursoLine(), { detail: `taken by ${m.to}`, tone: "warn" });
 		});
 		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
 		syncStart = (await t.ready) as typeof syncStart;
 		ui.hostLog(`[host] data disk: sync worker ready (machine ${machineId}: ${syncStart!.how})`);
+		const busy = (syncStart as unknown as { busy: { owner: { name: string }; time: number } | null }).busy;
+		const force = busy ? await moveHere(t, busy) : false;
+		await t.call("begin", { force });
+		// The owner's side: another device asks for this machine.
+		t.onStatus((m) => { if (m.type === "handoff-request") void moveAway(m.want); });
 		return t.channel;
+	}
+	/**
+	 * This device opened a machine another device owns: ask to move it here (the owner parks it, sends it and
+	 * waits; this one downloads it, checks it can run it, and takes it), or take it from its last save when
+	 * the owner does not answer. True: taken without the owner (begin's force).
+	 */
+	async function moveHere(t: TursoWorker, busy: { owner: { name: string }; time: number }): Promise<boolean> {
+		const name = busy.owner.name;
+		unquiet();
+		for (;;) {
+			ui.bootStep(`Open on ${name}`);
+			const move = await ui.ask({
+				title: "open on another device",
+				msg: `This machine is running on ${name}. Move it here? It pauses there and goes on here as it is.`,
+				ok: "Move it here", cancel: "Not now", required: true,
+			});
+			if (!move) {
+				ui.bootStep(`Running on ${name}`);
+				ui.hostLog(`[host] sync: the machine stays on ${name}; reload to move it here`);
+				return new Promise<boolean>(() => {});
+			}
+			ui.bootStep(`Moving from ${name}`);
+			const r = await t.call<{ offered: boolean; why?: string; id?: string; session?: Record<string, unknown> | null; bytes?: number; ms?: number; time?: number }>("request");
+			if (r.offered) {
+				// The dry run: what the SDK will check, before this device takes it (it cannot give it back after).
+				const spec = KW.machine?.spec;
+				const verdict = spec ? canResume(spec, { kernel: __KW_BUILD__.kernel, cpuMax: Math.max(1, navigator.hardwareConcurrency || 1), gl: !glBlocker(), vk: !vkBlocker() }) : { resume: true as const };
+				await t.call("accept", r.id);
+				ui.hostLog(`[host] sync: moved here from ${name} (${fmtSize(r.bytes ?? 0)} in ${fmtS((r.ms ?? 0) / 1000)})${verdict.resume ? "" : `; it boots from its disk: ${verdict.why}`}`);
+				ui.toast(verdict.resume ? `Moved here from ${name}` : `Moved here from ${name}; it starts from its disk (${verdict.why})`);
+				return false;
+			}
+			if (r.why === "released") return false; // suspended there meanwhile: nobody owns it
+			const when = r.time ? new Date(r.time).toLocaleTimeString() : "its last save";
+			const take = await ui.ask({
+				title: "no answer",
+				msg: r.why === "no answer"
+					? `${name} does not answer (closed, asleep or offline). Take the machine as it was saved at ${when}? Anything newer on ${name} is lost.`
+					: `${name} kept the machine.`,
+				ok: r.why === "no answer" ? "Take it" : "Try again", cancel: "Not now", required: true,
+			});
+			if (!take) continue;
+			if (r.why === "no answer") { await t.call("takeover"); return true; }
+		}
+	}
+	/** Another device asks for this machine: park it, send it, and stop if it took it (else it goes on here). */
+	async function moveAway(want: { id: string; device: string; name: string }) {
+		if (!vm || ended() || !running || suspending) return;
+		ui.toast(`Moving this machine to ${want.name}…`);
+		try {
+			const r = await KW.suspend!({ handoff: { id: want.id, to: want.device, name: want.name } });
+			if (r.moved) ui.toast(`This machine moved to ${want.name}`);
+			else ui.toast(`${want.name} did not take it: it goes on here`);
+		} catch (e) {
+			ui.hostLog(`[host] sync: moving to ${want.name} failed: ${(e as Error)?.message ?? e}`);
+		}
 	}
 	async function startTurso(): Promise<string> {
 		if (cfg.datastore === "sync") return startSync();
@@ -365,6 +430,8 @@ export function start(): void {
 	 * that saving failed; the numbers are the quota line's (StorageQuota.tsx).
 	 */
 	function dataStatus() {
+		// A synced machine that went to another device: that, whatever is left of it here.
+		if (cfg.datastore === "sync" && (tursoState.moved || tursoState.leaseLost)) { ui.dataStatus(tursoLine(), { tone: "warn" }); return; }
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
 		const show = (persistent: boolean, backend: string | undefined, detail: string, notice: string | undefined) => {
@@ -1221,7 +1288,7 @@ export function start(): void {
 	 * browser kills meanwhile resumes it on its next load. Asked for while
 	 * held, Suspend turns the hold into the stop.
 	 */
-	KW.suspend = async ({ hold = false } = {}) => {
+	KW.suspend = async ({ hold = false, handoff }: { hold?: boolean; handoff?: { id: string; to: string; name: string } } = {}) => {
 		if (holdState) {
 			const h = holdState;
 			await stopHeld();
@@ -1243,6 +1310,7 @@ export function start(): void {
 		// ?datastore=sync: no cut of the disk may run at the snapshot point (it holds the disk); the session's own
 		// cut, once the disks are sealed, runs in saveSession; cuts go on after the commit (the upload, while held).
 		const synced = cfg.datastore === "sync" ? turso : null;
+		let handed: SnapshotHoldDecision | null = null;
 		if (synced) await synced.call("pause");
 		const p = target.snapshot({
 			commitTimeoutMs: SUSPEND_COMMIT_MS,
@@ -1265,7 +1333,10 @@ export function start(): void {
 				// Stored: a page killed while held resumes it on its next load, quietly.
 				if (hold) setResumeRequest(true);
 			},
-			...(hold ? {
+			// The hand-off: parked while the session goes to the cloud and the other device decides (worker.ts offer()).
+			...(handoff && synced ? {
+				hold: async () => (handed = await synced.call<SnapshotHoldDecision>("offer", handoff.id, handoff.to)),
+			} : hold ? {
 				hold: (_snap: KernelSnapshot, signal: AbortSignal) => new Promise<SnapshotHoldDecision>((decide) => {
 					const h = { saved, since: Date.now(), bytes, decide, lost: false };
 					holdState = h;
@@ -1282,6 +1353,20 @@ export function start(): void {
 				ui.hostLog(`[host] ${autoSuspending ? "suspended in the background" : "paused"}: ${fmtMiB(bytes)} saved in this browser (parked and copied in ${fmtS(tSnap)}, stored in ${fmtS(tStored - tSnap)}); held at its snapshot point ${autoSuspending ? "while the tab is hidden" : "until Continue"}`);
 				return { bytes, ms: performance.now() - t0, held: true };
 			}
+			if (handoff) {
+				if (handed === "continue") {
+					// Not taken: it ran on, so its saved session is not this machine's any more.
+					suspending = null;
+					await clearSession(saved).catch(() => { strandedSaved = saved; });
+					ui.setState("running", "Running");
+					return { bytes, ms: performance.now() - t0, moved: false };
+				}
+				suspendedBytes = bytes;
+				ui.hostLog(`[host] moved to ${handoff.name}: ${fmtMiB(bytes)} sent (parked in ${fmtS(tSnap)}, stopped after ${fmtS(performance.now() - t0)})`);
+				return { bytes, ms: performance.now() - t0, moved: true };
+			}
+			// A plain suspend: its state is in the cloud once pushed; then nobody owns it, so the next device takes it at once.
+			if (synced) void synced.call("release");
 			suspendedBytes = bytes;
 			ui.hostLog(`[host] suspended${autoSuspending ? " in the background" : ""}: ${fmtMiB(bytes)} saved in this browser (parked and copied in ${fmtS(tSnap)}, stored in ${fmtS(tStored - tSnap)}, stopped after ${fmtS(performance.now() - t0)})`);
 			return { bytes, ms: performance.now() - t0 };

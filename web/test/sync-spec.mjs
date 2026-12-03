@@ -16,6 +16,7 @@ try {
 	await a.pushedAfter(since);
 	const h = await head();
 	ok(h.spec?.kind === "linux" && h.spec.settings.distro === "alpine", `the head has the spec: ${JSON.stringify(h.spec.settings)}`);
+	await a.suspend();
 	await a.close(); a = null;
 	b = await device("B", { extra: "&distro=debian" });
 	await b.boot();
