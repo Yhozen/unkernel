@@ -472,7 +472,84 @@ export class VirglGpuBackend implements GpuBackend {
 		return { row, rows: nby, layers: d, srcStride, srcLayer, offset, len: row * nby * d };
 	}
 
+	#fitWarned = false;
+
+	/**
+	 * Android's gralloc (minigbm) backs a BLOB buffer with a 2D texture as wide as
+	 * the renderer allows and transfers it as one row of the buffer's size
+	 * (width = its length, height = 1). vrend rejects a box outside the resource
+	 * and flags the whole context as failed, which fails every later transfer
+	 * of that process, frames included. The backing holds the texture's rows
+	 * one after the other, so one over-wide row is as many rows of the
+	 * resource's width, and a size that is not a multiple of the width leaves a
+	 * last partial row: a second box, one row high, for those bytes. Any other
+	 * box that sticks out is cut to fit.
+	 *
+	 * The reshape is for a box that starts at x = 0, y = 0 (the whole buffer,
+	 * as gralloc sends it). An over-wide one-row box that starts further in is
+	 * cut, not reshaped, so it moves the first bytes of its row only.
+	 * Returns the boxes to transfer: none when nothing is left.
+	 */
+	#fitBox(res: Resource3d, cmd: Uint8Array, dv: DataView): { cmd: Uint8Array; dv: DataView }[] {
+		if (res.target === TARGET_BUFFER) return [{ cmd, dv }];
+		const level = dv.getUint32(HDR + 36, true);
+		const rw = minify(res.width, level), rh = minify(res.height, level);
+		const x = dv.getUint32(HDR, true), y = dv.getUint32(HDR + 4, true);
+		const w = dv.getUint32(HDR + 12, true), h = dv.getUint32(HDR + 16, true);
+		let nw = Math.min(w, Math.max(0, rw - x)), nh = Math.min(h, Math.max(0, rh - y));
+		let rows = 0, tail = 0;
+		if (h === 1 && w > rw && x === 0 && y === 0) {
+			// rows of the resource's width, then the rest of the last one
+			const full = Math.floor(w / rw);
+			nw = rw;
+			nh = Math.min(full, rh);
+			rows = nh;
+			if (full < rh) tail = w % rw;
+		}
+		if (nw === w && nh === h) return [{ cmd, dv }];
+		if (!this.#fitWarned) {
+			this.#fitWarned = true;
+			this.#log(`[virtio-gpu] transfer box ${x},${y} ${w}x${h} does not fit resource ${rw}x${rh} (format ${res.format}): ${nw}x${nh}${tail ? ` and ${tail}x1` : ""} (said once)`);
+		}
+		const boxes: { cmd: Uint8Array; dv: DataView }[] = [];
+		const make = (bx: number, by: number, bw: number, bh: number, offset: bigint, stride: number | null) => {
+			const fit = cmd.slice();
+			const o = new DataView(fit.buffer);
+			o.setUint32(HDR, bx, true);
+			o.setUint32(HDR + 4, by, true);
+			o.setUint32(HDR + 12, bw, true);
+			o.setUint32(HDR + 16, bh, true);
+			o.setBigUint64(HDR + 24, offset, true);
+			// the reshaped rows are one after the other: the level's own stride
+			if (stride !== null) {
+				o.setUint32(HDR + 40, stride, true);
+				o.setUint32(HDR + 44, stride, true);
+			}
+			boxes.push({ cmd: fit, dv: o });
+		};
+		const offset = dv.getBigUint64(HDR + 24, true);
+		if (nw && nh) make(x, y, nw, nh, offset, rows ? 0 : null);
+		if (tail) {
+			// the last partial row: the bytes after the full rows, at row `rows`
+			const f = this.#init?.formats[res.format] ?? 0;
+			const bs = f >>> 16;
+			if (bs) make(0, rows, tail, 1, offset + BigInt(rows) * BigInt(rw) * BigInt(bs), 0);
+		}
+		return boxes;
+	}
+
 	#transferNow(cmd: Uint8Array, dv: DataView, res: Resource3d, ctx: GpuBackendContext, toHost: boolean, fenced: boolean): Uint8Array | Promise<Uint8Array> {
+		if (this.#failed) return resp(GPU_RESP.ERR_UNSPEC);
+		const boxes = this.#fitBox(res, cmd, dv);
+		if (!boxes.length) return resp(GPU_RESP.OK_NODATA);
+		if (boxes.length === 1) return this.#transferBox(boxes[0]!.cmd, boxes[0]!.dv, res, ctx, toHost, fenced);
+		// more than one box (a reshaped row and its tail): in order, the first failure is the answer
+		const rs = boxes.map((b) => this.#transferBox(b.cmd, b.dv, res, ctx, toHost, fenced));
+		const first = (all: Uint8Array[]) => all.find((r) => new DataView(r.buffer, r.byteOffset).getUint32(0, true) !== GPU_RESP.OK_NODATA) ?? all[0]!;
+		return rs.some((r) => r instanceof Promise) ? Promise.all(rs).then(first) : first(rs as Uint8Array[]);
+	}
+
+	#transferBox(cmd: Uint8Array, dv: DataView, res: Resource3d, ctx: GpuBackendContext, toHost: boolean, fenced: boolean): Uint8Array | Promise<Uint8Array> {
 		if (this.#failed) return resp(GPU_RESP.ERR_UNSPEC);
 		const p = this.#packing(res, dv);
 		if (!p) {

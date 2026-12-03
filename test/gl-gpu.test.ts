@@ -18,11 +18,11 @@ import assert from "node:assert/strict";
 import { GpuRenderer, VIRGL_CAPSETS, VirglGpuBackend, type GpuLink, type GpuRendererCore, type GpuRequest } from "../js/core/gl-gpu.ts";
 import { GPU_CMD, GPU_RESP, type GpuBackendContext } from "../js/core/virtio-gpu.ts";
 
-function fakeLink() {
+function fakeLink(formats = new Uint32Array(512)) {
 	const sent: GpuRequest[] = [];
 	const starts: number[] = [];
 	const link: GpuLink = {
-		init: Promise.resolve({ capsets: [], formats: new Uint32Array(512) }),
+		init: Promise.resolve({ capsets: [], formats }),
 		start() {
 			starts.push(sent.length);
 		},
@@ -327,4 +327,87 @@ test("video(): a frame drawn into a resource's texture with the context's state 
 	throws = Object.assign(new TypeError("Overload resolution failed."), { name: "TypeError" });
 	assert.match(r.video(5, frame, 64, 48)!, /texSubImage2D: TypeError/);
 	assert.deepEqual(state, before);
+});
+
+test("a transfer box outside its resource is fitted: one over-wide row is the resource's rows, anything else is cut", async () => {
+	const formats = new Uint32Array(512);
+	formats[64] = 1 | (1 << 8) | (1 << 16); // 1x1 blocks, 1 byte: R8
+	const { link, sent } = fakeLink(formats);
+	const b = new VirglGpuBackend(link);
+	await link.init;
+	b.command(cmd(GPU_CMD.CTX_CREATE, 1), ctx);
+	// a gralloc BLOB buffer: a 4096x512 R8 texture
+	b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [7, 2, 64, 2 | 8, 4096, 512, 1, 1, 0, 0, 0]), ctx);
+	const box = (x: number, y: number, w: number, h: number) => cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [x, y, 0, w, h, 1, 0, 0, 7]);
+	const sentBox = () => {
+		const r = sent[sent.length - 1]!;
+		const dv = new DataView(r.cmd.buffer, r.cmd.byteOffset);
+		return { w: dv.getUint32(36, true), h: dv.getUint32(40, true), len: r.data?.length };
+	};
+	// the size in bytes as a width, one row high
+	await b.command(box(0, 0, 4096 * 512, 1), ctx);
+	assert.deepEqual(sentBox(), { w: 4096, h: 512, len: 4096 * 512 });
+	await b.command(box(0, 0, 4096 * 3, 1), ctx);
+	assert.deepEqual(sentBox(), { w: 4096, h: 3, len: 4096 * 3 });
+	// a box that sticks out is cut
+	await b.command(box(4000, 500, 200, 40), ctx);
+	assert.deepEqual(sentBox(), { w: 96, h: 12, len: 96 * 12 });
+	// one inside is left alone; one with nothing inside is not sent
+	await b.command(box(10, 20, 30, 40), ctx);
+	assert.deepEqual(sentBox(), { w: 30, h: 40, len: 30 * 40 });
+	const n = sent.length;
+	assert.equal(new DataView((await b.command(box(5000, 0, 10, 10), ctx))!.buffer).getUint32(0, true), GPU_RESP.OK_NODATA);
+	assert.equal(sent.length, n);
+});
+
+test("an over-wide row whose size is not a multiple of the width also sends its last partial row, from the right bytes", async () => {
+	const formats = new Uint32Array(512);
+	formats[64] = 1 | (1 << 8) | (1 << 16); // R8
+	const { link, sent } = fakeLink(formats);
+	const b = new VirglGpuBackend(link);
+	await link.init;
+	// guest memory with a byte pattern, and a 1,000,000-byte buffer at 4096 in it as the backing
+	const memory = new WebAssembly.Memory({ initial: 32 });
+	const mem = new Uint8Array(memory.buffer);
+	for (let i = 0; i < mem.length; i++) mem[i] = (i * 7 + (i >> 8)) & 0xff;
+	const big: GpuBackendContext = { memory: () => memory, backing: () => null };
+	const BASE = 4096, SIZE = 1_000_000;
+	b.command(cmd(GPU_CMD.CTX_CREATE, 1), big);
+	b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [7, 2, 64, 2 | 8, 4096, 512, 1, 1, 0, 0, 0]), big);
+	b.command(cmd(GPU_CMD.RESOURCE_ATTACH_BACKING, 0, [7, 1, BASE, 0, SIZE, 0]), big);
+	const fields = (r: GpuRequest) => {
+		const dv = new DataView(r.cmd.buffer, r.cmd.byteOffset);
+		return { x: dv.getUint32(24, true), y: dv.getUint32(28, true), w: dv.getUint32(36, true), h: dv.getUint32(40, true), off: dv.getBigUint64(48, true), stride: dv.getUint32(64, true) };
+	};
+	const n = sent.length;
+	const r = await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [0, 0, 0, SIZE, 1, 1, 0, 0, 7]), big);
+	assert.equal(new DataView(r!.buffer).getUint32(0, true), GPU_RESP.OK_NODATA);
+	// 244 full rows and then 576 bytes (1,000,000 = 244 * 4096 + 576) as a row of their own
+	assert.equal(sent.length - n, 2);
+	const [rows, tail] = [sent[n]!, sent[n + 1]!];
+	assert.deepEqual(fields(rows), { x: 0, y: 0, w: 4096, h: 244, off: 0n, stride: 4096 });
+	assert.deepEqual(fields(tail), { x: 0, y: 244, w: 576, h: 1, off: 0n, stride: 576 });
+	assert.deepEqual(rows.data, mem.subarray(BASE, BASE + 244 * 4096));
+	assert.deepEqual(tail.data, mem.subarray(BASE + 244 * 4096, BASE + SIZE));
+	// from the host (a readback): the tail's bytes land in the backing after the rows' and nothing else is touched
+	const back = new Uint8Array(SIZE).map((_, i) => (i * 13 + 5) & 0xff);
+	const before = mem.slice();
+	let k = 0;
+	link.call = (req) => {
+		sent.push(req);
+		const f = fields(req);
+		const len = f.w * f.h;
+		return { code: 0, data: back.subarray(k, k += len) };
+	};
+	await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, [0, 0, 0, SIZE, 1, 1, 0, 0, 7]), big);
+	assert.deepEqual(mem.subarray(BASE, BASE + SIZE), back);
+	assert.deepEqual(mem.subarray(0, BASE), before.subarray(0, BASE));
+	assert.deepEqual(mem.subarray(BASE + SIZE), before.subarray(BASE + SIZE));
+	// a size that is a multiple of the width has no tail; one past the resource's last row drops the rest
+	const m = sent.length;
+	await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [0, 0, 0, 4096 * 5, 1, 1, 0, 0, 7]), big);
+	assert.equal(sent.length - m, 1);
+	await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [0, 0, 0, 4096 * 512 + 100, 1, 1, 0, 0, 7]), big);
+	assert.equal(sent.length - m, 2);
+	assert.deepEqual(fields(sent[m + 1]!), { x: 0, y: 0, w: 4096, h: 512, off: 0n, stride: 4096 });
 });
