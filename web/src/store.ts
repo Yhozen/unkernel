@@ -140,6 +140,8 @@ export interface UiState {
 	suspended: boolean;
 	/** The saved session's size in bytes, for the Resume card (0: not known). */
 	suspendedBytes: number;
+	/** ?datastore=sync: the machine moved to this device (boot.ts moveAway()); the card says so, not Suspended. */
+	movedTo: string | null;
 	boot: BootState;
 	checks: Check[];
 	/** KW.errors, copied on each change. */

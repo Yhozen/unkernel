@@ -166,7 +166,7 @@ export function createUi(cfg: Config) {
 	const upperDir = `/data/distros/${cfg.guest}/upper`;
 	const imageName = `${cfg.guest} image`;
 	const $ = initStore({
-		state: "checking", label: LABEL.checking, suspend: null, suspended: false, suspendedBytes: 0,
+		state: "checking", label: LABEL.checking, suspend: null, suspended: false, suspendedBytes: 0, movedTo: null,
 		// A resume asked for (the Resume button, a suspend in the background) says "Resuming" until the screen is restored (boot.ts).
 		boot: { label: "Starting", detail: "", progress: 0, resuming: resumeAskedFor(peekResumeRequest()) && !cfg.verbose, blank: true, done: false },
 		checks: [], errors: [], fatal: null,
@@ -402,6 +402,7 @@ export function createUi(cfg: Config) {
 		},
 		/** boot.ts, once Suspend has saved the system (`bytes`: its size) and the kernel stopped: the Resume card. */
 		setSuspended(bytes = 0) { $.set({ suspended: true, suspendedBytes: bytes }); },
+		setMoved(name: string) { $.set({ movedTo: name }); },
 		/** boot.ts: paused by hand (autosuspend.ts Pause), saved and held: the notice with Continue (components/Overlays.tsx). */
 		setPaused(on: boolean) { if ($.get().paused !== on) $.set({ paused: on }); },
 		/**

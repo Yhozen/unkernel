@@ -388,7 +388,7 @@ export function start(): void {
 		ui.toast(`Moving this machine to ${want.name}…`);
 		try {
 			const r = await KW.suspend!({ handoff: { id: want.id, to: want.device, name: want.name } });
-			if (r.moved) ui.toast(`This machine moved to ${want.name}`);
+			if (r.moved) { ui.setMoved(want.name); ui.toast(`This machine moved to ${want.name}`); }
 			else ui.toast(`${want.name} did not take it: it goes on here`);
 		} catch (e) {
 			ui.hostLog(`[host] sync: moving to ${want.name} failed: ${(e as Error)?.message ?? e}`);

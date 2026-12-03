@@ -77,8 +77,9 @@ const SETTING_SECTION: Record<string, Tab> = {
 function changedSections(): Set<Tab> {
 	const next = KW.ui!.nextSettings(), cur = KW.config.settings as Record<string, string>;
 	const out = new Set<Tab>();
+	const fixed = KW.machine?.spec.settings ?? {}; // a synced machine's own (src/machine/): not the Options' to change
 	for (const k of new Set([...Object.keys(next), ...Object.keys(cur)]))
-		if (next[k] !== cur[k] && SETTING_SECTION[k]) out.add(SETTING_SECTION[k]);
+		if (!(k in fixed) && next[k] !== cur[k] && SETTING_SECTION[k]) out.add(SETTING_SECTION[k]);
 	if (ui$().get().options.tsauthkey.trim() || exitPending(ui$().get().options)) out.add("network"); // a new auth key or exit node, no setting (ui.ts reboot())
 	return out;
 }
