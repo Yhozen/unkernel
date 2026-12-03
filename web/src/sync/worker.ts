@@ -79,13 +79,17 @@ let newSpec: unknown = null;
 
 let callId = 0;
 const waiting = new Map<number, [(v: unknown) => void, (e: Error) => void]>();
-function trackCall<T>(m: { t: "cut"; all?: boolean } | { t: "pause" }): Promise<T> {
+function trackCall<T>(m: { t: "cut"; all?: boolean } | { t: "pause" }, ms = 20_000): Promise<T> {
 	return new Promise((res, rej) => {
 		const id = ++callId;
-		waiting.set(id, [res as (v: unknown) => void, rej]);
+		// The kernel worker may be gone (the machine stopped): never wait for it forever.
+		const timer = setTimeout(() => { waiting.delete(id); rej(new Error("the kernel worker's tracker did not answer")); }, ms);
+		waiting.set(id, [(v) => { clearTimeout(timer); (res as (v: unknown) => void)(v); }, (e) => { clearTimeout(timer); rej(e); }]);
 		track.postMessage({ ...m, id } as TrackIn);
 	});
 }
+/** The machine stopped (a suspend): the disk was cut whole by the session's cut; pushes send what is left without cutting. */
+let stopped = false;
 track.onmessage = (e: MessageEvent<TrackOut>) => {
 	const m = e.data;
 	if (m.t === "reply") {
@@ -281,7 +285,7 @@ async function claim(force = false): Promise<void> {
 let timer: ReturnType<typeof setTimeout> | null = null;
 let pushing: Promise<void> | null = null, again = false;
 function schedulePush(delay = pushMs): void {
-	if (state.leaseLost || frozen || !tracker) return;
+	if (state.leaseLost || frozen || (!tracker && !stopped)) return;
 	if (timer) clearTimeout(timer);
 	timer = setTimeout(() => { timer = null; void pushNow(); }, delay);
 }
@@ -310,14 +314,17 @@ async function checkpoint(seq: number, reason: Reason, disk: DiskRef | null, ses
 }
 
 async function push(): Promise<void> {
-	if (state.leaseLost || frozen || !tracker) return;
+	if (state.leaseLost || frozen || (!tracker && !stopped)) return;
 	const t0 = performance.now();
 	let bytes = 0;
 	// Cut until a cut is complete (each takes at most the tracker's bound), uploading as it goes.
-	for (let i = 0; i < 256; i++) {
+	// A machine with no head yet needs a sweep that ended (the whole disk), so it cuts until one has.
+	for (let i = 0; i < 1024 && !stopped; i++) {
 		const m = await trackCall<SegmentMeta | null>({ t: "cut" });
 		bytes += await uploadSegments();
-		if (!m || m.complete) break;
+		const needBase = !st.head?.disk && !st.pending.some((p) => p.sweep !== undefined);
+		if (!m && needBase) { track.postMessage({ t: "sweep" } satisfies TrackIn); continue; }
+		if (!m || (m.complete && !needBase)) break;
 	}
 	bytes += await uploadSegments();
 	// Packs uploaded long ago may be gone (the collector deletes what no head named for 24 h): then send everything.
@@ -559,7 +566,16 @@ const ops: Record<string, (...args: any[]) => Promise<unknown>> = {
 	async keepHere() { forceKeep = true; },
 	/** After a suspend that stopped the machine: its state is in the cloud; nobody owns it now, so the next device takes it at once. */
 	async release() {
-		await pushNow();
+		// Only after the machine stopped: everything it had is in the segments and the session already.
+		stopped = true;
+		tracker = null;
+		const want = (await local.session())?.meta.saved ?? null;
+		for (let i = 0; i < 20; i++) {
+			await pushNow();
+			while (pushing) await pushing;
+			if ((st.head?.session?.meta.saved ?? null) === want && !st.pending.length) break;
+			await sleep(1000);
+		}
 		const r = await update((h) => (h.owner?.device === device ? { ...h, owner: null, want: null, offer: null } : null));
 		if (r) { st = { ...st, head: r.head, etag: r.etag }; await local.setState(st); frozen = true; say({ type: "released" }); }
 		return !!r;

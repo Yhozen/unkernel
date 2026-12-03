@@ -26,6 +26,7 @@ try {
 	console.log(`PASS (${at()})`);
 } catch (e) {
 	console.log(`FAIL: ${e.message.slice(0, 1500)}`);
+	for (const p of [a, b]) if (p) { try { console.log("  statuses:", JSON.stringify((await p.statuses()).map((s) => [s.type, s.how ?? s.error ?? s.msg ?? ""]).slice(-15))); } catch {} }
 	process.exitCode = 1;
 } finally {
 	await a?.close(); await b?.close();

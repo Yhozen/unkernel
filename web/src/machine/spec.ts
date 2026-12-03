@@ -83,7 +83,8 @@ export function cacheSpec(machine: string, spec: MachineSpec): void {
  */
 export async function machineSpecFor(search: string, origin = location.origin): Promise<{ machine: string; spec: MachineSpec | null } | null> {
 	const q = new URLSearchParams(search);
-	if (q.get("datastore") !== "sync") return null;
+	// sync is the default store (config.ts datastoreFor()); another one asked for: no machine spec
+	if (q.has("datastore") && q.get("datastore") !== "sync") return null;
 	const machine = /^[A-Za-z0-9_-]{1,64}$/.test(q.get("machine") ?? "") ? q.get("machine")! : "default";
 	try {
 		const r = await fetch(`${origin}/_r2/v2/${machine}/head.json`, { cache: "no-store", signal: AbortSignal.timeout(4000) });

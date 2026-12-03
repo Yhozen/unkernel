@@ -1,159 +1,139 @@
-# The machine's state as one file, synced to R2 or Turso (this fork)
+# A machine that lives in the cloud and runs in any browser (this fork)
 
-This fork of unkernel keeps the machine's persistent state in one SQLite file
-(`?datastore=turso`, the default in worker mode). That state is the data disk (`/data`, and
-with it every change to the root, the user's home included) and the suspended session (the
-running machine). The file lives in the browser's OPFS and is kept by a worker of its own,
-the state worker. How the file reaches the cloud, and comes back on another device, is
-pluggable (`?cloud=`):
+This fork keeps each machine's state in Cloudflare R2, and runs the machine in whichever browser opens it.
+A machine is its data disk (`/data`, and with it every change to the root, the user's home included), its
+suspended session (the running machine) and its spec (what it is). One browser runs it at a time. Another
+browser that opens it asks for it, and the machine moves there running, or starts from where it was saved.
 
-| `?cloud=` | Where the state goes | Who tracks the changes | Between two devices |
-|---|---|---|---|
-| `r2` (default where the server has it) | content-addressed packs and a `head.json` on Cloudflare R2, through `/_r2` | the state worker (`dirty` table) | a lease: the head is written with a compare-and-swap |
-| `turso` | the file is a replica of a Turso Cloud database, through `/_turso` | Turso's sync (its CDC) | none (the last push wins) |
-| `none` | nowhere: this browser only | — | — |
-
-Another browser or device that opens the page pulls the state and goes on: with the same
-files after a boot, or with the same running machine after a Suspend.
+| `?datastore=` | Where the disk is kept | How it reaches the cloud |
+|---|---|---|
+| `sync` (the default) | upstream's OPFS disk (extent files), one per machine (`?machine=`) | the sync worker: changed blocks in packs, a head with compare-and-swap (this page) |
+| `turso` | one SQLite file in OPFS (PoC 1) | Turso's sync, or R2 packs from the file (`?cloud=`, `src/cloud/`) |
+| `opfs`, `idb` | upstream's disks | none |
 
 ## How it works
 
 ```
-page (main thread)            kernel worker                         state worker (src/turso/worker.ts)
-  boot.ts ── starts ─────────────────────────────────────────────▶   one SQLite file in OPFS (Turso's wasm engine)
-  session.ts ── "<ch>" ──────────────────────────────────────────▶   sess, sess_chunks: the suspended session
-                              CowDisk ─ TursoStore ── "<ch>:disk" ─▶   blocks, meta: the data disk
-                                                                      write-behind queue ─ commit
-                                                                           │
-                                                                      CloudRemote (src/cloud/remote.ts)
-                                                              ┌────────────┼────────────┐
-                                                             r2          turso         none
-                                                     /_r2 ─▶ R2     /_turso ─▶ Turso Cloud
+page (main thread)              kernel worker                                  sync worker (src/sync/worker.ts)
+  boot.ts, session.ts ─────────────────────────────────────────────────────▶   pull before the boot, push after
+  Settings: <kw-history>        OpfsDisk ── trackDisk() ── segments ─────────▶   packs, sessions, checkpoints
+  (Effect UI)                   (js/core/tracked-disk.ts, js/web/track.ts)        │
+                                                                                  ▼
+                                                    R2 (/_r2/v2/<machine>/: web/server/r2-dev.ts, deploy/worker.ts)
 ```
 
-- **The disk**: unkernel's `CowDisk` with an `OverlayStore` of this fork, `TursoStore`
-  (`js/web/turso-store.ts`), which is only messages to the state worker over a
-  BroadcastChannel. `openDataDisk({ backend: "turso", channel })` (`js/web/disk.ts`) is the
-  IndexedDB path with that store. The store's name (`turso:kwdata-v1`) is the same on every
-  load and every cloud, because a snapshot records it.
-- **The state worker** (`web/src/turso/worker.ts`) owns the file and the network. It hides
-  `WorkerGlobalScope` before it loads Turso's package, which otherwise takes any worker for
-  its own I/O worker, and it gives the package a `localStorage` written through to IndexedDB
-  (`src/turso/local-storage.ts`). Each cloud, and each R2 machine, has a file of its own
-  (`kwdata-r2-<machine>.db`, `kwdata-turso.db`, `kwdata-local.db`).
-- **Write-behind**: a save (one guest flush) goes into an ordered queue and is answered at
-  once. The worker commits the saves in order, each in transactions of at most 2 MiB, so the
-  file always holds every earlier flush and part of the one in progress, which is what a
-  disk may hold after a power cut (ext4's journal handles it). Reads of queued blocks are
-  answered from the queue. A flush waits only when the queue is past 256 MiB. A push follows
-  2 s after the last commit.
-- **Off the desktop's threads**: the SQL, the commits and the pushes all run in the state
-  worker. The disk's blocks travel on `<channel>:disk`, which the page does not listen on.
-- **The suspended session** (`web/src/session.ts`): in the same file, written once the disk's
-  queue is committed, in one transaction, then pushed at once. A device that pulls gets the
-  session with the disk it was sealed with. The snapshot's 64 KiB memory chunks are kept by
-  sha256, gzipped, and written only when new.
+- **The disk** is upstream's `OpfsDisk`: synchronous writes into 8 MiB extent files, no cache. Writing
+  64 MiB and syncing it takes 0.6 s; PoC 1's SQLite file needed about 28 s to commit the same.
+- **Change tracking** (`trackDisk()`, `js/core/tracked-disk.ts`) replaces the disk's `write`, `writeZeroes`,
+  `flush` and `snapshotSeal` on the instance:
+  - **Write-ahead regions.** Before the first write into a clean 1 MiB region, that region is marked in
+    `kwsync/<disk>/regions` and flushed. A crash then never loses which blocks may have changed.
+  - **Cuts.** At the sync worker's request, a cut flushes the disk and holds the guest's writes while it reads
+    the changed blocks back from the disk. It then writes them as one segment file (`KWSEG1` header,
+    `KWPACK1` records, CRC). Data is always read from the disk after a flush, so the cloud is never ahead of
+    what a crash would leave.
+  - **Complete cuts.** A cut takes at most 32 MiB. It is complete when nothing changed was left over: the
+    segments up to a complete one give the disk as it was at that cut.
+  - **Sweeps.** A sweep sends every extent once more (zero blocks left out). From the segment where it
+    began, the segments alone rebuild the disk, so older packs can go (compaction). A disk tracked for the
+    first time, or replaced, starts with one.
+- **The sync worker** (`web/src/sync/worker.ts`), one per page:
+  - **Before the boot** it makes the local disk the cloud's. It applies only the packs it lacks
+    (fast-forward), or rebuilds the disk from all of them when it is another browser, or when this browser
+    has changes the cloud never got (the cloud wins). The disk takes the cloud's `uid` and `gen`, so a
+    session suspended elsewhere resumes here.
+  - **While the machine runs** it cuts, uploads each segment as a pack, and at a complete cut writes a new head.
+- **The suspended session** is kept in IndexedDB (64 KiB chunks by sha256, gzipped, stored once) and sent
+  with the next head. A Suspend pauses the tracker, so no cut holds the disk at the snapshot point. Once
+  the disks are sealed, the session's own cut takes the disk whole.
+- **The spec** (`web/src/machine/`): the settings that define the machine (distro, CPUs, disk size, command
+  line, the devices a snapshot records). It is written by the device that created the machine and read
+  before the config, so it wins over the URL. A kind adapter says whether a host can resume a session
+  (the same kernel build, enough CPUs, GL, Vulkan) or must boot its disk cold. `linux` is the only kind so
+  far; Android (Undroid) and FreeBSD would be adapters, not new pages.
 
-## The interface (`web/src/cloud/remote.ts`)
-
-```ts
-interface CloudRemote {
-  kind: "turso" | "r2" | "none";
-  tracksChanges: boolean;        // does push() need the worker's dirty(b, seq) table?
-  label: string | null;          // "R2", "Turso Cloud": the page's status line
-  open(path): Promise<LocalDb>;  // the local SQLite file (a Turso replica, or local only)
-  init?(ctx): Promise<void>;     // the remote's own tables
-  pull(ctx): Promise<SyncStats>; // before the boot: the cloud's latest state into the file
-  push(ctx): Promise<SyncStats>; // in the background, after commits; throws LeaseLost
-}
-```
-
-`ctx` lends the remote the worker's connection, its lock (one transaction at a time) and
-its status channel. With `tracksChanges`, each commit also writes `dirty(b, seq)` for its
-blocks in the same transaction, and so do the operations that rewrite the whole disk
-(seed, clear, a new identity). A fourth cloud (S3, a WebDAV folder, a file on a USB stick)
-is another file in `src/cloud/`, with nothing else changed.
-
-## The R2 format (`web/src/cloud/r2.ts`)
-
-One machine is one key prefix (`?machine=`, default `default`):
+## R2 layout 2 (`v2/<machine>/`)
 
 | Key | What |
 |---|---|
-| `<machine>/head.json` | `{ v, gen, packs: [{ key, full?, blocks, bytes }], meta, session: { meta, head, list, bundles } \| null, writer, time }` |
-| `<machine>/packs/<sha256>` | one push's changed blocks, gzipped: `KWPACK1\n`, then records of a u32 block, a u32 length (`0xffffffff`: deleted) and the bytes |
-| `<machine>/sess/<sha256>` | a session's head (magic, header, input), or a bundle of its new chunks: `KWSESS1\n`, then records of 32 bytes of sha256, a u32 length and the chunk gzipped |
+| `head.json` | The only object written with compare-and-swap (`If-Match`). It holds the disk (name, size, identity, `uid`, `gen`, its packs in order), the session, the spec, the history, the owner, and the hand-off's `want`, `offer` and `accepted`. |
+| `packs/<seq>-<device>-<sha256>` | One segment, gzipped. Keys are unique per upload; nothing is ever overwritten. |
+| `sess/<seq>-<device>-<sha256>` | A session's head (magic, header, input), or a bundle of its new chunks (`KWSESS1`). |
+| `m/<seq>-<sha256>.json` | A checkpoint: the disk's packs, the session and the spec, as they were. |
+| `gc.json` | The collector's marks (the server's only). |
 
-- **Push**: under the worker's lock (so no commit interleaves) it reads the blocks `dirty`
-  names, the meta table and the session. It uploads one pack (or several of at most 32 MiB),
-  the session's head and a bundle of the chunks R2 lacks. Then it writes `head.json` with
-  `If-Match:` the etag of the head this file last read or wrote. On success it deletes the
-  `dirty` rows up to the snapshot's seq (a block written again since has a later seq and
-  stays). Nothing to say: no request.
-- **The lease**: the compare-and-swap is the lease. A device takes the machine when it opens
-  (a pull, then a push of the head as its own). Another device that still has the machine
-  gets 412 on its next push: it stops pushing, and the page says "This machine is running on
-  another device now" (`web/test/lease.mjs`). Its changes since then stay in that browser
-  only, and that browser's next load takes the cloud's state.
-- **Pull**: GET `head.json`. Same etag: nothing to do. Otherwise it applies the packs the
-  file has not applied, in order (or, from the last full pack, everything, when the lists
-  differ), then the meta table and the session. Applying a pack again is harmless, so an
-  interrupted pull is redone on the next load.
-- **Compaction**: when the head lists 64 packs, the next push is one full pack of the disk
-  and the list starts again from it. A new device then downloads the disk's live size.
-- **Garbage**: objects are never deleted (packs compacted away, old sessions' bundles stay).
-  An R2 lifecycle rule, or a sweep of the keys a head no longer names, would remove them.
+## History, rollback and cleanup
 
-The server's side is a few lines: `web/server/r2-dev.ts` on the dev server (a folder,
-`web/.r2/`, with ETags and the same conditional PUT) and `deploy/worker.ts` on Cloudflare (an
-R2 bucket binding; `put(key, body, { onlyIf })` returns null when the condition fails, which
-is answered as 412). `/_cloud/.config` says which clouds the server has:
-`{ turso: { host } | null, r2: boolean }`.
+- **Checkpoints** are made on Suspend, on a hand-off, on Save checkpoint (an optional label), on a rollback,
+  and otherwise at most every 10 minutes. The head lists the ones `retain()` keeps: the last 20, the newest
+  of each hour for a day, of each day for 30 days, and every labelled one.
+- **A rollback never moves the head back.** It keeps the state before it as a checkpoint ("Before a
+  restore"), writes a new head with the old disk and session, and reloads the page, which rebuilds the disk
+  from it.
+- **Cleanup runs on the server** (`POST /_r2/v2/<machine>/gc`, `web/server/r2-gc.ts`), with its policy fixed
+  there, so the route can stay open. What the head or a kept checkpoint names stays. Anything else is marked,
+  and deleted once it has stayed unnamed for 24 h, after reading the head again. Packs a device uploaded more
+  than 6 h ago are checked before a head names them; if one is gone, the whole disk is sent again.
 
-## Measured (headless Chrome 158, SwiftShader, this VM; one run each)
+## Hand-off
 
-| What | R2 (dev server's folder) | Turso Cloud |
+The head's compare-and-swap is the only coordinator. There is no other server component:
+
+1. **B opens a machine A owns** and asks its user: *Move it here*. B writes `want` into the head.
+2. **A sees it** (it reads the head every 2 s while it owns the machine) and parks the machine: a snapshot is
+   held, the disk cut whole and the session stored. It sends everything with a head that `offer`s the
+   machine, then waits.
+3. **B downloads it**, telling A it is still coming (`offer.seen`). It checks that it can run it, then writes
+   `accepted` and resumes. A stops and says where the machine went.
+4. **With no word from B for 30 s** (on A's own clock), A writes the head back to itself and goes on.
+   Exactly one of the two writes can win, so the machine never runs in two places. An A that cannot reach
+   the cloud stays parked.
+5. **An owner that does not answer within 20 s**: B may take the machine as the cloud last had it, and the
+   owner's newer changes are lost. A Suspend releases the machine (no owner), so the next device takes it
+   at once.
+
+## Measured (headless Chrome, SwiftShader, this VM; dev server, one run each)
+
+| What | PoC 2 (`sync`) | PoC 1 (`turso`, R2) |
 |---|---|---|
-| A file written in browser A, read in browser B, then B's answer read in a third (`web/test/turso.mjs`) | 23.9 s for the three; the booted machine's disk changes are 2 packs, 29 KiB | 30 s |
-| Suspend in A, resume in B (a counter in the background, a file in tmpfs: `web/test/teleport.mjs`) | 901 chunks, 8 MiB gzipped; in the cloud 6.0 s after Suspend; B resumed 10.3 s after opening the page | in the cloud 8.1 s after Suspend; B resumed 7–15 s after opening |
-| Two devices on one machine at once (`web/test/lease.mjs`) | B takes it, A's push gets 412 and stops, a third device boots B's state without A's file | not possible (no lease) |
-| 64 MiB written by the guest, committed and pushed (`web/test/jank.mjs`) | 29 s from the write to the push (the push 3.3 s); guest timer p99 82 ms (idle 72), the page 0 long tasks | 36 s; guest timer p99 83 ms (idle 69), the page 0 long tasks |
-| The same three tests on https://unkernel.rccpr.tech (R2 in the bucket) | files: 20.9 s for the three browsers; teleport: in R2 6.3 s after Suspend, B resumed 8.8 s after opening; lease: pass | `?cloud=turso` there: files 45.6 s |
-| Local commits | about 2 MB/s in 2 MiB transactions (the same file for both) | |
+| 64 MiB written by the guest, then synced (`jank.mjs --store sync`) | written in 0.6 s, in R2 4.7 s after the write; guest timer p99 203 ms during the cut (idle 80) | written in 1.4 s, in R2 29 s after |
+| A file across browsers: new machine, another browser, fast-forward, a fresh one (`sync-files.mjs`) | 18.7 s, 30.8 s now that every device suspends before the next | 31 s |
+| Suspend while `dd` writes, resume in another browser (`sync-teleport.mjs`) | in R2 2.2 s after Suspend (917 chunks, 7.9 MiB gzipped); resumed 3.6 s after opening | 6.0 s; 10.3 s |
+| Hand-off between two running browsers (`sync-handoff.mjs`) | B running A's machine 7 s after opening; the owner takes it back 30 s after an asker dies | (a takeover) |
+| Rollback and roll forward (`sync-rollback.mjs`), cleanup (`sync-gc.mjs`) | pass | none |
+| On https://unkernel.rccpr.tech (R2 in the bucket) | files 30.9 s; teleport: resumed 4.0 s after opening; hand-off: B running 13.7 s after opening; rollback and spec pass | files 20.9 s; resumed 8.8 s after opening |
 
-## Limits
+Unit tests (`node --test`): `test/tracked-disk.test.ts` (crash injection over six seeds: at every complete
+cut the replica is the disk), `web/test/history.test.ts`, `web/test/r2-gc.test.ts`, `web/test/spec.test.ts`.
 
-- **Local writes are the bottleneck**: Turso's wasm engine reaches OPFS through messages to
-  its I/O worker. A large install (Chromium, about 400 MB) takes minutes to commit, and once
-  the queue reaches 256 MiB the guest's flushes wait.
-- **The queue lives in memory**: a page killed with saves queued loses those flushes (the
-  disk is as at an earlier flush). A suspend drains the queue first.
-- **R2: a push holds what it sends in memory**, and a full pack (compaction) reads the whole
-  disk under the lock (reads go on; commits wait). Fine for a desktop's changes, not for a
-  disk of gigabytes.
-- **R2: a lost lease loses that browser's later changes** (they are never merged), and an
-  interrupted pull leaves the file partly applied until the next load finishes it.
-- **Turso: a new device downloads the database's high-water mark** (a Turso Cloud database
-  does not shrink with a database token), and there is no lease: two devices writing the
-  disk at once corrupt it.
-- **Open**: there is no auth in front of the page, `/_r2` or `/_turso`. Anyone with the URL
-  can read and write any machine.
+## Limits and what is next
 
-## What it costs
-
-See [turso-sync-cost-research.md](turso-sync-cost-research.md), with sources. For one user
-Turso costs a few dollars a month; at 1,000 users about $3,400 a month on Pro, because it
-bills rows written and synced bytes, and a block device rewrites a lot. Content-addressed
-packs on R2 (free egress, a few class A operations per push) come to about $200 a month for
-the same load. Either way the local file stays SQLite, one portable file.
+- **Conflicts are not resolved.** A device that diverged loses its later work: one that lost the machine
+  while offline, or whose owner was taken over. The model to follow is Turso's concurrent writes
+  (https://docs.turso.tech/tursodb/concurrent-writes#handling-conflicts), where writers proceed in parallel
+  and the one that conflicts retries. That needs files, not disk blocks: the working directory as a
+  file-level mount with a version per file. A cheaper first step is keeping the loser's work as a side
+  checkpoint.
+- **A cut holds the guest's writes** while it reads (up to 32 MiB): about 200 ms at the guest timer's p99.
+- **Reading the head every 2 s** while a machine is open costs R2 class B operations (about $0.50 a month per
+  machine open all the time).
+- **A rollback downloads the whole image.**
+- **The hand-off's decisions** are the page's standard questions. The History panel is Effect UI
+  (`web/src/cloud-ui/history.ts`, a custom element in the page's light DOM).
+- **Open**: there is no auth in front of the page or `/_r2`. Anyone with the URL can read, write, move and
+  roll back any machine.
+- **Next**: a Node host (the same sync core behind its three interfaces: local store, object store, signal),
+  Android and FreeBSD kinds, encryption with the key in the URL fragment.
 
 ## Deployed on Cloudflare (`deploy/`, Alchemy 2 beta)
 
-`cd deploy && npx alchemy deploy --stage prod` runs `build.sh`, which builds the page against
-the release mirror (the kernel and the distro images load from mirror.unkernel.dev, which
-answers any origin) into `dist/`, with `index.html` (taken out of Nitro's renderer template),
-`_headers` (COOP, COEP, CORP) and no precompressed copies. That directory is deployed as
-Workers static assets with `worker.ts` in front of `/_r2/*` (an R2 bucket, the default
-cloud), `/_cloud/.config`, `/_turso/*` (the Turso proxy, its token bound as a secret, still
-there with `?cloud=turso`) and `/vm/*`. It is at https://unkernel.rccpr.tech. Open, as asked
-for now: no auth.
+`cd deploy && npx alchemy deploy --stage prod --yes` builds the page against the release mirror into
+`dist/` and deploys it as Workers static assets. `worker.ts` runs in front of these routes:
+
+- `/_r2/*`: the R2 bucket, and the collector's route.
+- `/_cloud/.config`.
+- `/_turso/*`: PoC 1's proxy.
+- `/vm/*`.
+
+It is at https://unkernel.rccpr.tech. PoC 1's objects stay in the bucket under their own keys and are
+not read. Open, as asked for now: no auth.

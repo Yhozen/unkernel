@@ -63,11 +63,11 @@
 //                                      buttons in Settings). Hiding or leaving the page and
 //                                      Reboot ask the guest to sync first (KW.sync(), the SDK's
 //                                      sync()).
-//   ?datastore=idb|opfs|turso|sync     this load only: where the data disk is kept. Default: turso (one
-//                                      SQLite file in OPFS, kept by a worker of its own, src/turso/, and
-//                                      synced to the cloud ?cloud= picks), opfs where it cannot run;
-//                                      sync: the OPFS disk, its changes tracked and synced to R2 by the
-//                                      sync worker (src/sync/), one disk per ?machine=
+//   ?datastore=idb|opfs|turso|sync     this load only: where the data disk is kept. Default: sync (the
+//                                      OPFS disk, its changes tracked and synced to R2 by the sync worker,
+//                                      src/sync/, one disk per ?machine=; docs/cloud.md); turso: one SQLite
+//                                      file in OPFS, kept by a worker of its own, src/turso/, and synced to
+//                                      the cloud ?cloud= picks (PoC 1); IndexedDB where OPFS cannot run
 //   ?cloud=r2|turso|none               with datastore=turso: where the state file syncs (src/cloud/). Default:
 //                                      r2 if the server has it (/_cloud/.config), else turso, else none
 //   ?machine=<id>                      with cloud=r2 or datastore=sync: which machine (a key prefix on R2). Default: default
@@ -648,8 +648,8 @@ export function datastoreFor(param: string | null, worker: boolean, blocker: str
 	if (param === "idb") return { datastore: "idb", why: null };
 	if (!worker) return { datastore: "idb", why: param === "opfs" || param === "turso" || param === "sync" ? `${param === "turso" ? "Turso" : "OPFS"} needs worker mode (this load runs the kernel on the page's thread)` : null };
 	if (blocker) return { datastore: "idb", why: blocker };
-	// ?datastore=sync: the OPFS disk, tracked, synced by the sync worker (src/sync/); this fork's default: the Turso database
-	return { datastore: param === "opfs" ? "opfs" : param === "sync" ? "sync" : "turso", why: null };
+	// This fork's default: the OPFS disk, tracked and synced by the sync worker (src/sync/); ?datastore=turso: PoC 1's Turso file
+	return { datastore: param === "opfs" ? "opfs" : param === "turso" ? "turso" : "sync", why: null };
 }
 
 const isCoarse = (): boolean => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;

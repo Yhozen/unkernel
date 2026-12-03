@@ -44,7 +44,7 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 // ?datastore=sync: the machine's spec first (its head on the cloud, or this browser's copy): its settings win.
 const synced = await machineSpecFor(location.search);
 const cfg = (KW.config = readConfig(location.search, undefined, synced?.spec ? specSettings(synced.spec) : {}));
-if (synced) {
+if (synced && cfg.datastore === "sync") {
 	KW.machine = { id: synced.machine, spec: synced.spec ?? linux.specFrom(cfg), created: !synced.spec };
 	cacheSpec(synced.machine, KW.machine.spec);
 }
