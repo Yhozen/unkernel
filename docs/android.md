@@ -50,6 +50,16 @@ Settings, Storage, Other devices, *New Android device* opens one from the Linux 
 | `js/core/gl-gpu.ts` | Undroid's patch 0003, which fits over-wide transfer boxes. Video from Codec2 needs it. |
 | `web/test/android-cloud.mjs` | A boots, writes a file, starts a counter and suspends. B, another browser profile, resumes. |
 
+## Measured (headless Chrome, SwiftShader, this VM; `web/test/android-cloud.mjs`, one run each)
+
+| | Dev server | https://unkernel.rccpr.tech |
+|---|---|---|
+| A: a new device, Android ready | 163 s | 256 s |
+| A: Suspend, until the session is in R2 and the device released | 17.9 s (337 MiB session; the disk in 50 packs) | 24.8 s (353 MiB) |
+| B, another browser profile: resumed (the machine running) | 6.2 s after opening the link | 16.8 s |
+| B: A's counter goes on; the file A wrote into `/data` is there | yes | yes |
+| B: Android's display back (`sys.boot_completed`) | 112 s after opening | 211 s |
+
 ## Limits
 
 - **GPU state is lost.** A resume starts Android's framework again under a cold JIT, which takes about as

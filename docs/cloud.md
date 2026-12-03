@@ -49,8 +49,11 @@ page (main thread)              kernel worker                                  s
 - **The spec** (`web/src/machine/`): the settings that define the machine (distro, CPUs, disk size, command
   line, the devices a snapshot records). It is written by the device that created the machine and read
   before the config, so it wins over the URL. A kind adapter says whether a host can resume a session
-  (the same kernel build, enough CPUs, GL, Vulkan) or must boot its disk cold. `linux` is the only kind so
-  far; Android (Undroid) and FreeBSD would be adapters, not new pages.
+  (the same kernel build, enough CPUs, GL, Vulkan) or must boot its disk cold. Kinds:
+  - `linux`: this page.
+  - `android`: an Android device at `/android/`, Undroid's page on the same sync worker
+    ([android.md](android.md)). The Linux page redirects a machine of that kind there.
+  - FreeBSD would be a kind like it.
 
 ## R2 layout 2 (`v2/<machine>/`)
 
