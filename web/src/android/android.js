@@ -114,7 +114,21 @@ addEventListener("unhandledrejection", (e) => log(`error: ${e.reason?.stack || e
 
 const SCRIPTS = ["android-chroot.sh", "android-init.sh", "android-boot.sh", "android-hwc.sh", "android-gfx.sh", "android-vintf.sh", "android-crash.sh",
 	"android-net.sh", "android-timeline.sh", "android-install.sh", "android-webview.sh", "android-media.sh", "android-session.sh", "android-media-rm.dex.gz",
-	"android-audio-hal.so.gz", "android-kernel-config.gz", "install-webview.apk.gz"];
+	"android-audio-hal.so.gz", "android-kernel-config.gz", "install-webview.apk.gz", "android-vdec.so.gz"];
+
+/** The codecs this browser's WebCodecs decodes at 1080p (the guest lists a c2.kw.* decoder for each). */
+async function hostDecoders() {
+	if (typeof VideoDecoder === "undefined") return [];
+	const want = { hevc: ["hev1.1.6.L120.90", "hvc1.1.6.L120.90"], avc: ["avc1.640028", "avc1.4d0028"] };
+	const out = [];
+	for (const [name, codecs] of Object.entries(want)) {
+		for (const codec of codecs) {
+			const r = await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080 }).catch(() => null);
+			if (r?.supported) { out.push(name); break; }
+		}
+	}
+	return out;
+}
 // kwinput.touch=1: the tablet is a touchscreen (BTN_TOUCH, INPUT_PROP_DIRECT)
 const CMDLINE = "console=hvc0 rdinit=/init kw.user=root printk.devkmsg=on log_buf_len=16M " +
 	"selinux_permissive androidboot.hardware=waydroid kwinput.touch=1";
@@ -978,7 +992,12 @@ async function main() {
 	const useWayland = setting("wayland") !== "0";
 	// codec2=1: Codec2 video decoders in the guest (android-media.sh). Off by default.
 	const codec2 = setting("codec2") === "1";
-	log(`isolated=${crossOriginIsolated} cpus=${cpus} mem=${mem}MiB net=${guestNet() === "1" ? "on" : "off"} wayland=${useWayland} codec2=${codec2}`);
+	// With Codec2 on, video decodes on this page (WebCodecs, hardware where the browser has it) for the
+	// codecs it takes: the guest's c2.kw.* decoders (docs/vdec.md). vdec=0 keeps the guest's software decoders.
+	// (vdec=hevc,avc: that list, whatever the browser says: for tests where it cannot decode them.)
+	const vdecQ = q.get("vdec");
+	const vdec = !codec2 || vdecQ === "0" ? [] : vdecQ && /^[a-z0-9,]+$/.test(vdecQ) && vdecQ !== "1" ? vdecQ.split(",") : await hostDecoders();
+	log(`isolated=${crossOriginIsolated} cpus=${cpus} mem=${mem}MiB net=${guestNet() === "1" ? "on" : "off"} wayland=${useWayland} codec2=${codec2} vdec=${vdec.join(",") || "off"}`);
 	// eth0: the SDK's user-mode network (DHCP 10.0.2.15, DNS); its TCP goes through the page's Wisp servers (../net.ts).
 	// The same network as the Linux page's (../net.ts): this site's relay, and the fallback for the hosts it cannot reach.
 	const netSpec = guestNet() === "0" ? undefined : browserNetSpec({ enabled: true, servers: null, routes: null });
@@ -1053,6 +1072,7 @@ async function main() {
 		// the guest's sound card, played through Web Audio: the browser starts
 		// it at the first click, tap or key press
 		sound: audio,
+		...(vdec.length ? { vdec: true } : {}),
 		...(netSpec ? { net: netSpec } : {}),
 		log: (m) => log(`kernel: ${m}`),
 		// a saved session instead of a boot: its memory goes to the worker (read for this boot only)
@@ -1088,7 +1108,7 @@ async function main() {
 	wireInput(vm, box);
 	autotaps(vm);
 	// The app flushes the guest's disks on quit and when hidden (KW.sync()).
-	window.KW = { ...window.KW, started: true, sync: (opts) => vm.sync(opts), stats: () => vm.stats(), wayland: () => ({ ...wl, activeWin: !!wl.activeWin }), audio: () => audio.stats() };
+	window.KW = { ...window.KW, started: true, sync: (opts) => vm.sync(opts), stats: () => vm.stats(), wayland: () => ({ ...wl, activeWin: !!wl.activeWin }), audio: () => audio.stats(), vdec: () => vm.vdec?.stats ?? null };
 
 	// Format concise JIT and block I/O telemetry from vm.stats().
 	const fmtStats = () => {
@@ -1110,7 +1130,7 @@ async function main() {
 	// A resumed machine has them, some running (not written over), but not
 	// android-session.sh, which this page's may change.
 	for (const name of resume ? ["android-session.sh"] : SCRIPTS) {
-		const res = await fetch(`./scripts/${name}`);
+		const res = await fetch(`./scripts/${name}`, { cache: "no-cache" });
 		const input = name.endsWith(".gz") ? new Uint8Array(await res.arrayBuffer()) : await res.text();
 		// A missing file comes back as the page (the single-page fallback): copying that would break the guest quietly
 		// (a .gz that is HTML left the media stub empty, so video could not decode).
@@ -1211,7 +1231,7 @@ async function main() {
 			return session.clear(at);
 		}).catch((e) => log(`session: wake: ${e?.message || e}`));
 	} else {
-		exec(`LOG_LINES=1 ANDROID_WAYLAND=${useWayland ? 1 : 0} UNDROID_CODEC2=${codec2 ? 1 : 0} /mnt/host/android-init.sh ${wait} > /tmp/init-report.txt 2>&1`)
+		exec(`LOG_LINES=1 ANDROID_WAYLAND=${useWayland ? 1 : 0} UNDROID_CODEC2=${codec2 ? 1 : 0} UNDROID_VDEC=${vdec.join(",")} /mnt/host/android-init.sh ${wait} > /tmp/init-report.txt 2>&1`)
 			.then((r) => log(`android-init.sh ended: exit ${r.exitCode}`)).catch((e) => log(`init: ${e}`));
 	}
 	wireSuspend({ vm, exec, wake, want, ready: androidReady });

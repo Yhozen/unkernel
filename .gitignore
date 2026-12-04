@@ -11,3 +11,4 @@ web/.vercel/
 web/kernel/
 web/public/distros/
 tmp/
+android/vdec/test/out/

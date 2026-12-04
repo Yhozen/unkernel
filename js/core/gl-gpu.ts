@@ -60,6 +60,13 @@ import type { VirtqBuffer } from "./virtio.ts";
 import type { DisplayFrame } from "./display.ts";
 
 const HDR = 24;
+/**
+ * A TRANSFER_TO_HOST_3D with this level is not a transfer: the guest's video decoder (vdec.ts, docs/vdec.md
+ * "Drawing in the command stream") asks for decoded frame `offset` to be drawn into the resource, box w x h at
+ * 0,0. It goes to the renderer in order with every other command, so whatever samples the resource after it
+ * (the compositor) sees the picture, and the guest waits for nothing.
+ */
+export const VDEC_DRAW_LEVEL = 0x6b766463;
 const FLAG_FENCE = 1;
 /** PIPE_BUFFER, gallium's target of buffers. */
 const TARGET_BUFFER = 0;
@@ -128,13 +135,8 @@ interface Resource3d {
 	/** The guest pages behind it (ATTACH_BACKING), with each entry's start offset. */
 	backing: VirtqBuffer[] | null;
 	starts: number[];
-	/** A guest command may make the GPU write it (a render target, a copy's or blit's destination, …): never shadowed. */
+	/** A guest command may make the GPU write it (a render target, a copy's or blit's destination, …): its readbacks go to the renderer. */
 	gpuWrites?: boolean;
-	/**
-	 * The boxes uploaded (TRANSFER_TO_HOST_3D), packed, by boxKey(): what a readback of the same box gets
-	 * (VirglGpuBackend #shadows). An upload drops the boxes it overlaps.
-	 */
-	shadow?: Map<string, Uint8Array> | null;
 }
 
 /**
@@ -150,8 +152,6 @@ const CCMD = {
 	VIDEO: 54,
 } as const;
 const OBJ_SURFACE = 8, OBJ_STREAMOUT_TARGET = 10, OBJ_MSAA_SURFACE = 11;
-/** The most bytes of shadows kept (the least recently uploaded go first). */
-const SHADOW_MAX = 96 * 1048576;
 
 /** A transfer's rows: where each packed row comes from in the backing. */
 interface Packing {
@@ -239,16 +239,14 @@ export class VirglGpuBackend implements GpuBackend {
 	/** Contexts that submitted commands: they hold objects in the renderer (blocker()). */
 	#submitted = new Set<number>();
 	/**
-	 * Shadows (Resource3d.shadow): a readback of a box the guest uploaded, of a resource no command of
-	 * the guest's can have made the GPU write, is answered with the uploaded bytes, here, without the
-	 * renderer (no glReadPixels, no wait behind the renderer's queue). Android's software video decoders
-	 * write their frames into such buffers and read them back for every frame. In upload order (a Map's),
-	 * for the cap; off after a command whose writes are not followed.
+	 * A readback of a resource no command of the guest's can have made the GPU write is answered here, at
+	 * once, with nothing copied (#transferBox): the guest's pages are already as new as the host's copy.
+	 * Android's gralloc buffers that only the CPU writes (Codec2's input buffers, software decoders'
+	 * frames) are read back at every lock. Off after a command whose writes are not followed (#writes).
 	 */
-	#shadows = new Map<number, Resource3d>();
 	#shadowOff = false;
-	/** Readbacks answered from a shadow, and uploads answered without waiting for the renderer. */
-	readonly shadowStats = { hits: 0, misses: 0, uploads: 0, bytes: 0 };
+	/** Readbacks answered without the renderer (`hits`) or by it (`misses`), and uploads answered without waiting for it. */
+	readonly shadowStats = { hits: 0, misses: 0, uploads: 0 };
 	/** The device's stats show these (virtio-gpu.ts `backend3d`), live: the same object. */
 	get counters(): Record<string, number> { return this.shadowStats; }
 
@@ -267,8 +265,6 @@ export class VirglGpuBackend implements GpuBackend {
 	}
 
 	reset(): void {
-		this.#shadows.clear();
-		this.shadowStats.bytes = 0;
 		this.#resources.clear();
 		this.#contexts.clear();
 		this.#pending.clear();
@@ -371,8 +367,6 @@ export class VirglGpuBackend implements GpuBackend {
 			case GPU_CMD.RESOURCE_UNREF: {
 				need(8);
 				const gone = dv.getUint32(HDR, true);
-				const was = this.#resources.get(gone);
-				if (was) this.#unshadow(gone, was);
 				if (!this.#resources.delete(gone)) return resp(GPU_RESP.ERR_INVALID_RESOURCE_ID);
 				return this.#send({ cmd }, fenced);
 			}
@@ -582,6 +576,12 @@ export class VirglGpuBackend implements GpuBackend {
 
 	#transferNow(cmd: Uint8Array, dv: DataView, res: Resource3d, ctx: GpuBackendContext, toHost: boolean, fenced: boolean): Uint8Array | Promise<Uint8Array> {
 		if (this.#failed) return resp(GPU_RESP.ERR_UNSPEC);
+		if (toHost && dv.getUint32(HDR + 36, true) === VDEC_DRAW_LEVEL) {
+			// a decoded frame drawn into the resource (VDEC_DRAW_LEVEL): the GPU writes it from now on
+			res.gpuWrites = true;
+			this.#link.post({ cmd: cmd.slice() });
+			return resp(GPU_RESP.OK_NODATA);
+		}
 		const boxes = this.#fitBox(res, cmd, dv);
 		if (!boxes.length) return resp(GPU_RESP.OK_NODATA);
 		if (boxes.length === 1) return this.#transferBox(boxes[0]!.cmd, boxes[0]!.dv, res, ctx, toHost, fenced);
@@ -605,14 +605,9 @@ export class VirglGpuBackend implements GpuBackend {
 		o.setUint32(HDR + 40, res.target === TARGET_BUFFER ? 0 : p.row, true);
 		o.setUint32(HDR + 44, res.target === TARGET_BUFFER ? 0 : p.row * p.rows, true);
 		const mem = new Uint8Array(ctx.memory().buffer);
-		const key = boxKey(dv);
 		if (toHost) {
 			const data = this.#link.buffer?.(p.len) ?? new Uint8Array(p.len);
 			this.#rows(res, p, (src, at, n) => gather(res, mem, src, data, at, n));
-			// Kept before the post (which may transfer `data` away) while the resource can be shadowed.
-			if (!res.gpuWrites && !this.#shadowOff && res.backing?.length) this.#keep(cmdRes(dv), res, key, data);
-			else if (res.shadow) this.#unshadow(cmdRes(dv), res);
-			else this.#dropOverlaps(res, key);
 			// Answered now, fenced or not: the bytes are taken from the guest's memory here, and the renderer
 			// runs the upload in order with everything else, so nothing the guest does after this answer can
 			// see the resource without it. Waiting for the renderer would hold this answer, and with it every
@@ -621,11 +616,14 @@ export class VirglGpuBackend implements GpuBackend {
 			if (fenced) this.shadowStats.uploads++;
 			return resp(GPU_RESP.OK_NODATA);
 		}
-		// A readback of the box last uploaded, of a resource the GPU cannot have written since: those bytes.
-		const sh = res.shadow?.get(key);
-		if (sh && sh.length === p.len && !res.gpuWrites && !this.#shadowOff) {
+		// A readback of a resource the GPU cannot have written (its submits are scanned for that: #writes):
+		// the host has only what the guest uploaded from these same pages, which every guest process maps
+		// (one dma-buf). So the pages are already as new as the host's copy, or newer: answered as done,
+		// nothing written. Copying the host's bytes back would be a round trip for nothing, and could put
+		// older bytes over newer ones: a gralloc buffer one process writes while its upload is still queued
+		// in its Mesa, and another process locks for reading (Codec2's input buffers: docs/vdec.md).
+		if (!res.gpuWrites && !this.#shadowOff && res.backing?.length) {
 			this.shadowStats.hits++;
-			this.#rows(res, p, (dst, at, n) => scatter(res, mem, dst, sh, at, n));
 			return resp(GPU_RESP.OK_NODATA);
 		}
 		this.shadowStats.misses++;
@@ -643,43 +641,6 @@ export class VirglGpuBackend implements GpuBackend {
 		return r instanceof Promise ? r.then(done) : done(r);
 	}
 
-	/** Keep `data` as resource `id`'s shadow of box `key` (a copy; the boxes it overlaps go), within SHADOW_MAX. */
-	#keep(id: number, res: Resource3d, key: string, data: Uint8Array): void {
-		if (data.length > SHADOW_MAX / 4) { this.#unshadow(id, res); return; }
-		const map = res.shadow ??= new Map();
-		const old = map.get(key);
-		this.#dropOverlaps(res, key);
-		const copy = old && old.length === data.length ? old : new Uint8Array(data.length);
-		copy.set(data);
-		map.set(key, copy);
-		this.shadowStats.bytes += copy.length;
-		this.#shadows.delete(id);
-		this.#shadows.set(id, res);
-		for (const [rid, r] of this.#shadows) {
-			if (this.shadowStats.bytes <= SHADOW_MAX) break;
-			this.#unshadow(rid, r);
-		}
-	}
-
-	/** Drop resource's shadowed boxes that overlap box `key` (its own included). */
-	#dropOverlaps(res: Resource3d, key: string): void {
-		if (!res.shadow) return;
-		const b = key.split(",").map(Number);
-		for (const [k, d] of res.shadow) {
-			const o = k.split(",").map(Number);
-			// x, y, z, w, h, d, level
-			const hit = o[6] === b[6] && o[0]! < b[0]! + b[3]! && b[0]! < o[0]! + o[3]! && o[1]! < b[1]! + Math.max(1, b[4]!) && b[1]! < o[1]! + Math.max(1, o[4]!)
-				&& o[2]! < b[2]! + Math.max(1, b[5]!) && b[2]! < o[2]! + Math.max(1, o[5]!);
-			if (hit) { res.shadow.delete(k); this.shadowStats.bytes -= d.length; }
-		}
-	}
-
-	#unshadow(id: number, res: Resource3d): void {
-		for (const d of res.shadow?.values() ?? []) this.shadowStats.bytes -= d.length;
-		res.shadow = null;
-		this.#shadows.delete(id);
-	}
-
 	/** The resources a SUBMIT_3D's commands may make the GPU write (CCMD): never shadowed from now on. */
 	#writes(dv: DataView): void {
 		if (this.#shadowOff || dv.byteLength < HDR + 8) return;
@@ -687,7 +648,7 @@ export class VirglGpuBackend implements GpuBackend {
 		const end = Math.min(dv.byteLength, HDR + 8 + size);
 		const mark = (handle: number) => {
 			const r = this.#resources.get(handle);
-			if (r && !r.gpuWrites) { r.gpuWrites = true; this.#unshadow(handle, r); }
+			if (r) r.gpuWrites = true;
 		};
 		for (let at = HDR + 8; at + 4 <= end;) {
 			const h = dv.getUint32(at, true), cmd = h & 0xff, obj = (h >>> 8) & 0xff, len = h >>> 16;
@@ -705,10 +666,9 @@ export class VirglGpuBackend implements GpuBackend {
 				case CCMD.SET_ATOMIC_BUFFERS: for (let i = 0; 3 * i + 1 < len; i++) mark(word(3 * i + 4)); break;
 				default:
 					if (cmd >= CCMD.VIDEO) {
-						// Not followed: no more shadows (every readback goes to the renderer again).
+						// Not followed: every readback goes to the renderer from now on.
 						this.#shadowOff = true;
-						for (const [id, r] of this.#shadows) this.#unshadow(id, r);
-						this.#log(`[virtio-gpu] command ${cmd} in a submit: readbacks are no longer answered from shadows`);
+						this.#log(`[virtio-gpu] command ${cmd} in a submit: every readback goes to the renderer from now on`);
 						return;
 					}
 			}
@@ -725,10 +685,6 @@ export class VirglGpuBackend implements GpuBackend {
 	}
 }
 
-/** A transfer's resource id. */
-const cmdRes = (dv: DataView) => dv.getUint32(HDR + 32, true);
-/** What a transfer moves (box, level; not where in the backing): a readback of the same box reads what that upload wrote. */
-const boxKey = (dv: DataView) => [0, 4, 8, 12, 16, 20, 36].map((o) => dv.getUint32(HDR + o, true)).join(",");
 
 /** The backing entry index that holds byte `off` (the last that starts at or before it). */
 function entryAt(starts: number[], off: number): number {
@@ -1058,6 +1014,12 @@ export class GpuRenderer {
 		return this.#run(req);
 	}
 
+	/**
+	 * The guest's video decoder draws through the command stream (VDEC_DRAW_LEVEL): called with the resource,
+	 * the frame's id, and the box's size, in order with the guest's commands (vdec.ts sets it).
+	 */
+	videoDraw: ((resource: number, fid: number, width: number, height: number) => void) | null = null;
+
 	/** Run a command, no answer. */
 	post(req: GpuRequest): void {
 		this.start();
@@ -1319,6 +1281,10 @@ export class GpuRenderer {
 			if (r) return r;
 		}
 		let code = 0, data: Uint8Array | undefined;
+		if (type === GPU_CMD.TRANSFER_TO_HOST_3D && dv.byteLength >= HDR + 48 && dv.getUint32(HDR + 36, true) === VDEC_DRAW_LEVEL) {
+			this.videoDraw?.(dv.getUint32(HDR + 32, true), Number(dv.getBigUint64(HDR + 24, true)), dv.getUint32(HDR + 12, true), dv.getUint32(HDR + 16, true));
+			return { code: 0 };
+		}
 		switch (type) {
 			case GPU_CMD.SET_SCANOUT: {
 				const id = dv.getUint32(HDR + 20, true);

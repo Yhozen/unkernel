@@ -27,6 +27,7 @@ import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mou
 import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
+import { prepareVdec, startVdec, type VdecHost } from "./vdec.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
@@ -341,6 +342,16 @@ export interface CreateKernelOptions {
 	 * line. Default false.
 	 */
 	va?: VaOption;
+	/**
+	 * Guest video decoding (vdec.ts, docs/vdec.md): a guest decoder (an
+	 * Android Codec2 component) sends compressed access units over vsock port
+	 * 1026 to a WebCodecs VideoDecoder on this thread, and has each frame drawn
+	 * into one of its virtio-gpu resources (with `gl` and `gpu`) or read back
+	 * as NV12. Nothing is asked of WebCodecs before the guest's first
+	 * connection. Needs vsock and VideoDecoder: where there is none (Node) it
+	 * is ignored with a log line. Default false.
+	 */
+	vdec?: boolean;
 	/** Initial console size (cols x rows); resize() changes it later. */
 	consoleSize?: { cols: number; rows: number };
 	/** Console output, from the first byte. */
@@ -676,6 +687,8 @@ export interface KernelHandle {
 	readonly vk: VkHost | undefined;
 	/** With the va option, where it could start: the VA-API decoder's host side (status, stats); on this thread in both modes. */
 	readonly va: VaHost | undefined;
+	/** With the vdec option, where it could start: the guest video decoder's host side (stats); on this thread in both modes. */
+	readonly vdec: VdecHost | undefined;
 	/** With `net.tailscale`: the guest's Tailscale node (status(), resolve(), logout()); on this thread in both modes, closed at exit. */
 	readonly tailscale: TailscaleClient | undefined;
 }
@@ -733,6 +746,7 @@ export class KernelInstance implements KernelHandle {
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
+	#vdec: VdecHost | undefined;
 	#tailscale: TailscaleClient | undefined;
 
 	/** @internal Use createKernel(). */
@@ -748,6 +762,7 @@ export class KernelInstance implements KernelHandle {
 			this.#gl?.shutdown();
 			this.#vk?.shutdown();
 			this.#va?.shutdown();
+			this.#vdec?.shutdown();
 			this.#commands.shutdown();
 			this.#mounts.shutdown();
 			this.#vsock?.shutdown();
@@ -843,6 +858,17 @@ export class KernelInstance implements KernelHandle {
 	/** With the va option: the VA-API decoder's host side (va.ts), or undefined. */
 	get va(): VaHost | undefined {
 		return this.#va;
+	}
+
+	/** @internal createKernel's `vdec`, once the kernel runs. */
+	attachVdec(vdec: VdecHost | undefined): void {
+		this.#vdec = vdec;
+		if (vdec && this.kernel.result) vdec.shutdown();
+	}
+
+	/** With the vdec option: the guest video decoder's host side (vdec.ts), or undefined. */
+	get vdec(): VdecHost | undefined {
+		return this.#vdec;
 	}
 
 	/** createKernel's `mounts` and `commands` first (see KernelHandle.spawn()). */
@@ -1207,6 +1233,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const vkPrep = prepareVk(opts.vk, !!vopt && !raw, platform.vk?.(), opts.log ?? ((m: string) => console.error(m)));
 	// va: nothing is asked of WebCodecs before the guest's first VA-API connection (va.ts).
 	const vaPrep = prepareVa(opts.va, !!vopt && !raw, opts.log ?? ((m: string) => console.error(m)));
+	// vdec: the same, before the guest's first connection on its port (vdec.ts).
+	const vdecPrep = prepareVdec(opts.vdec, !!vopt && !raw, opts.log ?? ((m: string) => console.error(m)));
 	// a camera source that probes an encoder (js/web/camera.ts) says what it makes before the kernel asks (camera.ts)
 	await prepareCamera(opts.camera, opts.log ?? ((m: string) => console.error(m)));
 	// the camera's frames, kept for the VA encoder on the thread of the VA host and the camera's source (camera.ts CameraFrameStore)
@@ -1223,6 +1251,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
+		vm.attachVdec(startVdec(vdecPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu));
 		return vm;
 	}
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
@@ -1415,5 +1444,6 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
+	instance.attachVdec(startVdec(vdecPrep, vsock, log, glPrep?.gpu));
 	return instance;
 }

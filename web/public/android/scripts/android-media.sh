@@ -47,6 +47,45 @@ if [ "${UNDROID_CODEC2:-0}" = 1 ]; then
 		echo "media: media.resource_manager stub"
 	fi
 
+	# Video decoding on the page (kwvdec, docs/vdec.md): UNDROID_VDEC lists the codecs the browser's
+	# WebCodecs decodes (hevc, avc). android-vdec.so is a Codec2 component that sends the stream to the host
+	# and has the host draw each picture into the app's surface buffer, on the GPU. The software store
+	# loads a fixed list of libraries, so it goes over ones no app here needs (MPEG-2, H.263), one copy each
+	# (the linker loads a file once, whatever names it has), and names itself after the file it was loaded
+	# as. Its entries go into /vendor/etc/media_codecs.xml, rank 1 (first): the apex's own list is out of
+	# reach (/apex is a non-recursive bind of the flattened apex), and the parser merges both.
+	if [ -n "${UNDROID_VDEC:-}" ] && [ -f /mnt/host/android-vdec.so.gz ]; then
+		X=$A/vendor/etc/media_codecs.xml
+		entries=""
+		for c in $(echo "$UNDROID_VDEC" | tr ',' ' '); do
+			case $c in
+			hevc) lib=libcodec2_soft_mpeg2dec.so; mime=video/hevc ;;
+			avc) lib=libcodec2_soft_h263dec.so; mime=video/avc ;;
+			*) continue ;;
+			esac
+			[ -f $A/system/lib64/$lib ] || continue
+			zcat /mnt/host/android-vdec.so.gz > /tmp/undroid-vdec-$c.so
+			chmod 644 /tmp/undroid-vdec-$c.so
+			mount --bind /tmp/undroid-vdec-$c.so $A/system/lib64/$lib
+			entries="$entries
+        <MediaCodec name=\"c2.kw.$c.decoder\" type=\"$mime\" rank=\"1\">
+            <Limit name=\"size\" min=\"2x2\" max=\"4096x4096\" />
+            <Limit name=\"alignment\" value=\"2x2\" />
+            <Limit name=\"block-size\" value=\"16x16\" />
+            <Limit name=\"blocks-per-second\" range=\"1-2000000\" />
+            <Limit name=\"bitrate\" range=\"1-120000000\" />
+            <Feature name=\"adaptive-playback\" />
+        </MediaCodec>"
+		done
+		if [ -n "$entries" ] && [ -f $X ]; then
+			printf '    <Decoders>%s\n    </Decoders>\n' "$entries" > /tmp/undroid-vdec-codecs.xml
+			awk 'FNR == NR { add = add $0 "\n"; next } !done && /<\/MediaCodecs>/ { printf "%s", add; done = 1 } { print }' \
+				/tmp/undroid-vdec-codecs.xml $X > /tmp/undroid-media-codecs.xml
+			mount --bind /tmp/undroid-media-codecs.xml $X
+			echo "media: decoding on the page for $UNDROID_VDEC (c2.kw.*)"
+		fi
+	fi
+
 	# media.swcodec connects to the gralloc allocator once and keeps that
 	# connection. When the allocator (minigbm over virgl) crashes, init
 	# restarts it, and surfaceflinger with it, but not the codec service:
