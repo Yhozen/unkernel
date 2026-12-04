@@ -46,6 +46,23 @@ if [ "${UNDROID_CODEC2:-0}" = 1 ]; then
 	RC
 		echo "media: media.resource_manager stub"
 	fi
+
+	# media.swcodec connects to the gralloc allocator once and keeps that
+	# connection. When the allocator (minigbm over virgl) crashes, init
+	# restarts it, and surfaceflinger with it, but not the codec service:
+	# every later frame allocation from the decoders fails on a dead binder
+	# ("Failed to allocate ... : 5", "fetchGraphicBlock ... failed with
+	# status 14") and video stays black. On ANGLE/Metal the allocator crashes
+	# during boot (SIGSEGV in Mesa's dri_flush, under gbm_mesa_alloc).
+	# Restart the codec service whenever the allocator (re)starts.
+	if [ -f $U ] && ! grep -q 'restart media.swcodec' /tmp/undroid-launcher.rc; then
+		cat >> /tmp/undroid-launcher.rc <<-'RC'
+
+	on property:init.svc.vendor.graphics.allocator-4-0=running
+	    restart media.swcodec
+	RC
+		echo "media: media.swcodec follows allocator restarts"
+	fi
 fi
 
 # Audio output. The image's primary audio HAL (audio.primary.default) is

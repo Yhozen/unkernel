@@ -29,7 +29,14 @@
 // ERR_UNSPEC. A backend may answer later (a promise): an unfenced command
 // then holds the queue until it is answered; a fenced one does not, and
 // fenced answers go back in the order the commands came (the driver
-// signals every fence up to the one answered).
+// signals every fence up to the one answered). A fenced command the backend
+// answers at once (an upload whose bytes it took, a readback it answered from
+// what it keeps: gl-gpu.ts) goes back at once too, ahead of fenced answers
+// still pending, unless one of those is a readback: its data reaches the
+// guest's memory only with its answer, so a fence signalled past it would let
+// the guest read the pages too early. Signalling earlier submits' fences early
+// is safe for the data: the renderer runs every command in order, and each
+// one that reads or writes guest memory (transfers) is answered on its own.
 //
 // With a backend (gl-gpu.ts: virglrenderer on WebGL2) a backend's resource
 // may be scanned out: SET_SCANOUT gives the display that mode with no
@@ -162,6 +169,8 @@ export interface GpuBackend {
 	reset?(): void;
 	/** Why a snapshot cannot be taken now (state only the renderer holds), or "". */
 	blocker?(): string;
+	/** The backend's own counters, shown in the device's stats (`backend3d`), live. */
+	readonly counters?: Record<string, number>;
 }
 
 /** Where the picture goes: DisplayHost. */
@@ -191,6 +200,10 @@ export interface VirtioGpuStats {
 	cursor: number;
 	/** Commands handed to the backend. */
 	backend: number;
+	/** Fenced answers sent ahead of earlier fenced answers still pending (the backend answered them at once). */
+	early: number;
+	/** The 3D backend's counters (gl-gpu.ts: readbacks answered from shadows, …). */
+	backend3d?: Record<string, number>;
 }
 
 /** Why a command failed (the response type). */
@@ -206,7 +219,7 @@ export class VirtioGpu implements VirtioDeviceModel {
 	readonly deviceId = VIRTIO_ID_GPU;
 	/** controlq, cursorq. */
 	readonly queueSizes = [256, 16] as const;
-	stats: VirtioGpuStats = { commands: 0, errors: 0, transfers: 0, transferBytes: 0, flushes: 0, cursor: 0, backend: 0 };
+	stats: VirtioGpuStats = { commands: 0, errors: 0, transfers: 0, transferBytes: 0, flushes: 0, cursor: 0, backend: 0, early: 0 };
 	#memory: () => WebAssembly.Memory;
 	#display: GpuDisplay;
 	#backend: GpuBackend | undefined;
@@ -224,6 +237,8 @@ export class VirtioGpu implements VirtioDeviceModel {
 	#stalled = false;
 	/** The last fenced answer still to go back (later fenced answers go after it). */
 	#fenceTail: Promise<void> | null = null;
+	/** Readbacks (TRANSFER_FROM_HOST_3D) among the fenced answers still to go back. */
+	#readbacks = 0;
 	#pending = 0;
 	/** Bumped by reset(): answers from before it are dropped. */
 	#epoch = 0;
@@ -233,6 +248,7 @@ export class VirtioGpu implements VirtioDeviceModel {
 		this.#memory = opts.memory;
 		this.#display = opts.display;
 		this.#backend = opts.backend;
+		if (opts.backend?.counters) this.stats.backend3d = opts.backend.counters;
 		this.#onFlush = opts.onFlush;
 		this.#log = opts.log ?? (() => {});
 	}
@@ -294,6 +310,7 @@ export class VirtioGpu implements VirtioDeviceModel {
 		this.#eventsRead = 0;
 		this.#stalled = false;
 		this.#fenceTail = null;
+		this.#readbacks = 0;
 		this.#pending = 0;
 		this.#backend?.reset?.();
 	}
@@ -351,8 +368,11 @@ export class VirtioGpu implements VirtioDeviceModel {
 			}
 			const fenced = req.length >= HDR && (new DataView(req.buffer).getUint32(4, true) & FLAG_FENCE) !== 0;
 			if (!(res instanceof Promise)) {
-				if (fenced && this.#fenceTail) this.#later(q, chain, req, Promise.resolve(res), true);
-				else this.#answer(q, chain, req, res);
+				if (fenced && this.#fenceTail && this.#readbacks) this.#later(q, chain, req, Promise.resolve(res), true);
+				else {
+					if (fenced && this.#fenceTail) this.stats.early++;
+					this.#answer(q, chain, req, res);
+				}
 				continue;
 			}
 			this.#later(q, chain, req, res, fenced);
@@ -370,7 +390,9 @@ export class VirtioGpu implements VirtioDeviceModel {
 			this.#answer(q, chain, req, r);
 		};
 		if (fenced) {
-			const tail = (this.#fenceTail ?? Promise.resolve()).then(() => safe).then(done);
+			const readback = req.length >= 4 && new DataView(req.buffer, req.byteOffset).getUint32(0, true) === GPU_CMD.TRANSFER_FROM_HOST_3D;
+			if (readback) this.#readbacks++;
+			const tail = (this.#fenceTail ?? Promise.resolve()).then(() => safe).then((r) => { if (readback && epoch === this.#epoch) this.#readbacks--; done(r); });
 			this.#fenceTail = tail;
 			void tail.then(() => {
 				if (this.#fenceTail === tail) this.#fenceTail = null;

@@ -86,6 +86,41 @@ reaches R2).
 | B: A's counter goes on; the file A wrote into `/data` is there | yes | yes |
 | B: Android's display back (`sys.boot_completed`) | 112 s after opening | 211 s |
 
+## Network
+
+Both pages use the site's own Wisp relay, `/wisp/` (`deploy/wisp.ts`, on the Worker). The project's relay,
+`wisp.unkernel.dev`, answers only unkernel.dev's pages. A Worker cannot open connections to hosts Cloudflare
+serves (`connect()`), and many sites are on Cloudflare: example.com and discord.com among them.
+Those connections are opened again through a second relay that is not on Workers (`KW_WISP_FALLBACK`,
+`wss://wisp.mercurywork.shop/` by default, a public one), by the SDK's `fallbackBackend()`
+(`js/core/net-fallback.ts`). The guest's TLS is end to end, so the relays see host names and ports, not
+content.
+
+## Video (software decoders, gralloc locks)
+
+A software decoder writes each frame into a GPU-backed gralloc buffer, and Android's `SoftwareRenderer`
+reads it back and writes the window's buffer: three CPU locks per frame, each a virtio-gpu transfer and a
+wait (Undroid's `docs/video-performance-handoff.md`). Two changes in the SDK's GPU device:
+
+- **Uploads are answered at once.** The bytes are taken from the guest's memory when the command arrives,
+  and the renderer runs the upload in order. Before, a fenced upload waited for the renderer and, as
+  fenced answers go back in order, behind every other program's queued frames.
+- **Readbacks of what the guest uploaded are answered here.** For a resource no command can make the GPU
+  write (its submits are scanned for render targets, blits, copies, shader images), a readback of a box
+  last uploaded gets those bytes, without the renderer and without `glReadPixels`.
+- **Order is kept where it matters.** A fenced answer goes back ahead of pending ones only if none of them
+  is a readback (`js/core/virtio-gpu.ts`).
+
+On this Linux box (headless Chrome, SwiftShader; `web/test/android-video-bench.mjs`, median of 3) the
+YV12 lock round trip went from 6.0 / 16.7 / 31.9 ms to 3.5 / 7.1 / 10.2 ms at 160×120 / 720p / 1080p. On
+a Mac with Chrome's ANGLE Metal, the same round trip was 40–58 ms while a video played, mostly waiting.
+That is the part these changes remove; it is not measured here.
+
+Decoding itself is not faster. For HEVC 1920×1080 the software decoder needs
+about 176% of the 4 CPUs here. When it is slower than real time, ExoPlayer drops to the next keyframe
+and the picture moves once per keyframe interval. The next steps are in that handoff: lower-resolution
+variants where a channel has them, and hardware decoding through WebCodecs (kwva).
+
 ## Limits
 
 - **GPU state is lost.** A resume starts Android's framework again under a cold JIT, which takes about as

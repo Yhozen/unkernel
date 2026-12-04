@@ -50,6 +50,11 @@ function cmd(type: number, ctxId: number, words: number[] = []): Uint8Array {
 	return b;
 }
 
+/** SUBMIT_3D of context `ctxId` with the virgl command words `words`. */
+const submit = (ctxId: number, words: number[]) => cmd(GPU_CMD.SUBMIT_3D, ctxId, [4 * words.length, 0, ...words]);
+/** virgl CREATE_OBJECT of a surface `handle` on resource `res` (the GPU may draw into it). */
+const surface = (handle: number, res: number) => [1 | (8 << 8) | (5 << 16), handle, res, 2, 0, 0];
+
 /** RESOURCE_CREATE_3D of a 64x64 B8G8R8X8 texture. */
 const create3d = (id: number) => cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [id, 2, 2, 2 | 8, 64, 64, 1, 1, 0, 0, 0]);
 const sentAs = (sent: GpuRequest[]) => sent.map((r) => {
@@ -389,7 +394,9 @@ test("an over-wide row whose size is not a multiple of the width also sends its 
 	assert.deepEqual(fields(tail), { x: 0, y: 244, w: 576, h: 1, off: 0n, stride: 576 });
 	assert.deepEqual(rows.data, mem.subarray(BASE, BASE + 244 * 4096));
 	assert.deepEqual(tail.data, mem.subarray(BASE + 244 * 4096, BASE + SIZE));
-	// from the host (a readback): the tail's bytes land in the backing after the rows' and nothing else is touched
+	// from the host (a readback): the tail's bytes land in the backing after the rows' and nothing else is touched.
+	// The resource is made a render target first, so the readback is the renderer's, not the upload's shadow.
+	b.command(submit(1, surface(1, 7)), big);
 	const back = new Uint8Array(SIZE).map((_, i) => (i * 13 + 5) & 0xff);
 	const before = mem.slice();
 	let k = 0;
@@ -410,4 +417,82 @@ test("an over-wide row whose size is not a multiple of the width also sends its 
 	await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [0, 0, 0, 4096 * 512 + 100, 1, 1, 0, 0, 7]), big);
 	assert.equal(sent.length - m, 2);
 	assert.deepEqual(fields(sent[m + 1]!), { x: 0, y: 0, w: 4096, h: 512, off: 0n, stride: 4096 });
+});
+
+test("a readback of an uploaded box of a resource the GPU never writes is answered with the uploaded bytes, here", async () => {
+	const formats = new Uint32Array(512);
+	formats[2] = 1 | (1 << 8) | (4 << 16); // 4 bytes per pixel
+	const { link, sent } = fakeLink(formats);
+	const b = new VirglGpuBackend(link);
+	await link.init;
+	const memory = new WebAssembly.Memory({ initial: 2 });
+	const mem = new Uint8Array(memory.buffer);
+	const c: GpuBackendContext = { memory: () => memory, backing: () => null };
+	const BASE = 4096, SIZE = 64 * 64 * 4;
+	b.command(cmd(GPU_CMD.CTX_CREATE, 1), c);
+	b.command(create3d(9), c);
+	b.command(cmd(GPU_CMD.RESOURCE_ATTACH_BACKING, 0, [9, 1, BASE, 0, SIZE, 0]), c);
+	const whole = [0, 0, 0, 64, 64, 1, 0, 0, 9];
+	for (let i = 0; i < SIZE; i++) mem[BASE + i] = (i * 5) & 0xff;
+	const up = mem.slice(BASE, BASE + SIZE);
+	// a fenced upload is answered at once (not left waiting for the renderer)
+	const fenced = cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, whole);
+	new DataView(fenced.buffer).setUint32(4, 1, true);
+	const r = b.command(fenced, c);
+	assert.ok(!(r instanceof Promise), "answered now");
+	mem.fill(0, BASE, BASE + SIZE);
+	let calls = 0;
+	link.call = (req) => { calls++; sent.push(req); return { code: 0, data: new Uint8Array(SIZE).fill(0xee) }; };
+	const back = b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole), c);
+	assert.ok(!(back instanceof Promise));
+	assert.equal(calls, 0, "no renderer readback");
+	assert.deepEqual(mem.slice(BASE, BASE + SIZE), up, "the uploaded bytes");
+	assert.equal(b.shadowStats.hits, 1);
+	// an upload of a part of it: the whole box's readback is the renderer's again (the shadow is stale)
+	b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, [0, 0, 0, 8, 8, 1, 0, 0, 9]), c);
+	await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole), c);
+	assert.equal(calls, 1, "an overlapping upload drops the shadow");
+	// the whole box again, then the GPU may draw into it (a surface): readbacks go to the renderer from then on
+	b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, whole), c);
+	b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole), c);
+	assert.equal(calls, 1, "shadowed again");
+	b.command(submit(1, surface(3, 9)), c);
+	await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole), c);
+	assert.equal(calls, 2, "a render target is read back from the renderer");
+	b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, whole), c);
+	await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole), c);
+	assert.equal(calls, 3, "and is never shadowed again");
+});
+
+test("blits, copies, shader images and buffers mark their destinations; a command not followed stops shadows", async () => {
+	const formats = new Uint32Array(512);
+	formats[2] = 1 | (1 << 8) | (4 << 16);
+	const { link } = fakeLink(formats);
+	const b = new VirglGpuBackend(link);
+	await link.init;
+	const memory = new WebAssembly.Memory({ initial: 2 });
+	const c: GpuBackendContext = { memory: () => memory, backing: () => null };
+	b.command(cmd(GPU_CMD.CTX_CREATE, 1), c);
+	for (const id of [11, 12, 13, 14, 15]) {
+		b.command(create3d(id), c);
+		b.command(cmd(GPU_CMD.RESOURCE_ATTACH_BACKING, 0, [id, 1, 4096, 0, 64 * 64 * 4, 0]), c);
+	}
+	let calls = 0;
+	link.call = () => { calls++; return { code: 0, data: new Uint8Array(64 * 64 * 4) }; };
+	const whole = (id: number) => [0, 0, 0, 64, 64, 1, 0, 0, id];
+	const readsHere = async (id: number) => {
+		b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 1, whole(id)), c);
+		const before = calls;
+		await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 1, whole(id)), c);
+		return calls === before;
+	};
+	const blit = [16 | (21 << 16), 0, 0, 0, 11, 0, 2, 0, 0, 0, 64, 64, 1, 12, 0, 2, 0, 0, 0, 64, 64, 1];
+	const copy = [17 | (13 << 16), 13, 0, 0, 0, 0, 11, 0, 0, 0, 0, 64, 64, 1];
+	const images = [36 | (7 << 16), 1, 0, 2, 0, 0, 0, 14];
+	b.command(submit(1, [...blit, ...copy, ...images]), c);
+	assert.equal(await readsHere(12), true, "a blit's source stays shadowed");
+	for (const id of [11, 13, 14]) assert.equal(await readsHere(id), false, `resource ${id} is written by the GPU`);
+	assert.equal(await readsHere(15), true);
+	b.command(submit(1, [54 | (1 << 16), 0]), c);
+	assert.equal(await readsHere(15), false, "after a video command, no shadows");
 });
