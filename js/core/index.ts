@@ -20,6 +20,7 @@ export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
 export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
 export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
 export { wispBackend } from "./net-wisp.ts";
+export { fallbackBackend, type FallbackBackendOptions } from "./net-fallback.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
 export { fetchRoutes } from "./net-fetch.ts";
 export type { FetchRoute, FetchRoutesBackend, FetchRoutesOptions } from "./net-fetch.ts";

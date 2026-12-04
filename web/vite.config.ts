@@ -17,6 +17,7 @@
 // VERCEL is set, unless KW_LOCAL=1; KW_LOCAL=0 never); else the newest
 // GitHub release (KW_KERNEL_RELEASE=<tag>: that one), whose files the page
 // loads from the release mirror (KW_MIRROR); GITHUB_TOKEN for the API.
+// KW_WISP_FALLBACK=<url>[,...]: Wisp servers for the hosts KW_WISP's cannot reach (__KW_WISP_FALLBACK__, src/net.ts).
 // KW_WISP=<url>[,<url>...]: the page's default Wisp servers (__KW_WISP__,
 // src/net.ts) instead of the project's, which refuses other origins; a
 // relative URL (/wisp/) is on the page's own origin.
@@ -196,7 +197,8 @@ export default defineConfig({
 			name: "unkernel:build-info",
 			async config(_, { command }) {
 				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
+				const fallback = (process.env.KW_WISP_FALLBACK ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp), __KW_WISP_FALLBACK__: JSON.stringify(fallback) } };
 			},
 		},
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and

@@ -3,7 +3,7 @@
 // The page's guest network: the SDK's NetStack over Wisp servers, with the
 // plain-HTTP hosts of the route table (config.ts DEFAULT_ROUTES) answered by
 // fetch() (the SDK's fetchRoutes()).
-import { NetStack, fetchRoutes, wispBackend, type NetSpec, type TailscaleSpec } from "./sdk.ts";
+import { NetStack, fallbackBackend, fetchRoutes, wispBackend, type NetSpec, type TailscaleSpec } from "./sdk.ts";
 
 /** The project's Wisp server. It accepts only the page's origins (unkernel.dev, and localhost for the dev server). */
 const PROJECT_WISP_SERVERS = ["wss://wisp.unkernel.dev:6680/"];
@@ -23,6 +23,13 @@ function wispUrl(u: string): string {
  */
 export const DEFAULT_WISP_SERVERS: readonly string[] = Object.freeze(__KW_WISP__.length ? __KW_WISP__.map(wispUrl) : PROJECT_WISP_SERVERS);
 
+/**
+ * Wisp servers for the hosts the default ones cannot reach (the SDK's fallbackBackend(), net-fallback.ts): the
+ * build's (KW_WISP_FALLBACK), else none. A relay on Cloudflare Workers (this site's /wisp/, deploy/wisp.ts)
+ * cannot open connections to hosts Cloudflare serves; a relay elsewhere can.
+ */
+export const DEFAULT_WISP_FALLBACK: readonly string[] = Object.freeze(__KW_WISP_FALLBACK__.map(wispUrl));
+
 /** Guest-visible host name to base URL; null or empty: none. */
 type Routes = Record<string, string> | null;
 
@@ -34,7 +41,9 @@ type Routes = Record<string, string> | null;
  */
 export function browserNet(opts: { enabled: boolean; servers: string[] | null; routes: Routes; log?: (m: string) => void }): NetStack | undefined {
 	if (!opts.enabled) return undefined;
-	const wisp = wispBackend(opts.servers ?? [...DEFAULT_WISP_SERVERS], { log: opts.log });
+	const first = wispBackend(opts.servers ?? [...DEFAULT_WISP_SERVERS], { log: opts.log });
+	// ?wisp= servers replace the defaults, fallback included
+	const wisp = !opts.servers && DEFAULT_WISP_FALLBACK.length ? fallbackBackend(first, wispBackend([...DEFAULT_WISP_FALLBACK], { log: opts.log }), { log: opts.log }) : first;
 	const backend = opts.routes && Object.keys(opts.routes).length ? fetchRoutes(wisp, opts.routes, { log: opts.log }) : wisp;
 	return new NetStack({ backend, log: opts.log });
 }
@@ -46,5 +55,5 @@ export function browserNet(opts: { enabled: boolean; servers: string[] | null; r
  */
 export function browserNetSpec(opts: { enabled: boolean; servers: string[] | null; routes: Routes; tailscale?: TailscaleSpec }): NetSpec | undefined {
 	if (!opts.enabled) return undefined;
-	return { kind: "net", backend: { kind: "wisp", servers: opts.servers ?? [...DEFAULT_WISP_SERVERS], routes: opts.routes ?? undefined }, ...(opts.tailscale ? { tailscale: opts.tailscale } : {}) };
+	return { kind: "net", backend: { kind: "wisp", servers: opts.servers ?? [...DEFAULT_WISP_SERVERS], ...(!opts.servers && DEFAULT_WISP_FALLBACK.length ? { fallback: [...DEFAULT_WISP_FALLBACK] } : {}), routes: opts.routes ?? undefined }, ...(opts.tailscale ? { tailscale: opts.tailscale } : {}) };
 }

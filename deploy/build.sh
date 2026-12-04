@@ -4,7 +4,11 @@
 # precompressed copies (Cloudflare compresses), with _headers for cross-origin isolation.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-(cd "$here/../web" && KW_LOCAL=0 pnpm build)
+# KW_WISP: the guest network goes through this site's own relay (/wisp/, worker.ts and wisp.ts); the
+# project's relay answers only unkernel.dev's pages.
+# KW_WISP_FALLBACK: a relay that is not on Workers, for the hosts Cloudflare serves (Workers' connect() cannot reach
+# them): the guest's TLS is end to end, so it sees host names and ports, not content.
+(cd "$here/../web" && KW_LOCAL=0 KW_WISP=/wisp/ KW_WISP_FALLBACK=${KW_WISP_FALLBACK:-wss://wisp.mercurywork.shop/} pnpm build)
 rm -rf "$here/dist"; cp -r "$here/../web/.output/public" "$here/dist"
 # the page itself: Nitro keeps the built index.html in its server (a static renderer template), not in public/
 node -e '

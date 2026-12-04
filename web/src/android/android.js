@@ -18,7 +18,7 @@
 // nettest= (tests).
 import { createKernel, createAudioOut, domCodeToLinux, BTN_LEFT, opfsAvailable, dataDiskInfo, encodeKwsparse, encodeSnapshot, decodeSnapshot } from "../sdk.ts";
 import { startSyncWorker } from "../sync/client.ts";
-import { DEFAULT_WISP_SERVERS } from "../net.ts";
+import { browserNetSpec } from "../net.ts";
 import wlandWasm from "wland/wland.wasm?url";
 
 const q = new URLSearchParams(location.search);
@@ -980,7 +980,9 @@ async function main() {
 	const codec2 = setting("codec2") === "1";
 	log(`isolated=${crossOriginIsolated} cpus=${cpus} mem=${mem}MiB net=${guestNet() === "1" ? "on" : "off"} wayland=${useWayland} codec2=${codec2}`);
 	// eth0: the SDK's user-mode network (DHCP 10.0.2.15, DNS); its TCP goes through the page's Wisp servers (../net.ts).
-	const relay = guestNet() === "0" ? null : [...DEFAULT_WISP_SERVERS];
+	// The same network as the Linux page's (../net.ts): this site's relay, and the fallback for the hosts it cannot reach.
+	const netSpec = guestNet() === "0" ? undefined : browserNetSpec({ enabled: true, servers: null, routes: null });
+	const relay = netSpec ? netSpec.backend.servers : null;
 	// The machine a saved session must match to resume here
 	let imported = null;
 	if (q.get("import") === "1") {
@@ -1051,7 +1053,7 @@ async function main() {
 		// the guest's sound card, played through Web Audio: the browser starts
 		// it at the first click, tap or key press
 		sound: audio,
-		...(relay ? { net: { kind: "net", backend: { kind: "wisp", servers: relay } } } : {}),
+		...(netSpec ? { net: netSpec } : {}),
 		log: (m) => log(`kernel: ${m}`),
 		// a saved session instead of a boot: its memory goes to the worker (read for this boot only)
 		...(restore ? { restore, transferRestore: true } : {}),

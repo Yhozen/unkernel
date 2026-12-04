@@ -8,8 +8,9 @@
 // the dev server). Everything else is the assets layer's, with _headers.
 import { collect, GC_GRACE_MS, GC_KEY, type GcStore } from "../web/server/r2-gc.ts";
 import { ANDROID_IMAGE, serveImage } from "../web/server/android-images.ts";
+import { wispRelay, type WispEnv } from "./wisp.ts";
 
-interface Env {
+interface Env extends WispEnv {
 	ASSETS: { fetch(req: Request): Promise<Response> };
 	/** The collector's grace in ms (default 24 h: web/server/r2-gc.ts). */
 	GC_GRACE_MS?: string;
@@ -106,6 +107,8 @@ export default {
 		if (url.pathname === "/_cloud/.config") return Response.json({ turso: env.TURSO_URL && env.TURSO_TOKEN ? { host: new URL(env.TURSO_URL.replace(/^libsql:\/\//, "https://")).host } : null, r2: !!env.STATE }, { headers: ISO });
 		if (url.pathname.startsWith("/_r2/")) return r2(req, env, url);
 		if (url.pathname === "/_turso" || url.pathname.startsWith("/_turso/")) return turso(req, env, url);
+		// Both pages' guest network (wisp.ts): the project's relay answers only unkernel.dev.
+		if (url.pathname === "/wisp/" || url.pathname === "/wisp") return wispRelay(req, env);
 		const img = ANDROID_IMAGE.exec(url.pathname);
 		if (img) {
 			const get = (p: string) => fetch(`${UNDROID_ORIGIN}/${p}`, { cf: { cacheEverything: true, cacheTtl: 86400 } } as RequestInit);

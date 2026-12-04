@@ -39,6 +39,7 @@ import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
 import { wispBackend } from "./net-wisp.ts";
+import { fallbackBackend } from "./net-fallback.ts";
 
 /** The spec format. A spec may carry `v`; a factory refuses other versions. */
 export const DEVICE_SPEC_VERSION = 1;
@@ -111,6 +112,11 @@ export interface NetSpec extends SpecCommon {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/**
+			 * A second set of Wisp servers, for the hosts the first cannot reach (net-fallback.ts): a connection the
+			 * first reports unreachable, refused or blocked before any answer is opened again through these.
+			 */
+			fallback?: string | string[];
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -193,7 +199,9 @@ export const coreDevices: DeviceRegistry = {
 	},
 	backends: {
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+			spec.fallback?.length
+				? fallbackBackend(wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }), wispBackend(spec.fallback, { headers: spec.headers, log: ctx.log }), { log: ctx.log })
+				: wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
 	},
 };
 
