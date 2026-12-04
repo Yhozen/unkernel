@@ -6,6 +6,74 @@
 A=${A:-/android}
 U=$A/system/etc/init/undroid-launcher.rc
 
+# Video decoding on the page (kwvdec, docs/vdec.md): UNDROID_VDEC lists the codecs the browser's
+# WebCodecs decodes (hevc, avc). android-vdec.so is a Codec2 component that sends the stream to the host
+# and has the host draw each picture into the app's surface buffer, on the GPU. The software store
+# loads a fixed list of libraries, so it goes over ones no app here needs (MPEG-2, H.263), one copy each
+# (the linker loads a file once, whatever names it has), and names itself after the file it was loaded
+# as. Its entries go into /vendor/etc/media_codecs.xml, rank 1 (first): the apex's own list is out of
+# reach (/apex is a non-recursive bind of the flattened apex), and the parser merges both.
+#   vdec_apply boot    before Android's init: binds made here, on $A
+#   vdec_apply update  a resumed machine on a browser that decodes other codecs: the files again for
+#                      this list, and the binds remade inside Android's mount namespace (media.swcodec
+#                      and the framework are stopped then: android-session.sh starts them after)
+# The files are in /data/local/tmp/undroid-vdec, which both sides see.
+VD=$A/data/local/tmp/undroid-vdec
+vdec_lib() { case $1 in hevc) echo libcodec2_soft_mpeg2dec.so ;; avc) echo libcodec2_soft_h263dec.so ;; esac; }
+vdec_apply() {
+	[ -f /mnt/host/android-vdec.so.gz ] || return 0
+	mkdir -p $VD
+	X=$A/vendor/etc/media_codecs.xml
+	# the image's own list, kept the first time (afterwards $X is this script's)
+	if [ "$1" = boot ]; then
+		[ -f $X ] && cp $X $VD/media_codecs.orig.xml
+	else
+		# the binds of before go first: under them is the image's own list, kept if a boot before this did not
+		IPID=$(ps -o pid,args | awk '$2 == "/system/bin/init" && $3 == "second_stage" {print $1; exit}')
+		[ -n "$IPID" ] || { echo "media: no Android init"; return 1; }
+		cmd="umount /vendor/etc/media_codecs.xml 2>/dev/null"
+		for c in hevc avc; do cmd="$cmd; umount /system/lib64/$(vdec_lib $c) 2>/dev/null"; done
+		cmd="$cmd; [ -f /data/local/tmp/undroid-vdec/media_codecs.orig.xml ] || cp /vendor/etc/media_codecs.xml /data/local/tmp/undroid-vdec/media_codecs.orig.xml"
+		nsenter -t "$IPID" -m -p -u -r -w /system/bin/sh -c "$cmd; true"
+	fi
+	entries="" libs=""
+	for c in $(echo "${UNDROID_VDEC:-}" | tr ',' ' '); do
+		lib=$(vdec_lib $c)
+		[ -n "$lib" ] && [ -f $A/system/lib64/$lib ] || continue
+		zcat /mnt/host/android-vdec.so.gz > $VD/$c.so
+		chmod 644 $VD/$c.so
+		libs="$libs $c"
+		entries="$entries
+        <MediaCodec name=\"c2.kw.$c.decoder\" type=\"video/$c\" rank=\"1\">
+            <Limit name=\"size\" min=\"2x2\" max=\"4096x4096\" />
+            <Limit name=\"alignment\" value=\"2x2\" />
+            <Limit name=\"block-size\" value=\"16x16\" />
+            <Limit name=\"blocks-per-second\" range=\"1-2000000\" />
+            <Limit name=\"bitrate\" range=\"1-120000000\" />
+            <Feature name=\"adaptive-playback\" />
+        </MediaCodec>"
+	done
+	if [ -n "$entries" ] && [ -f $VD/media_codecs.orig.xml ]; then
+		printf '    <Decoders>%s\n    </Decoders>\n' "$entries" > $VD/entries.xml
+		awk 'FNR == NR { add = add $0 "\n"; next } !done && /<\/MediaCodecs>/ { printf "%s", add; done = 1 } { print }' \
+			$VD/entries.xml $VD/media_codecs.orig.xml > $VD/media_codecs.xml
+	fi
+	if [ "$1" = boot ]; then
+		for c in $libs; do mount --bind $VD/$c.so $A/system/lib64/$(vdec_lib $c); done
+		[ -n "$libs" ] && mount --bind $VD/media_codecs.xml $X
+	else
+		cmd=true
+		for c in $libs; do cmd="$cmd; mount -o bind /data/local/tmp/undroid-vdec/$c.so /system/lib64/$(vdec_lib $c)"; done
+		[ -n "$libs" ] && cmd="$cmd; mount -o bind /data/local/tmp/undroid-vdec/media_codecs.xml /vendor/etc/media_codecs.xml"
+		nsenter -t "$IPID" -m -p -u -r -w /system/bin/sh -c "$cmd; true"
+	fi
+	echo "media: decoding on the page for ${libs:- nothing} (c2.kw.*)"
+}
+if [ "${1:-}" = vdec-update ]; then
+	vdec_apply update
+	exit
+fi
+
 # Video decoders are opt in (UNDROID_CODEC2=1, which the page sets for
 # ?codec2=1): they need the unkernel patch patches/unkernel/0003, which the
 # npm package of unkernel does not have yet. Without it video stays black
@@ -47,44 +115,7 @@ if [ "${UNDROID_CODEC2:-0}" = 1 ]; then
 		echo "media: media.resource_manager stub"
 	fi
 
-	# Video decoding on the page (kwvdec, docs/vdec.md): UNDROID_VDEC lists the codecs the browser's
-	# WebCodecs decodes (hevc, avc). android-vdec.so is a Codec2 component that sends the stream to the host
-	# and has the host draw each picture into the app's surface buffer, on the GPU. The software store
-	# loads a fixed list of libraries, so it goes over ones no app here needs (MPEG-2, H.263), one copy each
-	# (the linker loads a file once, whatever names it has), and names itself after the file it was loaded
-	# as. Its entries go into /vendor/etc/media_codecs.xml, rank 1 (first): the apex's own list is out of
-	# reach (/apex is a non-recursive bind of the flattened apex), and the parser merges both.
-	if [ -n "${UNDROID_VDEC:-}" ] && [ -f /mnt/host/android-vdec.so.gz ]; then
-		X=$A/vendor/etc/media_codecs.xml
-		entries=""
-		for c in $(echo "$UNDROID_VDEC" | tr ',' ' '); do
-			case $c in
-			hevc) lib=libcodec2_soft_mpeg2dec.so; mime=video/hevc ;;
-			avc) lib=libcodec2_soft_h263dec.so; mime=video/avc ;;
-			*) continue ;;
-			esac
-			[ -f $A/system/lib64/$lib ] || continue
-			zcat /mnt/host/android-vdec.so.gz > /tmp/undroid-vdec-$c.so
-			chmod 644 /tmp/undroid-vdec-$c.so
-			mount --bind /tmp/undroid-vdec-$c.so $A/system/lib64/$lib
-			entries="$entries
-        <MediaCodec name=\"c2.kw.$c.decoder\" type=\"$mime\" rank=\"1\">
-            <Limit name=\"size\" min=\"2x2\" max=\"4096x4096\" />
-            <Limit name=\"alignment\" value=\"2x2\" />
-            <Limit name=\"block-size\" value=\"16x16\" />
-            <Limit name=\"blocks-per-second\" range=\"1-2000000\" />
-            <Limit name=\"bitrate\" range=\"1-120000000\" />
-            <Feature name=\"adaptive-playback\" />
-        </MediaCodec>"
-		done
-		if [ -n "$entries" ] && [ -f $X ]; then
-			printf '    <Decoders>%s\n    </Decoders>\n' "$entries" > /tmp/undroid-vdec-codecs.xml
-			awk 'FNR == NR { add = add $0 "\n"; next } !done && /<\/MediaCodecs>/ { printf "%s", add; done = 1 } { print }' \
-				/tmp/undroid-vdec-codecs.xml $X > /tmp/undroid-media-codecs.xml
-			mount --bind /tmp/undroid-media-codecs.xml $X
-			echo "media: decoding on the page for $UNDROID_VDEC (c2.kw.*)"
-		fi
-	fi
+	vdec_apply boot
 
 	# media.swcodec connects to the gralloc allocator once and keeps that
 	# connection. When the allocator (minigbm over virgl) crashes, init

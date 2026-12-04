@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
 // The second Wisp relay's Worker (README.md): wss://wisp-unkernel.rccpr.tech/ in front of the relay
 // container (main.go). It checks the page's origin and a per-IP cap on opens, then hands the WebSocket
-// to one of a few container instances. An instance sleeps after 15 minutes with no open WebSocket.
-import { Container, getRandom } from "@cloudflare/containers";
+// to one of a few container instances near the client. An instance sleeps after 15 minutes with no open WebSocket.
+import { Container } from "@cloudflare/containers";
 
 interface Env { RELAY: DurableObjectNamespace<Relay>; WISP_ORIGINS: string }
 
-/** Container instances the sessions are spread over (each its own outbound address). */
+/**
+ * Container instances per Cloudflare location (colo) of the clients. An instance is a Durable Object, which
+ * runs near whoever first asked for it: named after the client's colo, it is near every client it serves.
+ * That matters more than its speed: the page reads the WebSocket in gaps of the kernel's thread, so the
+ * stream stops and goes, and each stop costs a round trip to the instance (100 ms away, a guest got
+ * 150 kB/s through a relay that gives a fast reader 11 MB/s).
+ */
 const INSTANCES = 2;
 /** Opens per client IP per minute (the SDK reconnects on its own). */
 const RATE_LIMIT = 20;
@@ -52,7 +58,8 @@ export default {
 		const origins = env.WISP_ORIGINS.split(",").map((s) => s.trim());
 		if (!origins.includes(req.headers.get("Origin") ?? "")) return new Response("forbidden\n", { status: 403 });
 		if (!(await allowed(req))) return new Response("rate limited\n", { status: 429 });
-		const relay = await getRandom(env.RELAY, INSTANCES);
-		return relay.fetch(req);
+		const colo = String((req as Request & { cf?: { colo?: string } }).cf?.colo ?? "any").toLowerCase();
+		const name = `${colo}-${Math.floor(Math.random() * INSTANCES)}`;
+		return env.RELAY.get(env.RELAY.idFromName(name)).fetch(req);
 	},
 };

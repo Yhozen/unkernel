@@ -62,7 +62,8 @@ public class SurfacePlay {
     if (!image) surface = Class.forName("android.view.Surface").getConstructor(Class.forName("android.view.SurfaceControl")).newInstance(sc);
     Class<?> C = Class.forName("android.media.MediaCodec");
     String mime = (String) call(fmt, "getString", "mime");
-    Object codec = args.length > 2 && !image ? C.getMethod("createByCodecName", String.class).invoke(null, args[2]) : C.getMethod("createDecoderByType", String.class).invoke(null, mime);
+    // the third argument names the decoder (the saved frame's path with "image")
+    Object codec = args.length > 2 && !(image && !fastImage) ? C.getMethod("createByCodecName", String.class).invoke(null, args[2]) : C.getMethod("createDecoderByType", String.class).invoke(null, mime);
     Method conf = null; for (Method m : C.getMethods()) if (m.getName().equals("configure") && m.getParameterCount() == 4 && m.getParameterTypes()[1].getName().equals("android.view.Surface")) conf = m;
     conf.invoke(codec, fmt, surface, null, 0); call(codec, "start");
     Class<?> BI = Class.forName("android.media.MediaCodec$BufferInfo"); Object info = BI.getConstructor().newInstance();

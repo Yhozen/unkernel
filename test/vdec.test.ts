@@ -55,7 +55,7 @@ interface FakeDec {
 }
 
 /** One frame per chunk (none for a chunk ending in 0xEE), `delay` ms after it; a delta chunk first fails as WebCodecs does. */
-function fakeWebCodecs(opts: { delay?: number; supported?: (codec: string) => boolean } = {}) {
+function fakeWebCodecs(opts: { delay?: number; supported?: (codec: string) => boolean; failTest?: (codec: string) => boolean } = {}) {
 	const decoders: FakeDec[] = [];
 	const frames: FakeFrame[] = [];
 	class EncodedVideoChunk {
@@ -80,16 +80,24 @@ function fakeWebCodecs(opts: { delay?: number; supported?: (codec: string) => bo
 		#queue: Promise<void> = Promise.resolve();
 		#w = 64;
 		#h = 48;
+		/** the host's test decode before it offers a codec (640x360): not one of the streams' decoders */
+		#probe = false;
+		#listed = false;
 		constructor(i: { output: (f: FakeFrame) => void; error: (e: Error) => void }) {
 			this.#out = i.output;
 			this.#err = i.error;
-			decoders.push(this);
 		}
 		static async isConfigSupported(c: { codec: string }) {
 			return { supported: (opts.supported ?? ((x: string) => x.startsWith("avc1.") || x.startsWith("hev1.")))(c.codec) };
 		}
 		configure(c: FakeDec["configs"][number]) {
 			if (this.state === "closed") throw new Error("configure on a closed decoder");
+			if (!this.#listed) {
+				this.#listed = true;
+				this.#probe = c.codedWidth === 640 && c.codedHeight === 360;
+				if (!this.#probe) decoders.push(this);
+			}
+			if (this.#probe && opts.failTest?.(c.codec)) throw new Error("no decoder for it after all");
 			this.configs.push(c);
 			this.state = "configured";
 			this.#keyed = false;
@@ -116,7 +124,7 @@ function fakeWebCodecs(opts: { delay?: number; supported?: (codec: string) => bo
 						f.closed = true;
 					},
 				};
-				frames.push(f);
+				if (!this.#probe) frames.push(f);
 				this.#out(f);
 			});
 		}
@@ -149,7 +157,7 @@ const nal = (type: number, tag: number) => Uint8Array.of(type === 5 ? 0x65 : 0x4
 const idr = (tag: number, params = true) => annexB([...(params ? [AVC_SPS, AVC_PPS] : []), nal(5, tag)]);
 const delta = (tag: number) => annexB([nal(1, tag)]);
 
-async function withHost(fn: (g: ReturnType<typeof guest>, wc: ReturnType<typeof fakeWebCodecs>, host: VdecHost, gpu: VaGpu & { calls: unknown[][] }) => Promise<void>, opts: { delay?: number; supported?: (c: string) => boolean } = {}) {
+async function withHost(fn: (g: ReturnType<typeof guest>, wc: ReturnType<typeof fakeWebCodecs>, host: VdecHost, gpu: VaGpu & { calls: unknown[][] }) => Promise<void>, opts: { delay?: number; supported?: (c: string) => boolean; failTest?: (c: string) => boolean } = {}) {
 	const glob = globalThis as Record<string, unknown>;
 	const wc = fakeWebCodecs(opts);
 	Object.assign(glob, { VideoDecoder: wc.VideoDecoder, EncodedVideoChunk: wc.EncodedVideoChunk });
@@ -375,4 +383,14 @@ test("prepareVdec: ignored with a log line without WebCodecs or vsock", () => {
 	assert.match(logs[1]!, /needs the vsock device/);
 	assert.equal(prepareVdec(undefined, true, (m) => logs.push(m)), undefined);
 	assert.equal(logs.length, 2);
+});
+
+test("VdecHost: a codec whose test frame does not decode is not offered", async () => {
+	// isConfigSupported says yes to both, but hevc's decoder cannot be made: the guest keeps its own decoder for it
+	await withHost(async (g) => {
+		const hello = (await g.call({ op: "hello", version: 1 })).json;
+		assert.deepEqual(hello.codecs, { avc: true, hevc: false, vp9: false, av1: false });
+		assert.match((await g.call({ op: "open", codec: "hevc" })).json.err, /does not decode hevc/);
+		assert.equal((await g.call({ op: "open", codec: "avc" })).json.err, undefined);
+	}, { failTest: (c) => c.startsWith("hev1.") });
 });

@@ -76,7 +76,7 @@ export { VK_PORT, VkHost } from "./vk.ts";
 export type { VkExternalRef, VkGpuAdapter, VkGpuDevice, VkOption, VkOptions, VkRendererStatus, VkStats } from "./vk.ts";
 export { VA_PORT, VaHost } from "./va.ts";
 export type { VaContextStats, VaOption, VaOptions, VaStats, VaStatus } from "./va.ts";
-export { VDEC_PORT, VdecHost } from "./vdec.ts";
+export { VDEC_PORT, VdecHost, vdecSupport } from "./vdec.ts";
 export type { VdecCodec, VdecStats, VdecSupport } from "./vdec.ts";
 export { Deframer, MUX, StreamHost, frame } from "./gl-stream.ts";
 export type { StreamHostStats, VtestRenderer } from "./gl-stream.ts";

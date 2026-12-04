@@ -29,9 +29,15 @@
 //     closes it (reason 0x41 or 0x48), and the guest's datagrams are lost.
 
 import { UDP_QUEUE, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramSocket } from "./net.ts";
+import { PumpedSocket, pumpAvailable } from "./ws-pump.ts";
 
 export interface WispBackendOptions {
 	log?: (msg: string) => void;
+	/**
+	 * Read the WebSocket on a thread of its own (ws-pump.ts), where the browser can (default off). The
+	 * kernel's thread reads a socket only between the guest's runs, which stops and starts the stream.
+	 */
+	pump?: boolean;
 	/**
 	 * Extra handshake headers, e.g. `{ Origin: "http://localhost" }`. Only
 	 * runtimes whose WebSocket takes `{ headers }` (Node, Deno, Bun) send
@@ -108,6 +114,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 	const log = opts.log ?? (() => {});
 	// Node's WebSocket takes { protocols, headers } as its second argument.
 	const wsInit = opts.headers && !isBrowser() ? ({ headers: opts.headers } as unknown as string[]) : undefined;
+	const pumped = opts.pump === true && isBrowser() && pumpAvailable();
 	let ws: WebSocket | null = null, ready: Promise<WebSocket> | null = null, failedAt = -Infinity, warned = false;
 	let initialCredit = 0;
 	let nextId = 1;
@@ -141,7 +148,12 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 			const timer = setTimeout(fail, HANDSHAKE_TIMEOUT_MS);
 			for (const u of urls) {
 				let s: WebSocket;
-				try { s = new WebSocket(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
+				try {
+					s = pumped ? (new PumpedSocket(u) as unknown as WebSocket) : new WebSocket(u, wsInit);
+				} catch {
+					// no helper thread here after all: the socket on this one
+					try { s = new WebSocket(u, wsInit); } catch { if (--pending === 0) fail(); continue; }
+				}
 				sockets.push(s);
 				s.binaryType = "arraybuffer";
 				s.onerror = () => {};

@@ -359,6 +359,40 @@ interface Pending {
 	t0: number;
 }
 
+/** One 640x360 key frame per codec (x264 Constrained Baseline, x265 Main; a flat colour), Annex B with its parameter sets. */
+const TEST_FRAME: Record<"avc" | "hevc", string> = {
+	avc: "AAAAAWdCwBbaAoC/5cBEAAADAAQAAAMACDxYuoAAAAABaM4PyAAAAWWIhDoRigACEDHAAECiOAAID8nJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeA=",
+	hevc: "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAP5WUCQAAAAFCAQEBYAAAAwCQAAADAAADAD+gBQIBcfLllZUpMLwFoCAAAAMAIAAAAwAhAAAAAUQBwHPBiQAAASgBrExhbNYtalJQhEDM//+/UV+aav1jpwloC3aG0oFgAAAa8FalkELd2lAsAAADABRQBHpkKvJYAAADAABXQAfLSgWAAAADAADogAhQQAAAAwAAAwCfgAtAAAADAAADABdQAAADAAADAAADAsoAAAMAAAMAAErAAAADAAADAAOyAAADAAADAB2QAAADAAADALCAoFgAAAMAAAMAAAMABDQ=",
+};
+
+/** Decode TEST_FRAME as a guest's stream is decoded: null if a picture came out, else why not. */
+async function tryDecode(wc: WebCodecs, codec: "avc" | "hevc", log: (msg: string) => void): Promise<string | null> {
+	const data = Uint8Array.from(atob(TEST_FRAME[codec]), (ch) => ch.charCodeAt(0));
+	let got = false, failed: string | null = null;
+	let dec: VideoDecoderLike | undefined;
+	try {
+		const au = parseAnnexB(codec, data, new Map(), { width: 0, height: 0 }, log);
+		if (!au.config) return "no configuration in the test frame";
+		dec = new wc.VideoDecoder({
+			output: (f) => {
+				got = true;
+				f.close();
+			},
+			error: (e) => (failed = why(e)),
+		});
+		dec.configure({ codec: au.config.codec, codedWidth: au.config.width, codedHeight: au.config.height, hardwareAcceleration: "no-preference", optimizeForLatency: true });
+		dec.decode(new wc.EncodedVideoChunk({ type: "key", timestamp: 0, data: au.data }));
+		await Promise.race([dec.flush(), new Promise((_, no) => setTimeout(() => no(new Error("no answer in 5 s")), 5000))]);
+	} catch (e) {
+		failed ??= why(e);
+	} finally {
+		try {
+			if (dec && dec.state !== "closed") dec.close();
+		} catch {}
+	}
+	return got ? null : failed ?? "no picture";
+}
+
 /** @internal What the streams of one VdecHost share. */
 interface Shared {
 	stats: VdecStats;
@@ -408,9 +442,7 @@ class VdecSession {
 	feed(bytes: Uint8Array): void {
 		this.#frames.push(bytes);
 		for (let f; (f = this.#frames.next()); ) {
-			// Copied: handling is deferred (the chain below), and a frame within one chunk is a view of the
-			// stream's bytes, which the vsock may reuse once this returns (it does across the worker).
-			const msg = f.msg, bin = f.bin.slice();
+			const { msg, bin } = f;
 			// in order: hello and open wait for WebCodecs' answers, so later messages wait for them
 			this.#chain = this.#chain.then(() => this.#handle(msg, bin)).catch((e) => {
 				this.#sh.log(`[host] vdec: ${msg.op}: ${why(e)}`);
@@ -713,6 +745,46 @@ class VdecSession {
 	}
 }
 
+let supportProbe: Promise<VdecSupport> | undefined;
+/** the VideoDecoder the answer is of (tests replace it) */
+let supportOf: unknown;
+
+/**
+ * What this thread's WebCodecs decodes for a guest (asked once): per codec, isConfigSupported at 1080p,
+ * and for avc and hevc a test key frame decoded as a guest's stream comes. A page can ask before it boots,
+ * to tell the guest which decoders to list.
+ */
+export function vdecSupport(log: (msg: string) => void = () => {}): Promise<VdecSupport> {
+	const now = webCodecs()?.VideoDecoder;
+	if (supportOf !== now) supportProbe = undefined;
+	supportOf = now;
+	supportProbe ??= (async () => {
+			const none = () => Object.fromEntries(CODECS.map((c) => [c, false])) as Record<VdecCodec, boolean>;
+			const wc = webCodecs();
+			if (!wc) return { codecs: none(), hardware: none(), maxWidth: 0, maxHeight: 0, error: "no VideoDecoder" };
+			const ask = (codec: string, w: number, h: number, hw: string) =>
+				wc.VideoDecoder.isConfigSupported({ codec, codedWidth: w, codedHeight: h, hardwareAcceleration: hw }).then((s) => !!s.supported, () => false);
+			const res = await Promise.all(CODECS.map((c) => Promise.all([ask(PROBE[c], 1920, 1080, "no-preference"), ask(PROBE[c], 3840, 2160, "no-preference"), ask(PROBE[c], 1920, 1080, "prefer-hardware")])));
+			const codecs = none(), hardware = none();
+			CODECS.forEach((c, i) => ((codecs[c] = res[i]![0]), (hardware[c] = res[i]![2])));
+			// isConfigSupported says what the browser thinks it decodes; a key frame decoded says it does, the
+			// way the guest's stream comes (Annex B, no description). A codec that fails here is not offered,
+			// so the guest keeps its own decoder for it.
+			for (const c of ["avc", "hevc"] as const) {
+				if (!codecs[c]) continue;
+				const err = await tryDecode(wc, c, log);
+				if (err) {
+					codecs[c] = hardware[c] = false;
+					log(`[host] vdec: ${c} is not offered: a test frame did not decode (${err})`);
+				}
+			}
+			const offered = res.filter((r) => r[0]), big = offered.length > 0 && offered.every((r) => r[1]);
+			log(`[host] vdec: WebCodecs decodes ${CODECS.filter((c) => codecs[c]).map((c) => c + (hardware[c] ? " (hardware offered)" : "")).join(", ") || "none of avc, hevc, vp9, av1"}${big ? " up to 4K" : " up to 1080p"}`);
+			return { codecs, hardware, maxWidth: big ? 4096 : 1920, maxHeight: big ? 4096 : 1088, error: null };
+		})();
+	return supportProbe;
+}
+
 /** The guest's video decoder: vsock port 1026 served on this thread (vm.vdec). */
 export class VdecHost {
 	/** Resolves once the host listens. */
@@ -720,7 +792,6 @@ export class VdecHost {
 	#log: (msg: string) => void;
 	#listener: VsockListener | undefined;
 	#conns = new Set<VsockConnection>();
-	#probe: Promise<VdecSupport> | undefined;
 	#shared: Shared;
 	#down = false;
 
@@ -751,20 +822,7 @@ export class VdecHost {
 
 	/** What WebCodecs decodes here (asked once, on the guest's first hello or open, or now). */
 	support(): Promise<VdecSupport> {
-		this.#probe ??= (async () => {
-			const none = () => Object.fromEntries(CODECS.map((c) => [c, false])) as Record<VdecCodec, boolean>;
-			const wc = webCodecs();
-			if (!wc) return { codecs: none(), hardware: none(), maxWidth: 0, maxHeight: 0, error: "no VideoDecoder" };
-			const ask = (codec: string, w: number, h: number, hw: string) =>
-				wc.VideoDecoder.isConfigSupported({ codec, codedWidth: w, codedHeight: h, hardwareAcceleration: hw }).then((s) => !!s.supported, () => false);
-			const res = await Promise.all(CODECS.map((c) => Promise.all([ask(PROBE[c], 1920, 1080, "no-preference"), ask(PROBE[c], 3840, 2160, "no-preference"), ask(PROBE[c], 1920, 1080, "prefer-hardware")])));
-			const codecs = none(), hardware = none();
-			CODECS.forEach((c, i) => ((codecs[c] = res[i]![0]), (hardware[c] = res[i]![2])));
-			const offered = res.filter((r) => r[0]), big = offered.length > 0 && offered.every((r) => r[1]);
-			this.#log(`[host] vdec: WebCodecs decodes ${CODECS.filter((c) => codecs[c]).map((c) => c + (hardware[c] ? " (hardware offered)" : "")).join(", ") || "none of avc, hevc, vp9, av1"}${big ? " up to 4K" : " up to 1080p"}`);
-			return { codecs, hardware, maxWidth: big ? 4096 : 1920, maxHeight: big ? 4096 : 1088, error: null };
-		})();
-		return this.#probe;
+		return vdecSupport(this.#log);
 	}
 
 	#serve(conn: VsockConnection): void {

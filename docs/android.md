@@ -107,30 +107,35 @@ A public relay is not enough: sites block their addresses. One app's device chec
 the public relay this site used first (`wisp.mercurywork.shop`, on Oracle Cloud) with Cloudflare's "Access
 denied", and the app stopped at its device authorization dialog.
 
-## Video (software decoders, gralloc locks)
+## Video
 
-A software decoder writes each frame into a GPU-backed gralloc buffer, and Android's `SoftwareRenderer`
-reads it back and writes the window's buffer: three CPU locks per frame, each a virtio-gpu transfer and a
-wait (Undroid's `docs/video-performance-handoff.md`). Two changes in the SDK's GPU device:
+With `?codec2=1`, video decodes on the page: the guest's `c2.kw.hevc.decoder` and `c2.kw.avc.decoder` send
+the stream to the page's WebCodecs (hardware where the browser has it), and each picture is drawn into the
+app's surface buffer on the GPU ([vdec.md](vdec.md)). The page offers a codec only if a test frame decodes
+in this browser; for the others, and with `?vdec=0`, the guest keeps its software decoders
+(`c2.android.*`), which decode 1080p far below real time here.
+
+On this Linux box (headless Chrome: SwiftShader, no hardware decoders, no HEVC), H.264, with
+`android/vdec/test/SurfacePlay.java`:
+
+| | 160x120 | 1280x720 | 1920x1080 |
+|---|---|---|---|
+| `c2.android.avc.decoder` onto a surface | | 0.73 fps (13 of 48 frames, then stalls) | |
+| `c2.kw.avc.decoder`, frames taken at once (an ImageReader) | 20 to 26 fps | 17 to 19 fps | 13 to 14.5 fps |
+
+On screen (Just Player, ExoPlayer) the picture is right, and a 6 fps clip plays at its rate to the end.
+The display itself is the limit here: Android's composition runs at a few frames a second on SwiftShader.
+HEVC, hardware decoding and a real GPU are not measured: this box has none of them.
+
+Two things in the SDK's GPU device also help the software decoders, which write each frame into a
+GPU-backed gralloc buffer and lock it three times:
 
 - **Uploads are answered at once.** The bytes are taken from the guest's memory when the command arrives,
-  and the renderer runs the upload in order. Before, a fenced upload waited for the renderer and, as
-  fenced answers go back in order, behind every other program's queued frames.
-- **Readbacks of what the guest uploaded are answered here.** For a resource no command can make the GPU
-  write (its submits are scanned for render targets, blits, copies, shader images), a readback of a box
-  last uploaded gets those bytes, without the renderer and without `glReadPixels`.
-- **Order is kept where it matters.** A fenced answer goes back ahead of pending ones only if none of them
-  is a readback (`js/core/virtio-gpu.ts`).
-
-On this Linux box (headless Chrome, SwiftShader; `web/test/android-video-bench.mjs`, median of 3) the
-YV12 lock round trip went from 6.0 / 16.7 / 31.9 ms to 3.5 / 7.1 / 10.2 ms at 160×120 / 720p / 1080p. On
-a Mac with Chrome's ANGLE Metal, the same round trip was 40–58 ms while a video played, mostly waiting.
-That is the part these changes remove; it is not measured here.
-
-Decoding itself is not faster. For HEVC 1920×1080 the software decoder needs
-about 176% of the 4 CPUs here. When it is slower than real time, ExoPlayer drops to the next keyframe
-and the picture moves once per keyframe interval. The next steps are in that handoff: lower-resolution
-variants where a channel has them, and hardware decoding through WebCodecs (kwva).
+  and the renderer runs the upload in order.
+- **Readbacks of what only the CPU wrote are answered at once, with nothing copied.** For a resource no
+  command can make the GPU write (submits are scanned for render targets, blits, copies, shader images),
+  the guest's pages are already as new as the host's copy. Copying it back was a round trip, and could put
+  older bytes over newer ones (Codec2's input buffers: vdec.md).
 
 ## Limits
 

@@ -110,6 +110,8 @@ export interface NetSpec extends SpecCommon {
 		| { kind: "direct" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
+			/** Read the WebSockets on a helper thread (net-wisp.ts `pump`): default off for now. */
+			pump?: boolean;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
 			/**
@@ -198,10 +200,12 @@ export const coreDevices: DeviceRegistry = {
 		},
 	},
 	backends: {
-		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			spec.fallback?.length
-				? fallbackBackend(wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }), wispBackend(spec.fallback, { headers: spec.headers, log: ctx.log }), { log: ctx.log })
-				: wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) => {
+			const o = { headers: spec.headers, log: ctx.log, pump: spec.pump === true };
+			return spec.fallback?.length
+				? fallbackBackend(wispBackend(spec.servers, o), wispBackend(spec.fallback, o), { log: ctx.log })
+				: wispBackend(spec.servers, o);
+		},
 	},
 };
 

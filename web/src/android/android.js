@@ -16,7 +16,7 @@
 // off by default: docker/README.md), resume=0 (boot cold and discard the
 // suspended session), headless=1 (resume without the display: docs/resume.md), autotap=, installapk=, data=idb and
 // nettest= (tests).
-import { createKernel, createAudioOut, domCodeToLinux, BTN_LEFT, opfsAvailable, dataDiskInfo, encodeKwsparse, encodeSnapshot, decodeSnapshot } from "../sdk.ts";
+import { createKernel, createAudioOut, vdecSupport, domCodeToLinux, BTN_LEFT, opfsAvailable, dataDiskInfo, encodeKwsparse, encodeSnapshot, decodeSnapshot } from "../sdk.ts";
 import { startSyncWorker } from "../sync/client.ts";
 import { browserNetSpec } from "../net.ts";
 import wlandWasm from "wland/wland.wasm?url";
@@ -116,19 +116,6 @@ const SCRIPTS = ["android-chroot.sh", "android-init.sh", "android-boot.sh", "and
 	"android-net.sh", "android-timeline.sh", "android-install.sh", "android-webview.sh", "android-media.sh", "android-session.sh", "android-media-rm.dex.gz",
 	"android-audio-hal.so.gz", "android-kernel-config.gz", "install-webview.apk.gz", "android-vdec.so.gz"];
 
-/** The codecs this browser's WebCodecs decodes at 1080p (the guest lists a c2.kw.* decoder for each). */
-async function hostDecoders() {
-	if (typeof VideoDecoder === "undefined") return [];
-	const want = { hevc: ["hev1.1.6.L120.90", "hvc1.1.6.L120.90"], avc: ["avc1.640028", "avc1.4d0028"] };
-	const out = [];
-	for (const [name, codecs] of Object.entries(want)) {
-		for (const codec of codecs) {
-			const r = await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080 }).catch(() => null);
-			if (r?.supported) { out.push(name); break; }
-		}
-	}
-	return out;
-}
 // kwinput.touch=1: the tablet is a touchscreen (BTN_TOUCH, INPUT_PROP_DIRECT)
 const CMDLINE = "console=hvc0 rdinit=/init kw.user=root printk.devkmsg=on log_buf_len=16M " +
 	"selinux_permissive androidboot.hardware=waydroid kwinput.touch=1";
@@ -866,6 +853,34 @@ async function pickImport() {
 }
 
 /** The cloud line: where the device's state is, as the sync worker says. */
+/**
+ * The page's video decoder at work (docs/vdec.md): while Android plays a video through it, the frames a
+ * second it gives the guest in a chip, and a line in the log every 10 s (the rate, the codec's latency
+ * from an access unit to its frame, frames dropped).
+ */
+function watchVideo(vm) {
+	if (!vm.vdec) return;
+	const el = document.getElementById("chip-video");
+	const given = (s) => s.draws + s.reads;
+	let last = vm.vdec.stats, at = performance.now(), ticks = 0, sum = 0, from = last;
+	setInterval(() => {
+		const s = vm.vdec.stats, now = performance.now();
+		const fps = (given(s) - given(last)) / ((now - at) / 1000);
+		last = s;
+		at = now;
+		const playing = s.streams > 0 && fps > 0.2;
+		el.hidden = !playing;
+		if (!playing) { ticks = 0; sum = 0; from = s; return; }
+		ui.chip("chip-video", `Video <b>${fps.toFixed(fps < 10 ? 1 : 0)} fps</b>`, true);
+		sum += fps;
+		if (++ticks % 5 === 0) {
+			log(`video: ${(sum / 5).toFixed(1)} fps over 10 s (decoded on this page; ${Math.round(s.latencyMs)} ms mean decode latency, ${s.drops - from.drops} dropped, ${s.errors - from.errors} errors)`);
+			sum = 0;
+			from = s;
+		}
+	}, 2000);
+}
+
 function followCloud(machine) {
 	const st = {};
 	const line = () => {
@@ -996,11 +1011,15 @@ async function main() {
 	// codecs it takes: the guest's c2.kw.* decoders (docs/vdec.md). vdec=0 keeps the guest's software decoders.
 	// (vdec=hevc,avc: that list, whatever the browser says: for tests where it cannot decode them.)
 	const vdecQ = q.get("vdec");
-	const vdec = !codec2 || vdecQ === "0" ? [] : vdecQ && /^[a-z0-9,]+$/.test(vdecQ) && vdecQ !== "1" ? vdecQ.split(",") : await hostDecoders();
+	// What decodes is asked by decoding: a test key frame per codec (the SDK's vdecSupport()).
+	const vdec = !codec2 || vdecQ === "0" ? [] : vdecQ && /^[a-z0-9,]+$/.test(vdecQ) && vdecQ !== "1" ? vdecQ.split(",")
+		: await vdecSupport((m) => log(`kernel: ${m}`)).then((s) => ["hevc", "avc"].filter((c) => s.codecs[c]));
 	log(`isolated=${crossOriginIsolated} cpus=${cpus} mem=${mem}MiB net=${guestNet() === "1" ? "on" : "off"} wayland=${useWayland} codec2=${codec2} vdec=${vdec.join(",") || "off"}`);
 	// eth0: the SDK's user-mode network (DHCP 10.0.2.15, DNS); its TCP goes through the page's Wisp servers (../net.ts).
 	// The same network as the Linux page's (../net.ts): this site's relay, and the fallback for the hosts it cannot reach.
 	const netSpec = guestNet() === "0" ? undefined : browserNetSpec({ enabled: true, servers: null, routes: null });
+	// pump=1: the relay's WebSockets read on a helper thread (js/core/ws-pump.ts), not the kernel's
+	if (netSpec && q.get("pump") === "1") netSpec.backend.pump = true;
 	const relay = netSpec ? netSpec.backend.servers : null;
 	// The machine a saved session must match to resume here
 	let imported = null;
@@ -1013,7 +1032,9 @@ async function main() {
 		history.replaceState(null, "", u);
 	}
 	const data = await dataDisk({ ...start, channel: cloud.channel }, imported);
-	const want = { kernel, cpus, memoryMiB: mem, codec2, wayland: useWayland, net: !!relay,
+	// vdec: kept with a session, not needed to resume it: a browser that decodes other codecs sets the guest's
+	// decoders again before Android's framework starts (android-media.sh vdec-update, below).
+	const want = { kernel, cpus, memoryMiB: mem, codec2, wayland: useWayland, net: !!relay, vdec: vdec.join(","),
 		data: { name: data.name, version: data.version, backend: data.backend } };
 	let resume = null;
 	const saved = await session.info();
@@ -1109,6 +1130,7 @@ async function main() {
 	autotaps(vm);
 	// The app flushes the guest's disks on quit and when hidden (KW.sync()).
 	window.KW = { ...window.KW, started: true, sync: (opts) => vm.sync(opts), stats: () => vm.stats(), wayland: () => ({ ...wl, activeWin: !!wl.activeWin }), audio: () => audio.stats(), vdec: () => vm.vdec?.stats ?? null };
+	watchVideo(vm);
 
 	// Format concise JIT and block I/O telemetry from vm.stats().
 	const fmtStats = () => {
@@ -1129,7 +1151,8 @@ async function main() {
 	// The bring-up scripts into the guest, then Android's init in the background.
 	// A resumed machine has them, some running (not written over), but not
 	// android-session.sh, which this page's may change.
-	for (const name of resume ? ["android-session.sh"] : SCRIPTS) {
+	const vdecChanged = !!resume && codec2 && (resume.meta.vdec ?? "") !== vdec.join(",");
+	for (const name of resume ? ["android-session.sh", ...(vdecChanged ? ["android-media.sh", "android-vdec.so.gz"] : [])] : SCRIPTS) {
 		const res = await fetch(`./scripts/${name}`, { cache: "no-cache" });
 		const input = name.endsWith(".gz") ? new Uint8Array(await res.arrayBuffer()) : await res.text();
 		// A missing file comes back as the page (the single-page fallback): copying that would break the guest quietly
@@ -1221,7 +1244,14 @@ async function main() {
 		// Android resumed with its display path stopped (Suspend): start it. Once the
 		// guest answers the session is used up, since the machine writes /data again.
 		const { saved: at } = resume.meta;
-		wake(headless ? "media" : "").then((r) => {
+		// The session was saved on a browser that decodes other codecs: the guest's decoders for this one,
+		// while media.swcodec and the framework are still stopped.
+		const redo = vdecChanged
+			? exec(`UNDROID_VDEC=${vdec.join(",")} /mnt/host/android-media.sh vdec-update`, { timeout: 60_000 })
+				.then((r) => log(`session: saved with video decoders "${resume.meta.vdec ?? ""}", this browser has "${vdec.join(",")}": ${String(r.stdout || r.stderr).trim()}`))
+				.catch((e) => log(`session: video decoders: ${e?.message || e}`))
+			: Promise.resolve();
+		redo.then(() => wake(headless ? "media" : "")).then((r) => {
 			log(`session: ${headless ? "headless: allocator and codecs" : "display path"} started (${String(r.stdout || r.stderr).trim().split("\n").join(", ")})`);
 			if (headless) {
 				log("headless: Android's display stays off; KW.wake() starts it and the framework");

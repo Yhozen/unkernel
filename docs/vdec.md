@@ -24,7 +24,7 @@ the host carry `"ev"` and no `r`.
 
 | op | fields | binary | reply |
 | --- | --- | --- | --- |
-| `hello` | `version` (1) | | `version`, `codecs` (`{ avc, hevc, vp9, av1: bool }`: what `VideoDecoder.isConfigSupported` takes at 1920x1080), `hardware` (`{ codec: bool }`: whether prefer-hardware is supported for it), `draw` (true: the host can draw frames into resources), `maxWidth`, `maxHeight`; or `err` (another version) |
+| `hello` | `version` (1) | | `version`, `codecs` (`{ avc, hevc, vp9, av1: bool }`: what decodes here, below), `hardware` (`{ codec: bool }`: whether prefer-hardware is supported for it), `draw` (true: the host can draw frames into resources), `gpuDraw` (the level of a draw in the GPU command stream, below; 0: none), `maxWidth`, `maxHeight`; or `err` (another version) |
 | `open` | `codec` (`avc`, `hevc`, `vp9`, `av1`), `width`?, `height`? (hints: the coded size until the stream says one) | | `{}`, or `err` (not supported). Another `open` on the stream starts it again (decoder, frames and remembered parameter sets dropped, no notices). |
 | `au` | `ts` (a safe integer, the guest's key for this input: the chunk's timestamp, so frames come back with it; keep it unique among the inputs not answered yet), `key`? (the guest's guess, unused: the host decides from the bitstream) | one access unit: Annex B (start codes) for avc and hevc, a frame or superframe for vp9, a temporal unit of OBUs in the low-overhead format (with sizes) for av1 | none: a `frame` or `drop` notice later |
 | `draw` | `fid`, `res` (a virtio-gpu resource id, a 2D texture of an RGBA8 format: R8G8B8A8/X8 or B8G8R8A8/X8), `width`, `height` (the box, top left, that gets the visible picture: cropped to it, not scaled; a box larger than the picture leaves the rest as it was) | | `{}` once drawn (the upload is queued on the renderer before any later guest command), or `err` (nothing drawn: no renderer, an unknown resource or format). The frame is closed either way. |
@@ -63,3 +63,52 @@ codec-config buffers), or an av1 one with no frame, is kept and put before the n
 gets `drop` with `why` `config`. The host remembers the latest parameter sets (by type and id) and puts
 them before a key frame that has no SPS of its own, so the guest may send them once (or with every key
 frame, as it likes).
+
+## What decodes (`codecs`)
+
+`VideoDecoder.isConfigSupported` at 1920x1080 says what the browser thinks it decodes. For avc and hevc the
+host also decodes a test key frame (640x360, in `vdec.ts`) the way a guest's stream comes, Annex B with no
+description, and offers the codec only if a picture comes out (`vdecSupport()`, asked once). A page asks it
+before the boot to tell the guest which decoders to list; a codec that fails stays with the guest's own
+decoder.
+
+## Drawing in the command stream
+
+`draw` over vsock is a round trip per frame, through the page's thread, and nothing orders it with the
+guest's GPU commands. Where `hello` gives `gpuDraw` (a level, `VDEC_DRAW_LEVEL` of `gl-gpu.ts`), the guest
+draws with a virtio-gpu command instead: a `TRANSFER_TO_HOST_3D` on the buffer's resource with that
+`level`, `offset` the frame's `fid`, and the box `0,0 width x height`
+(`DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST` on a handle of the buffer's dmabuf). The device answers it at once
+and passes it to the renderer as it is; the renderer, in order with every other command, has `VdecHost`
+draw the frame (`GpuRenderer.videoDraw`). So the picture is in the texture before anything that samples the
+buffer afterwards, and the guest queues the buffer without waiting. Frame ids are unique across the host's
+streams for this. The frame is closed either way; a failure is logged (there is no answer to carry it).
+
+## The Android component (`android/vdec/`)
+
+`C2KwDec.cpp` is a Codec2 component (`c2.kw.hevc.decoder`, `c2.kw.avc.decoder`) built with the NDK against
+LineageOS 20's headers and the image's own libraries (`fetch.sh`, `build.sh`), shipped as
+`web/public/android/scripts/android-vdec.so.gz` and installed by `android-media.sh`.
+
+- **Where it goes.** The software store loads a fixed list of libraries, so a copy goes over
+  `libcodec2_soft_mpeg2dec.so` (hevc) and `libcodec2_soft_h263dec.so` (avc), and the library names itself
+  after the file it was loaded as. Its entries in `/vendor/etc/media_codecs.xml` have rank 1. The name is
+  not `c2.android.*`: Waydroid's frameworks patch forces `SoftwareRenderer` (three CPU locks of GPU buffers
+  a frame) for that prefix.
+- **Input.** `process()` only sends the access unit; the work stays pending. The bytes are read from the
+  buffer's pages (an mmap of the dmabuf), not through gralloc's lock: the input buffers are gralloc BLOB
+  buffers (no ION or dma-buf heaps here), the app's upload of what it wrote may still be queued in its
+  Mesa, and the lock's readback put the host's older copy over the pages (a third of the access units,
+  with a surface).
+- **Output.** A thread takes the host's notices as they come: an RGBA buffer of the app's surface, the
+  draw in the command stream, `finish()`. Outputs must not wait for the next `process()`: Codec2 sends
+  inputs only while works complete. A work is pending only after its `process()` returns, so the thread
+  waits for that; a client's flush (`flush_sm`) forgets the frames of the works it returned at once.
+- **No surface** (a `ByteBuffer` decode): `read`, and the NV12 copied into a YV12 block.
+- **Resume on another browser.** The decoders listed are the browser's of the boot. A session records
+  them (`vdec`), and a page whose browser decodes other codecs runs `android-media.sh vdec-update` before
+  Android's framework starts again: the libraries and the list for this browser.
+
+Tests: `test/vdec.test.ts` (the host, with a fake WebCodecs and real parameter sets), and
+`android/vdec/test/SurfacePlay.java` (a clip onto a surface, or an ImageReader, with the frame rate or a
+frame saved).

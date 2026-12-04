@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sys/system_properties.h>
@@ -290,23 +291,44 @@ uint32_t resourceOf(const C2Handle *c2h, uint32_t level = 0, uint32_t fid = 0, u
  * the access units came out partly stale. The pages themselves have the app's bytes: mmap the dmabuf.
  * Falls back to the lock (C2ReadView) where the handle has no dmabuf.
  */
+/** Mappings of the input buffers' dmabufs, by the dmabuf's inode: the buffers come round again (a pool). */
+class InputMaps {
+public:
+	~InputMaps() { clear(); }
+	void clear() {
+		for (auto &e : mMaps) munmap(e.second.first, e.second.second);
+		mMaps.clear();
+	}
+	/** The whole dmabuf mapped for reading (kept), or null. */
+	const uint8_t *map(int fd, size_t need) {
+		struct stat st;
+		if (fstat(fd, &st) != 0) return nullptr;
+		auto it = mMaps.find(st.st_ino);
+		if (it != mMaps.end() && it->second.second >= need) return static_cast<const uint8_t *>(it->second.first);
+		off_t len = lseek(fd, 0, SEEK_END);
+		if (len <= 0 || size_t(len) < need) return nullptr;
+		void *m = mmap(nullptr, size_t(len), PROT_READ, MAP_SHARED, fd, 0);
+		if (m == MAP_FAILED) return nullptr;
+		if (it != mMaps.end()) munmap(it->second.first, it->second.second);
+		// buffers of a pool that is gone stay mapped until then: not many, and only address space
+		if (mMaps.size() >= 64) clear();
+		mMaps[st.st_ino] = {m, size_t(len)};
+		return static_cast<const uint8_t *>(m);
+	}
+
+private:
+	std::map<ino_t, std::pair<void *, size_t>> mMaps;
+};
+
 struct InputView {
 	const uint8_t *data = nullptr;
 	size_t size = 0;
-	explicit InputView(const C2ConstLinearBlock &block) {
+	InputView(const C2ConstLinearBlock &block, InputMaps &maps) {
 		size = block.size();
 		native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(block.handle());
 		if (nh && nh->numFds > 0) {
-			int fd = nh->data[0];
-			off_t len = lseek(fd, 0, SEEK_END);
-			if (len > 0 && size_t(len) >= block.offset() + size) {
-				void *m = mmap(nullptr, size_t(len), PROT_READ, MAP_SHARED, fd, 0);
-				if (m != MAP_FAILED) {
-					mMap = m;
-					mLen = size_t(len);
-					data = static_cast<const uint8_t *>(m) + block.offset();
-				}
-			}
+			const uint8_t *m = maps.map(nh->data[0], block.offset() + size);
+			if (m) data = m + block.offset();
 		}
 		if (nh) native_handle_delete(nh);
 		if (!data) {
@@ -317,15 +339,10 @@ struct InputView {
 			}
 		}
 	}
-	~InputView() {
-		if (mMap) munmap(mMap, mLen);
-	}
 	InputView(const InputView &) = delete;
 	InputView &operator=(const InputView &) = delete;
 
 private:
-	void *mMap = nullptr;
-	size_t mLen = 0;
 	std::unique_ptr<C2ReadView> mView;
 };
 
@@ -450,6 +467,15 @@ public:
 		: SimpleC2Component(std::make_shared<SimpleInterface<IntfImpl>>(name, id, intf)), mIntf(intf), mCodec(codec) {}
 	~C2KwDec() override { onRelease(); }
 
+	/**
+	 * The client's flush: SimpleC2Component returns the works at once, but calls onFlush_sm() only with
+	 * the next input. The frames of the works it returned must not be waited for meanwhile.
+	 */
+	c2_status_t flush_sm(flush_mode_t mode, std::list<std::unique_ptr<C2Work>> *const flushedWork) override {
+		forget();
+		return SimpleC2Component::flush_sm(mode, flushedWork);
+	}
+
 protected:
 	c2_status_t onInit() override {
 		mLink.reset(new Link());
@@ -500,16 +526,26 @@ protected:
 			work->result = C2_BAD_VALUE;
 			return;
 		}
-		{
-			std::lock_guard<std::mutex> l(mMu);
-			mPool = pool;
-		}
 		const uint64_t index = work->input.ordinal.frameIndex.peeku();
+		// While this runs the work is not pending yet: the output thread waits for it to return.
+		struct InProcess {
+			C2KwDec *d;
+			InProcess(C2KwDec *dec, uint64_t i, const std::shared_ptr<C2BlockPool> &pool) : d(dec) {
+				std::lock_guard<std::mutex> l(d->mMu);
+				d->mPool = pool;
+				d->mInProcess = i;
+			}
+			~InProcess() {
+				std::lock_guard<std::mutex> l(d->mMu);
+				d->mInProcess = UINT64_MAX;
+				d->mCv.notify_all();
+			}
+		} inProcess(this, index, pool);
 		const bool eos = work->input.flags & C2FrameData::FLAG_END_OF_STREAM;
 		bool sent = false;
 		if (!work->input.buffers.empty()) {
 			const C2ConstLinearBlock block = work->input.buffers[0]->data().linearBlocks().front();
-			InputView in(block);
+			InputView in(block, mInputMaps);
 			if (!in.data) {
 				work->result = C2_CORRUPTED;
 				return;
@@ -633,12 +669,17 @@ private:
 	}
 
 	/**
-	 * finish() the work of `ts`: SimpleC2Component files a work as pending only after process() returns, and
-	 * a frame can come back before that; finish() fills only a work it finds, so try again until it does
-	 * (or the work is flushed).
+	 * finish() the work of `ts`. SimpleC2Component files a work as pending just after its process()
+	 * returns, and a frame can come back before that: wait for process() to return, then try a few times
+	 * (finish() fills only a work it finds). A work a flush took while it was in process() never becomes
+	 * pending: given up after that.
 	 */
 	void deliver(uint64_t ts, uint64_t gen, const std::function<void(const std::unique_ptr<C2Work> &)> &fill) {
-		for (int i = 0; i < 2000; i++) {
+		{
+			std::unique_lock<std::mutex> l(mMu);
+			mCv.wait_for(l, std::chrono::seconds(2), [&] { return mInProcess != ts || gen != mGen; });
+		}
+		for (int i = 0; i < 50; i++) {
 			bool done = false;
 			finish(ts, [&](const std::unique_ptr<C2Work> &wk) { done = true; fill(wk); });
 			if (done) return;
@@ -648,7 +689,6 @@ private:
 			}
 			usleep(1000);
 		}
-		ALOGW("frame %llu: its work never became pending", (unsigned long long)ts);
 	}
 
 	/** A decoded frame in a block: drawn by the host into a surface buffer, or read back into a YV12 one. */
@@ -724,18 +764,21 @@ private:
 
 	/** The host's decoder reset; works pending here are SimpleC2Component's to return (flushed). */
 	bool hostFlush() {
-		{
-			std::lock_guard<std::mutex> l(mMu);
-			mPending.clear();
-			mGen++;
-			mEosIndex = UINT64_MAX;
-			mEosBuffer.reset();
-			mEosUpdates.clear();
-			mCv.notify_all();
-		}
+		forget();
 		if (!mLink) return true;
 		Msg m;
 		return mLink->request("\"op\":\"flush\"", &m, 5000);
+	}
+
+	/** No frame of the inputs so far is waited for any more. */
+	void forget() {
+		std::lock_guard<std::mutex> l(mMu);
+		mPending.clear();
+		mGen++;
+		mEosIndex = UINT64_MAX;
+		mEosBuffer.reset();
+		mEosUpdates.clear();
+		mCv.notify_all();
 	}
 
 	void fail(const std::unique_ptr<C2Work> &work, const char *why) {
@@ -783,9 +826,11 @@ private:
 	std::set<uint64_t> mPending;
 	std::shared_ptr<C2BlockPool> mPool;
 	uint64_t mGen = 0; // a flush's count: frames of an earlier one are stale
+	uint64_t mInProcess = UINT64_MAX; // the work process() has in hand
 	uint64_t mEosIndex = UINT64_MAX;
 	std::shared_ptr<C2Buffer> mEosBuffer;
 	std::vector<std::unique_ptr<C2Param>> mEosUpdates;
+	InputMaps mInputMaps; // process()'s thread only
 	std::vector<uint8_t> mCsd;
 	bool mCsdOpen = false;
 	uint32_t mWidth = 0, mHeight = 0;
