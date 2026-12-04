@@ -30,7 +30,7 @@
 // device's name), pushms, size (a new disk's size in bytes).
 import { OpfsDisk } from "../../../js/core/opfs-disk.ts";
 import { applyPack, parseSegment, readSegmentFile, removeSegmentFile, resetTracker, trackerState, type SegmentMeta } from "../../../js/core/tracked-disk.ts";
-import { opfsDiskDir, opfsSyncDir } from "../../../js/web/opfs.ts";
+import { opfsDiskDir, opfsSyncDir, readOpfsHeader } from "../../../js/web/opfs.ts";
 import type { TrackIn, TrackOut } from "../../../js/web/track.ts";
 import { bundleRecords, CHUNK, encodeBundle, gunzip, gzip, hex, pool, sha, type DiskRef, type Head, type PackRef, type SessRef } from "./codec.ts";
 import { foreignKey, mergeForks, retain, type Checkpoint, type HistoryEntry, type Reason } from "./history.ts";
@@ -218,9 +218,19 @@ async function pull(): Promise<{ size: number | null; how: string; packs: number
 	}
 	const head = JSON.parse(new TextDecoder().decode(got.bytes)) as Head;
 	if (head.v !== 2) throw new Error(`the cloud's head is layout ${head.v}, not 2`);
-	if (st.etag === got.etag) return { size: head.disk?.size ?? null, how: "current", packs: 0, bytes: 0, ms: Math.round(performance.now() - t0) };
-	const ts = await trackerState(await syncDir());
-	const localChanges = !!st.pending.length || !!ts?.segments.length || !!ts?.changed;
+	// This browser has the cloud's head, so its disk is the cloud's, unless the disk itself is gone (a crash or a
+	// browser that lost the site's files, while this state in IndexedDB stayed): then it is made again from the
+	// cloud below. Never a new disk from the template, whose first push would replace the machine's.
+	let lost = false;
+	if (st.etag === got.etag) {
+		const h = head.disk ? await readOpfsHeader(ID).catch(() => null) : "in use";
+		lost = h !== "in use" && !(h?.header?.complete && h.header.uid === head.disk!.uid);
+		if (!lost) return { size: head.disk?.size ?? null, how: "current", packs: 0, bytes: 0, ms: Math.round(performance.now() - t0) };
+		const why = h === null || h === "in use" ? "no disk" : h.header ? (h.header.complete ? "another disk" : "cut off") : "no header";
+		say({ type: "log", msg: `cloud: this browser's copy of /data is gone (${why}); it is made again from the cloud's` });
+	}
+	const ts = lost ? null : await trackerState(await syncDir());
+	const localChanges = !lost && (!!st.pending.length || !!ts?.segments.length || !!ts?.changed);
 	let how = "session only", packs = 0, bytes = 0;
 	if (head.disk) {
 		const d = head.disk;

@@ -39,6 +39,13 @@ Settings, Storage, Other devices, *New Android device* opens one from the Linux 
   - If nobody answers within 20 s, *Take it* starts from the last state the cloud has.
   - The owner keeps the device if the asker goes quiet for 30 s.
 
+## A lost local copy
+
+If this browser loses a device's `/data` (a crash while it was written, the site's files cleared) but keeps
+its sync state, the next load makes the disk again from the cloud's packs (`rebuilt`), as a new browser would
+(`web/test/sync-lost-disk.mjs`). Before, the page took the cloud's head as this browser's, booted a new
+`/data` from the template, and its first push replaced the device's disk in the cloud.
+
 ## Forks
 
 *Fork* (next to Copy link) makes a new device from this one's newest checkpoint with a running state (a
@@ -91,10 +98,14 @@ reaches R2).
 Both pages use the site's own Wisp relay, `/wisp/` (`deploy/wisp.ts`, on the Worker). The project's relay,
 `wisp.unkernel.dev`, answers only unkernel.dev's pages. A Worker cannot open connections to hosts Cloudflare
 serves (`connect()`), and many sites are on Cloudflare: example.com and discord.com among them.
-Those connections are opened again through a second relay that is not on Workers (`KW_WISP_FALLBACK`,
-`wss://wisp.mercurywork.shop/` by default, a public one), by the SDK's `fallbackBackend()`
-(`js/core/net-fallback.ts`). The guest's TLS is end to end, so the relays see host names and ports, not
-content.
+Those connections are opened again through a second relay that is not on Workers, the site's own in a
+Cloudflare Container (`wss://wisp-unkernel.rccpr.tech/`, [deploy/relay/](../deploy/relay/README.md);
+`KW_WISP_FALLBACK`), by the SDK's `fallbackBackend()` (`js/core/net-fallback.ts`). The guest's TLS is end to
+end, so the relays see host names and ports, not content.
+
+A public relay is not enough: sites block their addresses. One app's device check answered
+the public relay this site used first (`wisp.mercurywork.shop`, on Oracle Cloud) with Cloudflare's "Access
+denied", and the app stopped at its device authorization dialog.
 
 ## Video (software decoders, gralloc locks)
 
@@ -130,7 +141,12 @@ variants where a channel has them, and hardware decoding through WebCodecs (kwva
   suspend sends only what changed.
 - **Same assets on every computer.** The kernel and images are Undroid's current ones, and a session
   resumes only on the same kernel build: its ETag is in the session's meta.
-- **The network** goes through the page's public Wisp servers. Undroid's own relay only answers
+- **The network** goes through the site's two Wisp relays (Network, above). Undroid's own relay only answers
   undroid.dev.
+- **Guest files.** `deploy/build.sh` keeps `android/scripts/*.gz` (the media stub, the audio HAL, the WebView
+  installer): it drops only Vite's precompressed copies, and fails if a guest file is missing. Before, it
+  dropped every `.gz`, the page fetched the site's HTML in their place, and on the deployed site Codec2 had no
+  `media.resource_manager` ("Failed to find matching codec") and no sound. The page now skips a guest file
+  the server answers with HTML, and logs it.
 - **The `/android/` page is not Effect UI.** It is Undroid's page, kept close to upstream so that its
   changes port easily.

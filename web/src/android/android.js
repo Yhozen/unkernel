@@ -1112,6 +1112,13 @@ async function main() {
 	for (const name of resume ? ["android-session.sh"] : SCRIPTS) {
 		const res = await fetch(`./scripts/${name}`);
 		const input = name.endsWith(".gz") ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+		// A missing file comes back as the page (the single-page fallback): copying that would break the guest quietly
+		// (a .gz that is HTML left the media stub empty, so video could not decode).
+		const gz = typeof input !== "string" && input[0] === 0x1f && input[1] === 0x8b;
+		if (!res.ok || (name.endsWith(".gz") ? !gz : /^\s*<(!doctype|html)/i.test(input))) {
+			log(`copy ${name}: the server sent ${res.status} ${res.headers.get("content-type") ?? ""}, not the file; skipped`);
+			continue;
+		}
 		const r = await exec(`mkdir -p /mnt/host && cat > /mnt/host/${name} && chmod 755 /mnt/host/${name}`, { input });
 		if (r.exitCode !== 0) log(`copy ${name}: exit ${r.exitCode} ${r.stderr}`);
 	}
