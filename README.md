@@ -276,7 +276,7 @@ wasm speed, under unmodified binaries with a real MMU.
 | Approach | Kernel | User space | MMU |
 | --- | --- | --- | --- |
 | Whole-machine emulators (v86, JSLinux, container2wasm, QEMU's wasm build) | Linux, emulated | unmodified, emulated | emulated |
-| Syscall emulators | none: a runtime reimplements the syscalls | unmodified, emulated | the runtime's own |
+| Syscall emulators (WebVM / CheerpX) | none: a runtime reimplements the syscalls | unmodified, emulated | the runtime's own |
 | POSIX runtimes for wasm (Wasmer WASIX, WebContainers, BrowserPod) | none: a runtime provides the syscalls | rebuilt for wasm, or JavaScript | none |
 | Linux without an MMU (linux-wasm, tombl/linux, WasmLinux (LKL)) | Linux, native wasm | rebuilt for wasm | none |
 | **unkernel** | **Linux, native wasm** | **unmodified aarch64, emulated** | **real page tables** |

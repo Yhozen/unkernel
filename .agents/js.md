@@ -54,8 +54,8 @@ parts that are easy to get wrong.
   each entry (not a shared chunk) computes
   `new URL("./unkernel.wasm", import.meta.url)`, and that `dist/node.mjs`
   and `dist/cli.mjs` compute the package root (`new URL("..",
-  import.meta.url)`, for `fetchDistro()`) themselves. `dist/web.mjs` (not a
-  chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
+  String(import.meta.url))`, for `fetchDistro()`) themselves. `dist/web.mjs`
+  (not a chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
   imports `virgl.mjs` statically (only `createKernel({ gl })` imports it,
   by that URL), `dist/web.mjs` computes `new URL("./virgl.wasm",
   import.meta.url)` too, which it hands to virgl.mjs (`locateFile`) so
@@ -2136,9 +2136,9 @@ parts that are easy to get wrong.
   fails. Everything written goes to a unique name first and is renamed into
   place. Errors are `DistroFetchError` (`offline` when the
   network failed and nothing usable was cached). The package root and
-  version come from the entry's `new URL("..", import.meta.url)`. The web
-  entry has no downloader: GitHub release assets send no CORS headers, so a
-  page hosts its images and passes their URLs.
+  version come from the entry's `new URL("..", String(import.meta.url))`.
+  The web entry has no downloader: GitHub release assets send no CORS
+  headers, so a page hosts its images and passes their URLs.
 - `CowDisk` with a store loads lazily: memory holds only the blocks written
   since their last committed save. Writes to one block apply in submission
   order, so a stale fetch never overwrites a newer write.
