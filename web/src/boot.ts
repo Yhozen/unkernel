@@ -322,6 +322,7 @@ export function start(): void {
 			Object.assign(tursoState, m);
 			if (m.type === "error") ui.hostLog(`[host] sync: ${m.error}`);
 			if (m.type === "log") ui.hostLog(`[host] sync: ${m.msg}`);
+			if (m.type === "collected" && m.deleted) ui.hostLog(`[host] sync: cleanup deleted ${m.deleted} objects the machine no longer names`);
 			if (m.type === "conflict") ui.toast(`This browser had changes R2 never got, on an older state: the cloud's state was taken`);
 			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
 			if (m.type === "pushed" || m.type === "error" || m.type === "handoff-kept" || m.type === "released") dataStatus();

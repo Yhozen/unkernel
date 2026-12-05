@@ -14,6 +14,8 @@ export interface LocalState {
 	pending: Array<PackRef & { complete: boolean; sweep?: number; gen: number; uid: string; at?: number }>;
 	/** A rollback from this browser: its next pull drops local changes without calling it a conflict. */
 	quiet?: boolean;
+	/** When this device last asked the cloud to collect the machine's unnamed objects (worker.ts collectSometimes()). */
+	gcAt?: number;
 	/** Which bundle on the cloud holds a session chunk (sha256 to key), as far as this device knows. */
 	bundleOf: Record<string, string>;
 }

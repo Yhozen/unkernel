@@ -47,6 +47,8 @@ const BUNDLE_MAX = 32 << 20;
 const AUTO_CHECKPOINT_MS = 10 * 60_000;
 /** Pending packs older than this are checked before a head names them (the collector's grace is 24 h). */
 const STALE_PENDING_MS = 6 * 3600_000;
+/** How often a device that writes checkpoints asks the cloud to collect the machine's unnamed objects (`gcms`). */
+const GC_EVERY_MS = Number(q.get("gcms")) || 6 * 3600_000;
 
 const rpc = new BroadcastChannel(channel), statusBc = new BroadcastChannel(`${channel}:status`), track = new BroadcastChannel(`${channel}:track`);
 const objects = httpObjects(q.get("base")!, (what, attempt, error) => say({ type: "retry", what, attempt, error }));
@@ -323,6 +325,24 @@ async function checkpoint(seq: number, reason: Reason, disk: DiskRef | null, ses
 	return { seq, key, time, reason, device, dname, session: !!session, bytes: disk?.packs.reduce((n, p) => n + p.bytes, 0) ?? 0, ...extra };
 }
 
+/**
+ * Cleanup: nothing else runs the collector (server/r2-gc.ts), so a device that just wrote a checkpoint asks
+ * for it, at most every GC_EVERY_MS. The first time only starts the clock: a device new to the machine never
+ * collects at once. The collector's two steps (mark, then delete what stayed unnamed for its grace) need two
+ * of these calls, from any devices. Not awaited by the push; a failure is only logged.
+ */
+function collectSometimes(): void {
+	const now = Date.now();
+	if (st.gcAt === undefined) { st = { ...st, gcAt: now }; void local.setState(st); return; }
+	if (now - st.gcAt < GC_EVERY_MS) return;
+	st = { ...st, gcAt: now };
+	void local.setState(st);
+	objects.collect().then(
+		(r) => say({ type: "collected", ...(r ?? { failed: true }) }),
+		(e: unknown) => say({ type: "log", msg: `cloud: cleanup did not run (${(e as Error)?.message ?? e})` }),
+	);
+}
+
 async function push(): Promise<void> {
 	if (state.leaseLost || frozen || (!tracker && !stopped)) return;
 	const t0 = performance.now();
@@ -416,6 +436,7 @@ async function push(): Promise<void> {
 	state.lastPush = Date.now();
 	state.error = null;
 	say({ type: "pushed", ms: state.pushMs, bytes, packs: pub.length, seq, ...(entry ? { checkpoint: entry } : {}) });
+	if (entry) collectSometimes();
 }
 
 // --- hand-off ----------------------------------------------------------------

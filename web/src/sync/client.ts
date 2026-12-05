@@ -25,6 +25,9 @@ export function startSyncWorker({ machine, base, size, spec, pushMs = 2000 }: { 
 	const url = new URL(workerUrl, location.href);
 	const qs = new URLSearchParams({ channel, machine, base, device, dname: name, pushms: String(pushMs) });
 	if (size) qs.set("size", String(size));
+	// ?gcms= on the page: how often the worker asks for cleanup (worker.ts GC_EVERY_MS; tests shorten it).
+	const gcms = new URLSearchParams(location.search).get("gcms");
+	if (gcms && /^\d+$/.test(gcms)) qs.set("gcms", gcms);
 	for (const [k, v] of qs) url.searchParams.set(k, v);
 	const w = new Worker(url, { type: "module", name: "sync" });
 	const rpc = new BroadcastChannel(channel), status = new BroadcastChannel(`${channel}:status`);
