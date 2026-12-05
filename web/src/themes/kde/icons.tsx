@@ -21,6 +21,7 @@ import system from "./assets/icons/applications-system-symbolic.svg";
 import utilities from "./assets/icons/applications-utilities-symbolic.svg";
 import arrowUp from "./assets/icons/arrow-up-symbolic.svg";
 import bookmarks from "./assets/icons/bookmarks-symbolic.svg";
+import chip from "./assets/icons/chip-symbolic.svg";
 import compass from "./assets/icons/compass-symbolic.svg";
 import computer from "./assets/icons/computer-symbolic.svg";
 import configure from "./assets/icons/configure-symbolic.svg";
@@ -37,7 +38,7 @@ import terminal from "./assets/icons/utilities-terminal-symbolic.svg";
 import pinIcon from "./assets/icons/window-pin-symbolic.svg";
 
 export const ICONS = {
-	allApps, development, games, graphics, internet, multimedia, other, science, system, utilities, arrowUp, bookmarks, compass,
+	allApps, development, games, graphics, internet, multimedia, other, science, system, utilities, arrowUp, bookmarks, chip, compass,
 	computer, configure, goPrevious, helpAbout, server, search, startHere, reboot, suspend, userDesktop, terminal, pin: pinIcon, tabNew,
 } as const;
 export type IconName = keyof typeof ICONS;
@@ -51,7 +52,7 @@ export function BIcon({ name, size = 16, className = "" }: { name: IconName; siz
 
 /** Kickoff's category icons by launcher group (apps/index.ts GROUPS). */
 export const GROUP_ICON: Record<string, IconName> = {
-	system: "system", agents: "science", tools: "utilities", runtimes: "development", servers: "server", linux: "terminal",
+	system: "system", agents: "science", tools: "utilities", runtimes: "development", servers: "server", linux: "terminal", x86: "chip",
 	browsers: "internet", desktop: "computer", games: "games", media: "multimedia", gl: "graphics",
 };
 

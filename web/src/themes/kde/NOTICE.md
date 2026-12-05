@@ -42,6 +42,8 @@ noted.
   - `start-here-kde-symbolic.svg`: breeze-icons'
     `places/22/folder-activities.svg` (the KDE "dots and chevron" glyph
     that `start-here-kde-symbolic` shows in Plasma 6).
+- Not from breeze-icons: `chip-symbolic.svg` (a processor, the x86-64 group's icon), drawn for this theme in the
+  same form (22 px, one path in currentColor); MIT, as the theme's code.
 
 ## `assets/fonts/noto-sans-latin-wght-normal.woff2`: Noto Sans
 
