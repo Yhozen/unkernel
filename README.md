@@ -12,6 +12,22 @@
   <a href="#-use-it-from-javascript">JavaScript SDK</a>
 </p>
 
+> **This fork** adds a cloud to the page. A machine's disk, its running state
+> and its spec are kept in an object store (Cloudflare R2 on the deployed
+> site), and the machine runs in whichever browser opens it: suspend it on one
+> computer and resume it on another, move it while it runs, roll it back to a
+> checkpoint, or fork it copy-on-write. No server runs a machine.
+>
+> - [docs/cloud.md](docs/cloud.md): how a machine's state reaches the cloud and
+>   comes back, the hand-off between browsers, history, forks, and the cloud
+>   backends (R2, a folder, Turso for the first store, and how to add one).
+> - [docs/android.md](docs/android.md): an Android 13 device kept the same way,
+>   at `/android/`.
+> - [docs/vdec.md](docs/vdec.md): video decoded by the page's WebCodecs.
+>
+> It is deployed at <https://unkernel.rccpr.tech>, open and without auth. The
+> rest of this page is upstream's ([pithings/unkernel](https://github.com/pithings/unkernel)).
+
 unkernel is Linux 7.x built as a single wasm module with a real MMU. The
 kernel (syscalls, scheduler, memory management, ext4, TCP/IP) is compiled
 code, not emulated, so programs get Linux's own behavior down to the edge
