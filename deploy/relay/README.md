@@ -15,7 +15,7 @@ its device authorization.
 | `main.go` | The relay: Wisp v1, as `deploy/wisp.ts` (the same limits: no mail ports, no private addresses, checked on the address dialed; 64 streams and 4 GiB per WebSocket). `GET /sessions` counts open WebSockets. |
 | `worker.ts` | In front of it: the page's origin (`WISP_ORIGINS`), 20 opens per minute per IP, then one of 2 instances. An instance sleeps after 15 minutes with no open WebSocket. |
 | `build.sh` | The image without Docker: a static binary in one layer, pushed with `crane` to `registry.cloudflare.com/<account>/unkernel-wisp:<hash>`. |
-| `deploy.sh` | `build.sh`, the image into `wrangler.jsonc`, `wrangler deploy`. |
+| `deploy.sh` | `build.sh`, the image into a copy of `wrangler.jsonc` (`wrangler.deploy.jsonc`, not committed), `wrangler deploy`. |
 
 Deploy: `cd deploy/relay && npm install && ./deploy.sh` (needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
 Go, and `crane`: `go install github.com/google/go-containerregistry/cmd/crane@latest`).

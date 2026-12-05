@@ -264,7 +264,7 @@ export function r2Remote({ base, machine, say }: { base: string; machine: string
 				await setS(ctx, "packs", JSON.stringify(packs));
 				await setS(ctx, "last", sig);
 			});
-			return { ms: Math.round(performance.now() - t0), bytes, objects: newPacks.length + (session ? 1 + new Set(placed.values()).size : 0) + 1, blocks: snap.rows.length, full: snap.full, packs: packs.length };
+			return { ms: Math.round(performance.now() - t0), bytes, objects: newPacks.length + (session ? 1 + new Set(placed.values()).size : 0) + 1, blocks: snap.rows.length, full: snap.full, packs: packs.length, session: !!session };
 		},
 	};
 }
