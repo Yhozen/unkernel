@@ -395,7 +395,7 @@ inline fn hostLoad(comptime T: type, addr: u64) T {
 inline fn hostStore(comptime T: type, addr: u64, v: T) void {
     @as(*allowzero align(1) T, @ptrFromInt(@as(usize, @intCast(addr)))).* = std.mem.nativeToLittle(T, v);
 }
-inline fn chunkMask(off: u64, len: u64) u64 {
+pub inline fn chunkMask(off: u64, len: u64) u64 {
     const lo: u6 = @intCast(off >> 6);
     const hi: u6 = @intCast((off + len - 1) >> 6);
     const top: u64 = if (hi == 63) std.math.maxInt(u64) else (@as(u64, 2) << hi) - 1;
@@ -428,6 +428,20 @@ inline fn isA64Block(b: *const Block, i: usize) bool {
 /// Whether the block hooks `D` (lookupIn) are an x86 front end's.
 inline fn isX86(comptime D: type) bool {
     return @hasDecl(D, "x86") and D.x86;
+}
+
+/// riscv64 blocks (src/rv64/run.zig) are keyed by pc | rv64_key, so they
+/// never match an A64 block of the same pc (user pcs are below 2^47), and sit
+/// in other sets than A64 ones of that pc.
+pub const rv64_key: u64 = 1 << 62;
+inline fn isRv64(comptime D: type) bool {
+    return @hasDecl(D, "rv64") and D.rv64;
+}
+inline fn setOf(comptime D: type, pc: u64) usize {
+    return blockSetFor(isX86(D), pc) ^ (if (isRv64(D)) nsets / 2 else 0);
+}
+inline fn vaOf(comptime D: type, pc: u64) u64 {
+    return if (isX86(D)) keyVa(pc) else if (isRv64(D)) pc & ~rv64_key else pc;
 }
 
 /// An i386 block key (pc | 1 << 63) as its virtual address.
@@ -1233,8 +1247,8 @@ pub const Cpu = extern struct {
 
     /// The block at `pc`, decoded by `D` if no trusted copy is cached.
     pub inline fn lookupIn(self: *Cpu, comptime D: type, pc: u64) D.LookupError!*Block {
-        const set = blockSetFor(isX86(D), pc);
-        const va = if (isX86(D)) keyVa(pc) else pc;
+        const set = setOf(D, pc);
+        const va = vaOf(D, pc);
         const x = self.priv.tlb_x[2 * @as(usize, @intCast((va >> page_shift) & (tlb_n - 1))) ..][0..2];
         const g0 = x[0].gen;
         const g1 = x[1].gen;
@@ -1263,7 +1277,7 @@ pub const Cpu = extern struct {
     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
         count(self, "lookups_slow", 1);
         try D.check(pc);
-        const va = if (isX86(D)) keyVa(pc) else pc;
+        const va = vaOf(D, pc);
         const host = try self.execHost(va);
         const gen = self.execGen(va);
         for (self.priv.blocks[set..][0..2]) |*b| {
@@ -1288,8 +1302,8 @@ pub const Cpu = extern struct {
         // ops, or with new contents): it goes on counting towards the
         // compile threshold.
         const heat: u32 = if (jc.enabled and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
-        if (!isX86(D) and stats_on) a64_tier.axDecode(self, b, pc, host);
-        if (!isX86(D) and stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
+        if (!isX86(D) and !isRv64(D) and stats_on) a64_tier.axDecode(self, b, pc, host);
+        if (!isX86(D) and !isRv64(D) and stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
         D.decode(self, b, pc, host);
         b.tgen = gen;
