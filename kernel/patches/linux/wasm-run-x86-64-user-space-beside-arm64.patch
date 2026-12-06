@@ -275,7 +275,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -228,6 +239,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -229,6 +240,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  

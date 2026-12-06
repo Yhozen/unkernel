@@ -1798,13 +1798,13 @@ pub fn runOps(
 pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.c) u64 {
     const r: *Regs = @ptrFromInt(@as(usize, @intCast(regs_ptr)));
     const cpu: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu_ptr)));
-    const b_idx: usize = @intCast(meta & 0x7fff);
-    const raw_off: usize = @intCast((meta >> 15) & 0xfff);
-    const len: usize = @intCast((meta >> 27) & 0x1f);
+    const b_idx: usize = @intCast(meta & 0xf_ffff);
+    const raw_off: usize = @intCast((meta >> 20) & 0xfff);
+    const len: usize = @intCast((meta >> 32) & 0x1f);
     const b = &cpu.priv.blocks[b_idx];
     const first_op = cpu.opArena(Op) + cpu.opIndex(b.op);
     // (a helper op runs without decoding its instruction again)
-    const op = first_op[@intCast((meta >> 32) & 0xffff)];
+    const op = first_op[@intCast((meta >> 40) & 0xffff)];
     if (op.h == .helper) {
         const s: c.St = .{ .r = r, .h = &cpu.priv.hart, .m = cpu };
         c.beginInstruction(s);

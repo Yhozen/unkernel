@@ -189,7 +189,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   59 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  246 +++++
+ arch/wasm/include/asm/kw_emu.h           |  247 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -273,7 +273,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10599 insertions(+)
+ 106 files changed, 10600 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1481,7 +1481,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,247 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1621,9 +1621,10 @@ new file mode 100644
 +
 +/*
 + * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
-+ * the decoded-block cache and its op arena, JIT bookkeeping.
++ * the decoded-block cache and its op arena, JIT bookkeeping. It comes out of
++ * guest RAM on every CPU.
 + */
-+#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE (16 * 1024 * 1024)
 +
 +/*
 + * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes

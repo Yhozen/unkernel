@@ -129,7 +129,9 @@ test "a64 jit: a foreign block replacing a region guest is excluded on rebuild" 
     var pcs: [3]u64 = undefined;
     var n: usize = 0;
     var pc: u64 = 0x30000;
-    while (n < pcs.len and pc < 0x300000) : (pc += 4) {
+    // (every byte address: with 32768 sets, the x86 pcs of an A64 set below
+    // 0x300000 are not multiples of 4)
+    while (n < pcs.len and pc < 0x300000) : (pc += 1) {
         if (kwemu.blockSetFor(true, pc) != set or pc & 4095 > 4091) continue;
         if (n != 0 and pc >> 12 == pcs[n - 1] >> 12) continue;
         pcs[n] = pc;

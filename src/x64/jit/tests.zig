@@ -4454,8 +4454,8 @@ test "x64 jit: deferred flags cross preserving members before every consumer" {
         if (jc.enabled) {
             const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0])];
             for (blocks) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             }
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
         }
@@ -4560,10 +4560,10 @@ test "x64 jit: deferred flags remain precise on memory, FP, stack and IRQ exits"
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
             const members = ms[0].cpu.priv.jit.members[jc.slotIndex(irq_blocks[0])];
             for (irq_blocks) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                if (std.mem.indexOfScalar(u16, &members, index) == null)
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                if (std.mem.indexOfScalar(u32, &members, index) == null)
                     std.debug.print("deferred IRQ region missing pc={x}, compat={}, producer={any}, members={any}\n", .{ block.pc, compat, producer, members });
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             }
         }
     };
@@ -4630,8 +4630,8 @@ test "x64 jit: mixed deferred kinds share a helper and survive member self branc
         if (jc.enabled) {
             const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0].?)];
             for (blocks) |maybe_block| if (maybe_block) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             };
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
         }

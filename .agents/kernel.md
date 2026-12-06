@@ -140,8 +140,8 @@ a patch re-export.
   belongs to a new module instance, so kwemu forgets its JIT slots without
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
-- `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 28 KiB of it is spare with the JIT
+- `KW_CPU_SIZE` is 16 MiB, reserved statically (`kw_cpu_storage`), so it
+  comes out of guest RAM; about 217 KiB of it is spare with the JIT
   (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
 - kwemu has no allocator and no globals: all state is in `struct kw_cpu`

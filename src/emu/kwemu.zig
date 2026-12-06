@@ -24,7 +24,7 @@ const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
 pub const abi_version: u32 = 6;
-pub const cpu_size: usize = 9 << 20;
+pub const cpu_size: usize = 16 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -131,9 +131,17 @@ const ppn_mask: u64 = (1 << 44) - 1;
 
 /// Block table: 2-way set associative (a pair of hot blocks whose pcs
 /// collide must not evict each other forever).
-const nsets = 16384;
+/// 64K blocks since 2026-12-06 (32K before): one start of an amd64 GTK
+/// program runs about 75K distinct x86 blocks, three in four decodes
+/// replaced another block of the set, and with address randomisation off
+/// the next start runs the same blocks at the same addresses (x64.md).
+const nsets = 32768;
 const nblocks = 2 * nsets;
-/// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
+comptime {
+    // x64's jitGeneric gets a block index in 20 bits (jit/emit.zig, generic).
+    std.debug.assert(nblocks <= 1 << 20);
+}
+/// Op arena (16 bytes per op, 11.45 MiB; 6.45 MiB until 2026-12-06). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
 /// each freeing every compiled block); 384K ops cut npx by ~7%.
 /// Two parts: the nursery [0, Priv.nursery), where blocks are decoded, and
@@ -141,7 +149,7 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024 - dtlb_extra_ops;
+const nops = 768 * 1024 - dtlb_extra_ops;
 /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
 /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
 /// KW_CPU_SIZE stays. The nursery shrinks by as much.
@@ -149,7 +157,7 @@ const dtlb_extra_ops = blk: {
     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
 };
-/// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
+/// The tenured ring's size in ops (the nursery has the rest, 605K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
 pub const ten_default = 128 * 1024;

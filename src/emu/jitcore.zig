@@ -246,7 +246,7 @@ pub const State = if (enabled) extern struct {
     /// Per pool entry: block index + 1 of each region member (0: none).
     /// A member that was re-decoded since is dead: its `st` no longer
     /// names this entry, and the region's code never enters it again.
-    members: [npool][max_members]u16,
+    members: [npool][max_members]u32,
     /// Per pool entry: the low 16 bits of each member's `op` when it was
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
@@ -365,7 +365,7 @@ pub fn forgetHost(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     // Volatile stores: no memset import in the wasm object.
     const owner: *volatile [npool]u32 = &st.owner;
-    const members: *volatile [npool][max_members]u16 = &st.members;
+    const members: *volatile [npool][max_members]u32 = &st.members;
     for (0..npool) |i| {
         owner[i] = 0;
         for (0..max_members) |j| members[i][j] = 0;
@@ -503,7 +503,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
+    const me: u32 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;

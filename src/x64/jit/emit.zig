@@ -165,7 +165,7 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     if (!e.x.stale) spill(e, u);
     const c_cpu = e.cpu();
     const b_idx: u64 = (@intFromPtr(at.b) - @intFromPtr(&c_cpu.priv.blocks)) / @sizeOf(Block);
-    const meta: u64 = (b_idx & 0x7fff) | (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27) | (@as(u64, at.k) << 32);
+    const meta: u64 = (b_idx & 0xf_ffff) | (@as(u64, raw_off) << 20) | (@as(u64, o.len & 0x1f) << 32) | (@as(u64, at.k) << 40);
     const pc_va = branch.stripKey(at.pc);
 
     e.get(jc.l_x);

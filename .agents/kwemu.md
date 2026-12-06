@@ -72,8 +72,8 @@ block is shaped is the ISA's (a64/tier.md).
   page are followed. A branch back to the block's start ends it, and such
   a self-loop re-enters without a lookup. A block never depends on a
   second page.
-- **Lookup.** A 2-way table of 32K blocks keyed by virtual pc, set
-  `((pc >> 1) ^ (pc >> 15)) & 16383`. The fast path is two compares: pc,
+- **Lookup.** A 2-way table of 64K blocks keyed by virtual pc, set
+  `((pc >> 1) ^ (pc >> 15)) & 32767`. The fast path is two compares: pc,
   and `tgen` against the generation of either entry of pc's exec-TLB set.
   The exec TLB is 2-way (256 sets), and every fill gets a fresh 64-bit
   generation. Both the 2-way exec TLB and that hash are needed: a 1-way
@@ -119,9 +119,9 @@ block is shaped is the ISA's (a64/tier.md).
   An interpreted self-loop that an interrupt ends still counts its passes
   towards the compile threshold (`loopDone`): under a stream of IPIs a hot
   loop otherwise never got compiled.
-- **Cache.** 32K block slots, 413K op slots (6.45 MiB of the 9 MiB
+- **Cache.** 64K block slots, 733K op slots (11.45 MiB of the 16 MiB
   `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
-  and the reverse map take 35K). The op arena has a nursery (285K slots)
+  and the reverse map take 35K). The op arena has a nursery (605K slots)
   where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops
   are copied when it is compiled. When the nursery fills, only its ops
   are discarded: blocks keep their table entry with pc, host and compile
@@ -135,9 +135,12 @@ block is shaped is the ISA's (a64/tier.md).
   replaces the way with less countdown progress (compiled counts as most);
   the survivor loses half its progress. Only kw_cpu_init, kw_set_isa and
   kw_host_reset drop everything. Why so: a64/tier.md, The op arena. The
-  block table cannot grow past 64K entries (region members are u16 block
-  indexes); a larger nursery was no faster (measured beyond 320K ops;
-  a64/performance.md, Tenured ring).
+  block table had 32K entries and the nursery 285K ops until 2026-12-06
+  (region members were u16 block indexes; they are u32 now). For arm64 a
+  larger nursery measured a few percent (a64/performance.md, Tenured
+  ring); what doubled the table and added 320K ops was x86 program starts
+  (x64.md, The native front end: warm starts of an amd64 GTK program 9%
+  faster), at 7 MiB more of guest RAM per CPU.
 - **Code-store completion.** `writeHost` and `rmwPtr` notify before the
   actual store. A reader can consume that notification and revalidate old
   x86 code while the writer still holds the returned pointer. Every
