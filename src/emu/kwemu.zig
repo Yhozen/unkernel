@@ -1010,7 +1010,8 @@ pub const Cpu = extern struct {
                 if (jc.enabled) std.debug.assert(bs[i].jx.st < jc.compiled);
                 bs[i].op = op_gone;
                 bs[i].tgen = no_tgen;
-            } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(bs[i].pc)) {
+            } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGenOf(bs[i].pc)) {
+                // execGenOf: an i386 block's pc is its key (va | 1 << 63).
                 _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
             }
         }
