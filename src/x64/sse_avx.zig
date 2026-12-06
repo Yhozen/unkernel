@@ -72,7 +72,7 @@ inline fn setLane16(v: *[4]u64, i: usize, val: u16) void {
 /// PCMPEQB/W/D on 64 bits at once: all ones in each `bits`-wide lane where
 /// x and y are equal there. (The lanes' low bits are added to all ones but
 /// the top one: the top bit of a lane then says whether x ^ y is nonzero in it.)
-inline fn eqLanes(comptime bits: u8, x: u64, y: u64) u64 {
+pub inline fn eqLanes(comptime bits: u8, x: u64, y: u64) u64 {
     const lane: u64 = comptime (@as(u64, 1) << @intCast(bits - 1)) * 2 - 1;
     const ones: u64 = comptime std.math.maxInt(u64) / lane; // 1 in each lane
     const top: u64 = comptime ones << @intCast(bits - 1);

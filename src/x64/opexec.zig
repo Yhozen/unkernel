@@ -6,6 +6,7 @@ const c = @import("state.zig");
 const d = @import("decode.zig");
 const alu = @import("alu.zig");
 const ctl = @import("ctrl.zig");
+const sse_avx = @import("sse_avx.zig");
 const so = @import("simd_ops.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
@@ -667,15 +668,15 @@ noinline fn execVecOpWith(r: *Regs, op: Op, b: [4]u64) void {
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .pcmpeqb => {
-            for (0..nbytes) |i| setL8(&out, i, if (getL8(a, i) == getL8(b, i)) 0xff else 0);
+            for (0..nlanes64) |i| out[i] = sse_avx.eqLanes(8, a[i], b[i]);
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .pcmpeqw => {
-            for (0..nbytes / 2) |i| setL16(&out, i, if (getL16(a, i) == getL16(b, i)) 0xffff else 0);
+            for (0..nlanes64) |i| out[i] = sse_avx.eqLanes(16, a[i], b[i]);
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .pcmpeqd => {
-            for (0..nlanes32) |i| setL32(&out, i, if (getL32(a, i) == getL32(b, i)) 0xffff_ffff else 0);
+            for (0..nlanes64) |i| out[i] = sse_avx.eqLanes(32, a[i], b[i]);
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .pcmpeqq => {
