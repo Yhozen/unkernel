@@ -815,6 +815,14 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             const res = subWithBorrow(s.r, 0, val, 0, size);
             try writeRm(s, insn, next_rip, size, res);
         },
+        4...7 => return mulDiv(s, sub, size, val),
+    }
+    return .next;
+}
+
+/// MUL, IMUL, DIV and IDIV of rAX (rDX:rAX) by val (F6/F7 /4 to /7).
+pub fn mulDiv(s: c.St, sub: u3, size: u8, val: u64) c.Exit {
+    switch (sub) {
         4 => {
             const a = c.getGpr(s.r, c.RAX, size, false);
             if (size == 8) {
@@ -930,6 +938,7 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 s.r.gpr[c.RDX] = dm.r;
             }
         },
+        else => unreachable,
     }
     return .next;
 }

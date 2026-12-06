@@ -5,6 +5,7 @@ const std = @import("std");
 const c = @import("state.zig");
 const d = @import("decode.zig");
 const alu = @import("alu.zig");
+const ctl = @import("ctrl.zig");
 const so = @import("simd_ops.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
@@ -529,7 +530,12 @@ inline fn saturatingAddSub(comptime T: type, comptime subtract: bool, a: T, b: T
 
 // Vector temporaries otherwise enlarge the central dispatch's Wasm frame,
 // slowing integer-only blocks as well as vector execution.
-pub noinline fn execVecOp(r: *Regs, op: Op) void {
+pub fn execVecOp(r: *Regs, op: Op) void {
+    execVecOpWith(r, op, r.ymm[op.e & 0xf]);
+}
+
+/// execVecOp with the second source b (a register's, or memory's for a vec_m helper op).
+noinline fn execVecOpWith(r: *Regs, op: Op, b: [4]u64) void {
     const is_vex = (op.sz & 0x80) != 0;
     const is_256 = (op.sz & 0x40) != 0;
     const vk: ops.VecKind = @enumFromInt(op.sz & 0x3f);
@@ -540,7 +546,6 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
     const nlanes64: usize = if (is_256) 4 else 2;
     const nbytes: usize = if (is_256) 32 else 16;
     const a = r.ymm[s1];
-    const b = r.ymm[s2];
     var out: [4]u64 = .{ 0, 0, 0, 0 };
 
     switch (vk) {
@@ -891,6 +896,116 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
                 }
             }
             writeVecOut(r, dst, is_vex, is_256, out);
+        },
+    }
+}
+
+/// A helper op's memory operand (see ops.HelperKind), checked as
+/// decode.effectiveAddress checks it.
+inline fn helperEa(s: c.St, op: Op, next_va: u64) c.Error!u64 {
+    return c.checkAccessVa(s, calcEa(s, ops.immediateMemAddress(op, next_va, false)));
+}
+
+/// Runs a helper op as decode.execInsn runs its instruction: the same
+/// accesses in the same order, and no change to registers or flags when one
+/// faults. The caller has called beginInstruction.
+pub fn execHelper(s: c.St, op: Op, next_va: u64) c.Error!c.Exit {
+    const r = s.r;
+    const mem = (op.aux & 0x80) != 0;
+    const size = op.sz;
+    switch (ops.helperKind(op)) {
+        .muldiv => {
+            const val = if (mem) try readScalar(s, try helperEa(s, op, next_va), size) else r.gpr[op.e] & widthMask(size);
+            return alu.mulDiv(s, @truncate(op.imm >> 32), size, val);
+        },
+        .cmpxchg => {
+            // (ctrl.execCmpxchg)
+            const locked = (op.aux & 0x40) != 0;
+            if (locked) ctl.lockPair();
+            defer if (locked) ctl.unlockPair();
+            const new_val = r.gpr[op.d] & widthMask(size);
+            const acc = r.gpr[c.RAX] & widthMask(size);
+            const va = try helperEa(s, op, next_va);
+            if (locked and c.smp and (va & ((size >> 3) - 1)) == 0 and (va & 0xfff) + (size >> 3) <= 4096) {
+                const ptr = try s.m.rmwPtr(u8, va);
+                const fail_val: ?u64 = if (size == 32)
+                    (if (@cmpxchgStrong(u32, @as(*allowzero volatile u32, @ptrCast(@alignCast(ptr))), @truncate(acc), @truncate(new_val), .seq_cst, .seq_cst)) |v| @as(u64, v) else null)
+                else
+                    @cmpxchgStrong(u64, @as(*allowzero volatile u64, @ptrCast(@alignCast(ptr))), acc, new_val, .seq_cst, .seq_cst);
+                const old = fail_val orelse acc;
+                _ = alu.subWithBorrow(r, acc, old, 0, size);
+                if (fail_val != null) writeGprSized(r, c.RAX, size, old);
+                return .next;
+            }
+            const dst = try readScalar(s, va, size);
+            const old_flags = r.rflags;
+            _ = alu.subWithBorrow(r, acc, dst, 0, size);
+            if ((r.rflags & c.ZF) != 0) {
+                writeScalar(s, va, size, new_val) catch |err| {
+                    r.rflags = old_flags;
+                    return err;
+                };
+            } else {
+                writeGprSized(r, c.RAX, size, dst);
+            }
+            return .next;
+        },
+        .xchg => {
+            // (ctrl.execXchgRm)
+            ctl.lockPair();
+            defer ctl.unlockPair();
+            const va = try helperEa(s, op, next_va);
+            const reg_val = r.gpr[op.d] & widthMask(size);
+            if (c.smp and (va & ((size >> 3) - 1)) == 0 and (va & 0xfff) + (size >> 3) <= 4096) {
+                const ptr = try s.m.rmwPtr(u8, va);
+                const old: u64 = if (size == 32)
+                    @atomicRmw(u32, @as(*allowzero volatile u32, @ptrCast(@alignCast(ptr))), .Xchg, @truncate(reg_val), .seq_cst)
+                else
+                    @atomicRmw(u64, @as(*allowzero volatile u64, @ptrCast(@alignCast(ptr))), .Xchg, reg_val, .seq_cst);
+                writeGprSized(r, op.d, size, old);
+                return .next;
+            }
+            const old = try readScalar(s, va, size);
+            try writeScalar(s, va, size, reg_val);
+            writeGprSized(r, op.d, size, old);
+            return .next;
+        },
+        .push_i, .push_m => {
+            // (ctrl.execPushImm, ctrl.execGrp5 /6: the read first, then the push)
+            const v = if (mem) try c.readMem(s, u64, try helperEa(s, op, next_va)) else sextVal(op.imm, 32);
+            const new_sp = r.gpr[c.RSP] -% 8;
+            try c.writeMem(s, u64, c.segmentAddress(s, 3, new_sp), v);
+            r.gpr[c.RSP] = new_sp;
+            return .next;
+        },
+        .vec_m => {
+            const va = try helperEa(s, op, next_va);
+            const b: [4]u64 = if ((op.sz & 0x40) != 0) try c.readMem256(s, va) else blk: {
+                const x = try c.readMem128(s, va);
+                break :blk .{ x[0], x[1], 0, 0 };
+            };
+            var vop = op;
+            vop.d = op.d & 0xf;
+            vop.e = op.d & 0xf0;
+            vop.aux = @truncate(op.imm >> 32);
+            vop.imm = vop.aux;
+            execVecOpWith(r, vop, b);
+            return .next;
+        },
+        .movbe => {
+            const raw = try readScalar(s, try helperEa(s, op, next_va), size);
+            writeGprSized(r, op.d, size, if (size == 32) @byteSwap(@as(u32, @truncate(raw))) else @byteSwap(raw));
+            return .next;
+        },
+        .setcc_m => {
+            const v: u8 = @intFromBool(c.evalCc(r.rflags, @truncate(op.imm >> 32)));
+            try c.writeMem(s, u8, try helperEa(s, op, next_va), v);
+            return .next;
+        },
+        .mov_half => {
+            const v = try c.readMem(s, u64, try helperEa(s, op, next_va));
+            r.ymm[op.d & 0xf][@intCast((op.imm >> 32) & 1)] = v;
+            return .next;
         },
     }
 }
@@ -1564,6 +1679,17 @@ pub fn runOps(
                 }
                 return .{ .next = .trap, .op = o, .left = cap };
             },
+            .helper => {
+                const op = o[0];
+                const next_va = c.maskVa(r, vpage + op.off + op.len);
+                const ex = execHelper(s, op, next_va) catch |err| return accessError(s, err, o, cap);
+                if (ex != .next) return .{ .next = .trap, .op = o, .left = cap };
+                if (cpu.priv.smc != 0) {
+                    r.rip = next_va;
+                    pass = .side;
+                    break :sw;
+                }
+            },
             .goto => {
                 const tgt = o[0].imm;
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
@@ -1636,6 +1762,25 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const len: usize = @intCast((meta >> 27) & 0x1f);
     const b = &cpu.priv.blocks[b_idx];
     const first_op = cpu.opArena(Op) + cpu.opIndex(b.op);
+    // (a helper op runs without decoding its instruction again)
+    const op = first_op[@intCast((meta >> 32) & 0xffff)];
+    if (op.h == .helper) {
+        const s: c.St = .{ .r = r, .h = &cpu.priv.hart, .m = cpu };
+        c.beginInstruction(s);
+        const ex = execHelper(s, op, c.maskVa(r, pc_va +% len)) catch {
+            cpu.finishSmc();
+            return 1;
+        };
+        if (ex != .next) {
+            cpu.finishSmc();
+            return 1;
+        }
+        if (cpu.priv.smc != 0) {
+            cpu.finishSmc();
+            return 2;
+        }
+        return 0;
+    }
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;

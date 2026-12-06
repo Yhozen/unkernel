@@ -806,7 +806,10 @@ test "x64 jit: saturating arithmetic retains MMX and memory fallbacks and fault 
         const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
         // LOCK before VEX is rejected while decoding the prefixes; legacy
         // LOCK reaches the common encoding check in the generic executor.
-        const handler: O.H = if (tc.locked and tc.vex) .trap_ill else .generic;
+        // A long-mode memory source the decoder accepts is a helper op
+        // (ops.vecMemEnc).
+        const helper = tc.memory and !compat and !tc.locked and tc.missing == null;
+        const handler: O.H = if (tc.locked and tc.vex) .trap_ill else if (helper) .helper else .generic;
         try t.expectEqual(handler, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
         const actual = ms[0].run(100);
         try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));

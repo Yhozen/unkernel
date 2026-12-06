@@ -4,6 +4,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdio.h>
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -12,6 +13,7 @@ static sigjmp_buf restart;
 static volatile int caught, caught_code;
 static volatile uintptr_t caught_addr, caught_pc;
 static volatile uintptr_t caught_trap, caught_error;
+static volatile uintptr_t caught_rax, caught_rcx, caught_rdx;
 static uintptr_t expected_sp, caught_sp, caught_flags;
 static volatile uint32_t caught_csr, caught_xmm, caught_xmm_hi;
 static uint32_t control, lhs, rhs;
@@ -36,6 +38,9 @@ static void handler(int sig, siginfo_t *info, void *context) {
     caught_flags = uc->uc_mcontext.gregs[REG_EFL];
     caught_trap = uc->uc_mcontext.gregs[REG_TRAPNO];
     caught_error = uc->uc_mcontext.gregs[REG_ERR];
+    caught_rax = uc->uc_mcontext.gregs[REG_RAX];
+    caught_rcx = uc->uc_mcontext.gregs[REG_RCX];
+    caught_rdx = uc->uc_mcontext.gregs[REG_RDX];
     caught_csr = fx[6]; // Architectural FXSAVE offsets: MXCSR = 24, XMM0 = 160.
     caught_xmm = fx[40];
     caught_xmm_hi = fx[41];
@@ -177,6 +182,29 @@ __attribute__((noinline)) static void ac_masked(uintptr_t addr) {
 }
 MEMORY(fault_add,"xorl %%eax,%%eax; addq $1,(%%rdi)","rax")
 MEMORY(fault_shift_zero,"shlq $0,(%%rdi)","rax")
+// Instructions the decoded tier runs as helper ops: a fault leaves rip, the
+// flags and the registers as before the instruction. Each sets ZF=0, CF=1
+// first; where a compare would succeed (rax equals memory) the write faults.
+#define HELPER_MEMORY(name, insn) \
+__attribute__((noinline)) static void name(uintptr_t addr) { \
+    __asm__ volatile("movq $0x1234,%%rax; movq $0x5678,%%rcx; movq $0x9abc,%%rdx; stc; " insn \
+        : : "D"(addr) : "rax","rcx","rdx","xmm0","cc","memory"); \
+}
+HELPER_MEMORY(helper_div, "divq (%%rdi)")
+HELPER_MEMORY(helper_mul, "mull 4(%%rdi)")
+HELPER_MEMORY(helper_cmpxchg, "cmpq $0,%%rax; movq $0,%%rax; cmpxchgq %%rcx,(%%rdi)")
+HELPER_MEMORY(helper_lock_cmpxchg, "cmpq $0,%%rax; movl $0,%%eax; lock cmpxchgl %%ecx,4(%%rdi)")
+HELPER_MEMORY(helper_xchg, "xchgq %%rcx,(%%rdi)")
+HELPER_MEMORY(helper_setcc, "setc 7(%%rdi)")
+HELPER_MEMORY(helper_push, "pushq (%%rdi); popq %%rax")
+HELPER_MEMORY(helper_movbe, "movbeq (%%rdi),%%rax")
+HELPER_MEMORY(helper_movhps, "movhps (%%rdi),%%xmm0")
+HELPER_MEMORY(helper_vpcmpeqb, "vpcmpeqb (%%rdi),%%xmm0,%%xmm0")
+HELPER_MEMORY(helper_vpcmpeqb_y, "vpcmpeqb (%%rdi),%%ymm0,%%ymm0; vzeroupper")
+HELPER_MEMORY(helper_div_zero, "movq $0,(%%rdi); divq (%%rdi)")
+HELPER_MEMORY(helper_div_overflow, "movq $1,(%%rdi); movq $1,%%rdx; divq (%%rdi)")
+HELPER_MEMORY(helper_div_reg, "xorl %%ecx,%%ecx; divl %%ecx")
+
 static void invoke(void (*fn)(uintptr_t), uintptr_t addr) {
     caught = caught_code = 0;
     caught_addr = caught_pc = caught_flags = caught_sp = 0;
@@ -362,6 +390,32 @@ int main(void) {
     invoke(fault_add,(uintptr_t)(pages+4096));
     printf("fault-audit: precise-add sig=%d vector=%lu arithmetic-flags=%03lx rf=%u\n",caught,(unsigned long)caught_trap,(unsigned long)caught_flags & 0x8d5,(unsigned)(caught_flags>>16)&1);
     munmap(pages,8192);
+    const struct{const char*name;void(*fn)(uintptr_t);} helpers[]={
+        {"div",helper_div},{"mul",helper_mul},{"cmpxchg",helper_cmpxchg},{"lock-cmpxchg",helper_lock_cmpxchg},
+        {"xchg",helper_xchg},{"setcc",helper_setcc},{"push",helper_push},{"movbe",helper_movbe},
+        {"movhps",helper_movhps},{"vpcmpeqb",helper_vpcmpeqb},{"vpcmpeqb-y",helper_vpcmpeqb_y},
+        {"div-zero",helper_div_zero},{"div-overflow",helper_div_overflow},{"div-reg",helper_div_reg},
+    };
+    unsigned char *hp=mmap(0,8192,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(hp==MAP_FAILED)return 2;
+    for(unsigned i=0;i<sizeof(helpers)/sizeof(helpers[0]);i++) {
+        // (warm: the block runs often enough to be compiled)
+        for(unsigned warm=0;warm<200000;warm++){memset(hp,0x11,64);invoke(helpers[i].fn,(uintptr_t)hp);}
+        const uintptr_t at[4]={(uintptr_t)hp+4096,(uintptr_t)hp+4096,UINT64_C(0x0000800000000000),(uintptr_t)hp+4096-4};
+        for(unsigned mode=0;mode<4;mode++) {
+            memset(hp,0x34,8192);
+            if(mprotect(hp+4096,4096,mode==1?PROT_READ:PROT_NONE))return 2;
+            invoke(helpers[i].fn,i>=11?(uintptr_t)hp:at[mode]);
+            if(mprotect(hp,8192,PROT_READ|PROT_WRITE))return 2;
+            unsigned unchanged=1;
+            for(unsigned j=0;j<8192;j++)unchanged&=hp[j]==0x34;
+            printf("fault-audit: helper/%s/%u sig=%d code=%d addr=%lx vector=%lu err=%lu pc=%lx flags=%03lx rax=%lx rcx=%lx rdx=%lx unchanged=%u\n",
+                helpers[i].name,mode,caught,caught_code,(unsigned long)(caught==SIGSEGV&&caught_addr?caught_addr-(uintptr_t)hp:0),(unsigned long)caught_trap,(unsigned long)caught_error,
+                (unsigned long)(caught_pc-(uintptr_t)helpers[i].fn),(unsigned long)caught_flags&0x8d5,(unsigned long)caught_rax,(unsigned long)caught_rcx,(unsigned long)caught_rdx,unchanged);
+            if(i>=11)break;
+        }
+    }
+    munmap(hp,8192);
     const struct{const char*name;void(*fn)(uintptr_t);uint16_t mask;} x87[]={
         {"invalid",x87_invalid,1},{"divzero",x87_divzero,4},{"overflow",x87_overflow,8},
         {"underflow",x87_underflow,16},{"precision",x87_precision,32},{"stack",x87_empty,1},

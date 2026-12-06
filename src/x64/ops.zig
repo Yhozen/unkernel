@@ -49,6 +49,7 @@ pub const H = enum(u8) {
     call_m,
     alu_mem,
     store_i,
+    helper,
 };
 
 pub const BitKind = enum(u8) {
@@ -72,6 +73,55 @@ pub const BitKind = enum(u8) {
     /// BT between registers: e is the bit-index register << 4 | rm; only CF changes.
     bt = 15,
 };
+
+/// A helper op runs one instruction that has no op of its own, decoded
+/// once: opexec.execHelper, from the interpreter and (through jitGeneric)
+/// from compiled code. Long mode only. The kind is in imm bits 56-63; a
+/// memory operand (aux bit 7) is encoded as for alu_mem with an immediate:
+/// e and aux bits 0-5 as encodeMem, the raw disp32 in imm bits 0-31.
+pub const HelperKind = enum(u8) {
+    /// F7 /4 to /7 (MUL, IMUL, DIV, IDIV): /n in imm bits 32-34, e the register form's rm.
+    muldiv = 0,
+    /// 0F B1 m: d the source register, aux bit 6 the lock prefix.
+    cmpxchg = 1,
+    /// 87 m: d the register.
+    xchg = 2,
+    /// 6A, 68: the value sign-extended from imm bits 0-31.
+    push_i = 3,
+    /// vec_op with its second source in memory: sz as vec_op's, d the
+    /// destination | the first source << 4, vec_op's aux in imm bits 32-39.
+    vec_m = 4,
+    /// 0F38 F0 m (MOVBE load): d the register.
+    movbe = 5,
+    /// 0F 90-9F m (SETcc): the condition in imm bits 32-35.
+    setcc_m = 6,
+    /// 0F 12 m, 0F 16 m (MOVLPS/MOVHPS, MOVLPD/MOVHPD loads): imm bit 32 the high half.
+    mov_half = 7,
+    /// FF /6 m (PUSH m64).
+    push_m = 8,
+};
+
+pub fn helperKind(o: Op) HelperKind {
+    return @enumFromInt(@as(u8, @truncate(o.imm >> 56)));
+}
+
+fn helperEnc(insn: d.Insn, kind: HelperKind, reg: u8, rm: u8, size: u8, extra: u64, off: u16) Dec {
+    return .{
+        .op = .{ .h = .helper, .d = reg, .e = rm, .sz = size, .len = insn.len, .off = off, .imm = extra << 32 | @as(u64, @intFromEnum(kind)) << 56 },
+        .ends = false,
+    };
+}
+
+fn helperMemEnc(insn: d.Insn, kind: HelperKind, reg: u8, size: u8, extra: u64, off: u16) ?Dec {
+    if (insn.is_compat) return null;
+    var plain = insn;
+    plain.p_lock = false;
+    const me = encodeMem(plain, 0, false) orelse return null;
+    var dec = helperEnc(insn, kind, reg, me.e, size, extra, off);
+    dec.op.aux = me.idx_seg | 0x80 | (if (insn.p_lock) @as(u8, 0x40) else 0);
+    dec.op.imm |= @as(u32, @truncate(@as(u64, @bitCast(insn.disp))));
+    return dec;
+}
 
 pub const VecKind = enum(u8) {
     vmov = 0,
@@ -315,6 +365,12 @@ fn vecMoveMemEnc(insn: d.Insn, next_pc: u64, bytes: u8, store: bool, off: u16) ?
     };
 }
 
+/// A vec_op whose second source is memory, as a helper op (vec_m).
+fn vecMemEnc(insn: d.Insn, s1: u4, kind: VecKind, aux: u64, off: u16) ?Dec {
+    const sz: u8 = (@as(u8, @intFromBool(insn.is_vex)) << 7) | (@as(u8, insn.vex_l) << 6) | @intFromEnum(kind);
+    return helperMemEnc(insn, .vec_m, @as(u8, insn.regField()) | @as(u8, s1) << 4, sz, aux & 0xff, off);
+}
+
 fn unpackControl(op: u8) u8 {
     return switch (op) {
         0x60...0x62 => op - 0x60,
@@ -499,6 +555,15 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                 }
             },
+            0x87 => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                if (helperMemEnc(insn, .xchg, insn.regField(), insn.op_size, 0, off)) |dec| return dec;
+            },
+            0x68, 0x6a => if (!insn.is_compat and (insn.rexW() or !insn.p_66)) {
+                const v = if (insn.op == 0x6a) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
+                var dec = helperEnc(insn, .push_i, 0, 0, 64, 0, off);
+                dec.op.imm |= @as(u32, @truncate(v));
+                return dec;
+            },
             0x8d => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 if (encodeMem(insn, next_raw, true)) |me| {
                     return .{
@@ -584,6 +649,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .op = .{ .h = .neg_not_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromBool(sub == 3), .off = off },
                         .ends = false,
                     };
+                } else if (insn.op == 0xf7 and sub >= 4 and !insn.is_compat and (size == 32 or size == 64)) {
+                    if (insn.isReg()) return helperEnc(insn, .muldiv, 0, insn.rmField(), size, sub, off);
+                    if (helperMemEnc(insn, .muldiv, 0, size, sub, off)) |dec| return dec;
                 }
             },
             0xff => if (insn.isReg()) {
@@ -611,6 +679,8 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .op = .{ .h = if (sub == 2) .call_m else .jmp_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = true,
                     };
+                } else if (sub == 6 and (insn.rexW() or !insn.p_66)) {
+                    if (helperMemEnc(insn, .push_m, 0, 64, 0, off)) |dec| return dec;
                 }
             },
             0x00,
@@ -712,6 +782,14 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .op = .{ .h = .setcc_r, .d = gpr8Code(insn.rmField(), insn.has_rex), .len = insn.len, .aux = @truncate(insn.op & 0xf), .off = off },
                     .ends = false,
                 };
+            } else if (helperMemEnc(insn, .setcc_m, 0, 8, insn.op & 0xf, off)) |dec| {
+                return dec;
+            },
+            0xb1 => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                if (helperMemEnc(insn, .cmpxchg, insn.regField(), insn.op_size, 0, off)) |dec| return dec;
+            },
+            0x12, 0x16 => if (pp <= 1 and !insn.isReg()) {
+                if (helperMemEnc(insn, .mov_half, insn.regField(), 8, @intFromBool(insn.op == 0x16), off)) |dec| return dec;
             },
             0xaf => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 return .{
@@ -918,7 +996,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 };
                 if (vk) |k| return vecOpEnc(insn.rmField(), insn.rmField(), insn.rmField(), false, 0, k, insn.imm & 0xff, insn.len, off);
             },
-            0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1 and insn.isReg()) {
+            0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1) {
                 const vk: ?VecKind = switch (insn.op) {
                     0xdc, 0xec, 0xfc => .paddb,
                     0xdd, 0xed, 0xfd => .paddw,
@@ -940,11 +1018,17 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     0xee => .pmaxsw,
                     else => null,
                 };
-                if (vk) |k| return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, k, packedSaturation(insn.op), insn.len, off);
+                if (vk) |k| {
+                    if (insn.isReg()) return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, k, packedSaturation(insn.op), insn.len, off);
+                    if (vecMemEnc(insn, insn.regField(), k, packedSaturation(insn.op), off)) |dec| return dec;
+                }
             },
             else => {},
         }
     } else if (!insn.is_vex and insn.map == .of38) {
+        if (insn.op == 0xf0 and !insn.p_f2 and !insn.isReg() and (insn.op_size == 32 or insn.op_size == 64) and hasFeat(isa, .movbe)) {
+            if (helperMemEnc(insn, .movbe, insn.regField(), insn.op_size, 0, off)) |dec| return dec;
+        }
         if (insn.p_66 and insn.isReg()) {
             const dst = insn.regField();
             const rm = insn.rmField();
@@ -1138,7 +1222,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         };
                         if (vk) |k| return vecOpEnc(insn.vex_vvvv, insn.rmField(), insn.rmField(), true, insn.vex_l, k, insn.imm & 0xff, insn.len, off);
                     },
-                    0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1 and insn.isReg() and allow_256_int) {
+                    0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1 and allow_256_int) {
                         const vk: ?VecKind = switch (insn.op) {
                             0xdc, 0xec, 0xfc => .paddb,
                             0xdd, 0xed, 0xfd => .paddw,
@@ -1160,7 +1244,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                             0xee => .pmaxsw,
                             else => null,
                         };
-                        if (vk) |k| return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, k, packedSaturation(insn.op), insn.len, off);
+                        if (vk) |k| {
+                            if (insn.isReg()) return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, k, packedSaturation(insn.op), insn.len, off);
+                            if (vecMemEnc(insn, insn.vex_vvvv, k, packedSaturation(insn.op), off)) |dec| return dec;
+                        }
                     },
                     else => {},
                 }
