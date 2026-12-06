@@ -4558,8 +4558,12 @@ test "x64 jit: deferred flags remain precise on memory, FP, stack and IRQ exits"
         if (jc.enabled) {
             try t.expect(jitStats(&ms[0]).compiles != 0);
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
-            const members = ms[0].cpu.priv.jit.members[jc.slotIndex(irq_blocks[0])];
             for (irq_blocks) |block| {
+                // With chaining, a block that gets hot beside a region of
+                // several live members compiles on its own
+                // (jitcore.findRegion): its region is its own slot's.
+                try t.expect(emit_mod.C.ready(ms[0].cpu, block) == .compiled);
+                const members = ms[0].cpu.priv.jit.members[jc.slotIndex(if (ms[0].cpu.priv.jit.chain) block else irq_blocks[0])];
                 const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
                 if (std.mem.indexOfScalar(u32, &members, index) == null)
                     std.debug.print("deferred IRQ region missing pc={x}, compat={}, producer={any}, members={any}\n", .{ block.pc, compat, producer, members });
