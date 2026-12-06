@@ -1137,7 +1137,7 @@ pub fn runOps(
         }
         dirty = true;
         if (kwemu.stats_on) cpu.priv.stats.op_hist[@intFromEnum(o[0].h)] += 1;
-        var pass: enum { on, done, side } = .on;
+        var pass: enum(u8) { on, done, side } = .on;
         sw: switch (o[0].h) {
             .nop => {
                 dirty = false;
