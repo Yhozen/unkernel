@@ -1102,6 +1102,24 @@ inline fn logicFlagsSized(r: *Regs, v: u64, size: u8) void {
     }
 }
 
+/// The op of this block's instruction at page offset `off`, if the block
+/// decoded one there: a taken jcc_side then goes on with it instead of
+/// leaving the block (15 % of the side exits of a GTK start jump forward
+/// within their block, 13 % back). The ops are in address order. Forward,
+/// the instructions jumped over are given back to the budget; back, the
+/// rest of the pass is given back and a new pass is charged, as a jump to
+/// the block's start does (the allowance `cap`, an interrupt check).
+inline fn inBlock(o: [*]const Op, first_op: [*]const Op, ninsn: u16, off: u16) ?[*]const Op {
+    var q = if (off > o[0].off) o + 1 else first_op;
+    const last = first_op + ninsn;
+    while (q != last and q[0].off < off) q += 1;
+    return if (q != last and q[0].off == off) q else null;
+}
+
+inline fn opNumber(q: [*]const Op, first_op: [*]const Op) u64 {
+    return (@intFromPtr(q) - @intFromPtr(first_op)) / @sizeOf(Op);
+}
+
 pub fn runOps(
     start_op: [*]const Op,
     first_op_in: [*]const Op,
@@ -1552,8 +1570,30 @@ pub fn runOps(
             },
             .jcc_side => {
                 if (c.evalCc(r.rflags, @truncate(o[0].d))) {
-                    if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
-                    r.rip = o[0].imm;
+                    const tgt = o[0].imm;
+                    if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
+                    // A target among this block's own instructions: go on
+                    // there (see inBlock).
+                    if (!is_compat and tgt -% vpage < 0x1000) {
+                        if (inBlock(o, first_op, ninsn, @truncate(tgt - vpage))) |q| {
+                            const k = opNumber(o, first_op);
+                            const j = opNumber(q, first_op);
+                            if (j > k) {
+                                ch.left += j - k - 1;
+                                o = q;
+                                dirty = false;
+                                continue;
+                            }
+                            if (cap >= ninsn and tier.quiet(cpu)) {
+                                ch.left += ninsn - k - 1 + j;
+                                cap -= ninsn;
+                                o = q;
+                                dirty = false;
+                                continue;
+                            }
+                        }
+                    }
+                    r.rip = tgt;
                     pass = .side;
                     break :sw;
                 }
