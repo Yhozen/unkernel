@@ -46,6 +46,8 @@ export interface WorkerBootSpec {
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
 	jit?: boolean;
+	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
+	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	consoleSize?: { cols: number; rows: number };

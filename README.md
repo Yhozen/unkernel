@@ -1019,6 +1019,12 @@ without one: each is a tmpfs capped at half the guest's memory, and they
 share it. For more scratch space, raise `memoryMiB`, or attach a data disk
 and write outside `/tmp`.
 
+Guest address-space layout randomisation (ASLR) is off by default: the
+bundled initramfs sets `kernel.randomize_va_space` to 0, so a program gets
+the same addresses in every run, which kwemu runs faster (it reuses code
+compiled by earlier processes) and more evenly.
+`aslr: true` (the CLI's `--aslr`) turns it on.
+
 The SDK has some limits, on top of the kernel's [known
 limits](#-known-limits). There is no guest agent beyond terminal sessions, so
 you drive the guest through a terminal or its console, or over vsock with your

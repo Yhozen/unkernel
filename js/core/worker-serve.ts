@@ -453,6 +453,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				memoryFallbackMiB: spec.memoryFallbackMiB,
 				memory64: spec.memory64,
 				jit: spec.jit,
+				aslr: spec.aslr,
 				cpus: spec.cpus,
 				consoleRing: spec.console,
 				flushOutput: flush,

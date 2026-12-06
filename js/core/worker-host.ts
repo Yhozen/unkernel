@@ -1248,17 +1248,23 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
 	let tailscale: TailscaleClient | undefined;
+	const inputAbort = opts.initrd == null ? undefined : new AbortController();
+	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
 	try {
-		let kernel: WorkerSource | WebAssembly.Module, kernelTransfer: ArrayBuffer[] = [], compileMs: number | undefined;
-		if (compileHere) {
+		const prepareKernel = async (): Promise<[WorkerSource | WebAssembly.Module, ArrayBuffer[], number?]> => {
+			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
 			const t0 = performance.now();
 			progress({ stage: "compile" });
-			kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal, smp: (opts.cpus ?? 1) > 1 });
-			compileMs = performance.now() - t0;
-			progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(kernel) });
-		} else [kernel, kernelTransfer] = await toWorkerSource(src, platform, "kernel", progress, signal);
-		const [initrd, initrdTransfer] = opts.initrd == null ? [opts.initrd, []]
-			: await toWorkerSource(opts.initrd, platform, "initrd", progress, signal);
+			const kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal: inputSignal, smp: (opts.cpus ?? 1) > 1 });
+			const ms = performance.now() - t0;
+			if (!inputSignal?.aborted) progress({ stage: "compiled", ms, memory64: moduleIsMemory64(kernel) });
+			return [kernel, [], ms];
+		};
+		const [[kernel, kernelTransfer, compileMs], [initrd, initrdTransfer]] = await Promise.all([
+			prepareKernel(),
+			opts.initrd == null ? [opts.initrd, []] as const
+				: toWorkerSource(opts.initrd, platform, "initrd", progress, inputSignal),
+		]);
 		if (initrd instanceof WebAssembly.Module) throw new BootError("download", "initrd: a WebAssembly.Module is not an initramfs");
 		if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
 		const [disks, diskTransfer] = toWorkerDisks((opts.disks ?? []) as DiskSpec[], platform);
@@ -1281,6 +1287,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,
+			aslr: opts.aslr,
 			cpus: opts.cpus,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,
@@ -1303,6 +1310,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		};
 		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer];
 	} catch (e) {
+		inputAbort?.abort(e);
 		void tailscale?.close();
 		vm.abandon((e as Error)?.message ?? String(e));
 		throw e;

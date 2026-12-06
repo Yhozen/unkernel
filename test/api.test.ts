@@ -50,6 +50,11 @@ const compileTestKernel = () => sdk.loadKernelModule(readFileSync(kernelFile), {
 
 /** The shell prompts: the base shell's (guest/base/initramfs/etc/profile), Alpine's (guest/distro/alpine/rootfs). */
 const PROMPT = /base\x1b\[0m \S* # |⇒/;
+/**
+ * A shell command that prints nproc once the guest has `n` CPUs online (at most 10 s): an SMP kernel
+ * brings its other CPUs up after boot, so a console shell right at its prompt may still see fewer.
+ */
+const nprocAt = (n: number) => `i=0; while [ $(nproc) -lt ${n} ] && [ $i -lt 1000 ]; do usleep 10000; i=$((i+1)); done; nproc`;
 const CONCURRENCY = Number(process.env.UNKERNEL_TEST_CONCURRENCY) || availableParallelism();
 
 /** Does the kernel under test have kwvsock (net/vmw_vsock/kwvsock.c) and kwshm (drivers/misc/kwshm.c)? */
@@ -188,12 +193,12 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			await waitFor(PROMPT);
 			assert.match(s.text, /Linux version/, "the stream starts at the first byte");
 			const at = s.text.length;
-			vm.write("uname -m; nproc; ls /sys/class/net | cat\n");
-			await waitFor(new RegExp(`aarch64[\\s\\S]*(?:${PROMPT.source})`), at);
-			const out = s.text.slice(at);
 			// stats().cpus: the CPUs the kernel got, which the guest sees (UNKERNEL_TEST_CPUS on an SMP kernel).
 			const cpus = vm.stats().cpus;
 			assert.equal(cpus, testCpus ?? 1);
+			vm.write(`uname -m; ${nprocAt(cpus)}; ls /sys/class/net | cat\n`);
+			await waitFor(new RegExp(`aarch64[\\s\\S]*(?:${PROMPT.source})`), at);
+			const out = s.text.slice(at);
 			assert.match(out, new RegExp(`aarch64\\r?\\n${cpus}\\r?\\n`), "the guest's nproc is stats().cpus");
 			assert.match(out, /\blo\b/);
 			assert.doesNotMatch(out, /\beth0\b/, "no network device unless one is passed");
@@ -382,6 +387,57 @@ console.log(stdout.trim());
 				(e: Error) => e.name === "BootError" && (e as InstanceType<typeof sdk.BootError>).stage === "download" && /nonexistent/.test(e.message)),
 		]);
 		assert.equal(bytes.byteLength, readFileSync(file).byteLength, "the caller's bytes are not detached");
+	});
+
+	test("worker mode: an initrd Response starts reading before the kernel is compiled", async (t) => {
+		const stages: string[] = [];
+		const vm = await boot(t, {
+			worker: true,
+			kernel: new Uint8Array(kernelBytes),
+			initrd: new Response(new Uint8Array(bundleInitrd)),
+			log: () => {},
+			onProgress: (p) => {
+				if (p.stage === "download" && p.what === "initrd" && !p.loaded) stages.push("initrd");
+				if (p.stage === "compiled") stages.push("compiled");
+			},
+		});
+		assert.deepEqual(stages, ["initrd", "compiled"]);
+		assert.equal((await vm.exec("/bin/busybox", ["echo", "worker-initrd"])).stdout.trim(), "worker-initrd");
+	});
+
+	test("worker mode: an invalid kernel cancels the pending initrd Response", { timeout: 5_000 }, async () => {
+		const cancelled = Promise.withResolvers<void>();
+		const initrd = new Response(new ReadableStream<Uint8Array>({
+			cancel: () => cancelled.resolve(),
+		}));
+		await assert.rejects(createKernel({
+			worker: true, kernel: Uint8Array.of(0), initrd, log: () => {},
+		}), (e: unknown) => e instanceof sdk.BootError && e.stage === "compile");
+		await cancelled.promise;
+	});
+
+	test("worker mode: aborting preparation cancels both input Responses", { timeout: 5_000 }, async () => {
+		const controller = new AbortController();
+		const pending = () => {
+			const cancelled = Promise.withResolvers<void>();
+			const response = new Response(new ReadableStream<Uint8Array>({
+				cancel: () => cancelled.resolve(),
+			}));
+			return { response, cancelled: cancelled.promise };
+		};
+		const kernel = pending(), initrd = pending();
+		await assert.rejects(createKernel({
+			worker: true, kernel: kernel.response, initrd: initrd.response, log: () => {}, signal: controller.signal,
+			onProgress: (p) => {
+				if (p.stage === "download" && p.what === "initrd") controller.abort();
+			},
+		}), (e: unknown) => e instanceof sdk.BootError && e.stage === "download" && e.message === "aborted");
+		await Promise.all([kernel.cancelled, initrd.cancelled]);
+	});
+
+	test("loadKernelModule() with an aborted signal does not compile kernel bytes", async () => {
+		await assert.rejects(sdk.loadKernelModule(new Uint8Array(kernelBytes), { signal: AbortSignal.abort(), smp: true }),
+			(e: unknown) => e instanceof sdk.BootError && e.stage === "download" && e.message === "aborted");
 	});
 
 	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", async (t) => {
@@ -1016,10 +1072,10 @@ console.log(stdout.trim());
 		const logs: string[] = [];
 		const host = new sdk.JitHost({ memory: () => memory, memory64: () => false, log: (m) => logs.push(m), retainedNudge: 2, retainedLimit: 4 });
 		host.attach({ __indirect_function_table: table });
-		// available, 32-bit memory, env.table, SIMD, fused multiply-adds, tail calls, module format v2 (KW_JIT_V2=1), chaining (KW_JIT_CHAIN=0: off)
+		// available, 32-bit memory, env.table, SIMD, fused multiply-adds, tail calls, module format v2 (KW_JIT_V2=1), chaining (KW_JIT_CHAIN=0: off), wide multiply
 		const simd = sdk.jitSimd(), tail = sdk.jitTail();
 		assert.equal(host.caps(), 3 | 16 | (simd ? 32 : 0) | (simd && sdk.jitFma() ? 64 : 0) | (tail ? 128 : 0) |
-			(process.env.KW_JIT_V2 === "1" ? 256 : 0) | (tail && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0));
+			(process.env.KW_JIT_V2 === "1" ? 256 : 0) | (tail && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0) | (sdk.jitWideMul() ? 1024 : 0));
 		// Finalizers never run inside one synchronous loop, so nothing is collected here.
 		const results: number[] = [];
 		for (let i = 0; i < 6; i++) {
@@ -3461,7 +3517,7 @@ console.log(stdout.trim());
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
 		const sh = shell(vm, a);
-		assert.equal((await sh("nproc")).trim(), String(sdk.MAX_CPUS));
+		assert.equal((await sh(nprocAt(sdk.MAX_CPUS), 30000)).trim(), String(sdk.MAX_CPUS));
 		if (worker) return;
 		const snap = await vm.snapshot({ stop: true });
 		assert.equal(snap.cpus, sdk.MAX_CPUS, "the snapshot records the CPUs the guest had");

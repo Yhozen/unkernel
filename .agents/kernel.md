@@ -428,6 +428,15 @@ MTE, PAC, BTI, GCS or POE.
   1 << 48), so large reservations such as .NET's 256 GiB GC regions range
   and Ladybird's 4 TiB GC cage fit. kwemu has no top-byte-ignore, so tagged pointers fault (SIGSEGV),
   and there is no tagged address ABI (`PR_SET_TAGGED_ADDR_CTRL`).
+  Randomisation is Linux's default (`randomize_va_space` 2); the base's
+  `/init` turns it off unless `kw.aslr=1` (kernel/guest.md). Without it
+  `arch_setup_new_exec()` (process.c) lowers the top-down `mmap_base`
+  until it is an odd multiple of 32 MiB below the stack top (160 MiB for
+  a stack limit under 127 MiB, against Linux's 128 MiB), half the span
+  of kwemu's direct-mapped data TLB (kwemu.md, Memory fast path), so the
+  top 32 MiB of the stack and of the mmap area never share an entry; its
+  `KW_DTLB_SPAN` must follow kwemu's `dtlb_n`. With randomisation, and in
+  the bottom-up layout (an unlimited stack limit), Linux's choice stands.
 - New code: user space makes it visible with DC CVAU and IC IVAU (CTR_EL0
   has IDC = DIC = 0); there is no cache-flush syscall. IC IVAU on one CPU
   is seen by every CPU (smp.md, MM).
