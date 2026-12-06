@@ -64,6 +64,13 @@ pub const BitKind = enum(u8) {
     blsi = 9,
     blsmsk = 10,
     blsr = 11,
+    /// BSF/BSR: a zero source sets ZF and keeps the destination (zero-extended at 32 bits).
+    bsf = 12,
+    bsr = 13,
+    /// BZHI: e is vvvv << 4 | rm, as for andn.
+    bzhi = 14,
+    /// BT between registers: e is the bit-index register << 4 | rm; only CF changes.
+    bt = 15,
 };
 
 pub const VecKind = enum(u8) {
@@ -755,10 +762,26 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.tzcnt), .off = off },
                     .ends = false,
                 };
+            } else if (!insn.p_f3 and insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                return .{
+                    .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.bsf), .off = off },
+                    .ends = false,
+                };
             },
             0xbd => if (insn.p_f3 and insn.isReg() and (insn.op_size == 32 or insn.op_size == 64) and hasFeat(isa, .lzcnt)) {
                 return .{
                     .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.lzcnt), .off = off },
+                    .ends = false,
+                };
+            } else if (!insn.p_f3 and insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                return .{
+                    .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.bsr), .off = off },
+                    .ends = false,
+                };
+            },
+            0xa3 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                return .{
+                    .op = .{ .h = .bit_r, .d = insn.rmField(), .e = (@as(u8, insn.regField()) << 4) | insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.bt), .off = off },
                     .ends = false,
                 };
             },
@@ -975,6 +998,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     if (bk) |k| {
                         return .{ .op = .{ .h = .bit_r, .d = insn.vex_vvvv, .e = insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(k), .off = off }, .ends = false };
                     }
+                },
+                0xf5 => if (insn.vex_pp == 0 and hasFeat(isa, .bmi2)) {
+                    return .{ .op = .{ .h = .bit_r, .d = insn.regField(), .e = (@as(u8, insn.vex_vvvv) << 4) | insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(BitKind.bzhi), .off = off }, .ends = false };
                 },
                 0xf7 => if (insn.vex_pp >= 1 and insn.vex_pp <= 3 and hasFeat(isa, .bmi2)) {
                     const bk: BitKind = switch (insn.vex_pp) {

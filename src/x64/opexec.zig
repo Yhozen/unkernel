@@ -438,6 +438,31 @@ inline fn execBit(r: *Regs, op: Op) void {
             const res = if (size == 64) std.math.rotr(u64, v, cnt) else std.math.rotr(u32, @truncate(v), @as(u5, @intCast(cnt)));
             writeGprSized(r, op.d, size, res);
         },
+        .bsf, .bsr => {
+            const v = r.gpr[op.e] & m;
+            if (v == 0) {
+                r.rflags |= c.ZF;
+                if (size == 32) r.gpr[op.d] &= 0xffff_ffff;
+            } else {
+                r.rflags &= ~c.ZF;
+                r.gpr[op.d] = if (bk == .bsf) @ctz(v) else 63 - @as(u64, @clz(v));
+            }
+        },
+        .bzhi => {
+            const idx: u8 = @truncate(r.gpr[s1_reg]);
+            const v = r.gpr[s2_reg] & m;
+            const res = if (idx >= size) v else v & ((@as(u64, 1) << @intCast(idx)) - 1);
+            writeGprSized(r, op.d, size, res);
+            var f = r.rflags & ~(c.CF | c.OF | c.ZF | c.SF);
+            if (idx >= size) f |= c.CF;
+            if (res == 0) f |= c.ZF;
+            if ((res & sb) != 0) f |= c.SF;
+            r.rflags = f;
+        },
+        .bt => {
+            const bit: u6 = @intCast(r.gpr[s1_reg] & (size - 1));
+            r.rflags = (r.rflags & ~c.CF) | ((r.gpr[s2_reg] >> bit) & 1);
+        },
         .blsi, .blsmsk, .blsr => {
             const v = r.gpr[op.e] & m;
             const res = switch (bk) {

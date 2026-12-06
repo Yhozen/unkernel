@@ -235,6 +235,53 @@ static void wider_audit(void){
     printf("integer-wide: total=%llu shifts=%llu\n",(unsigned long long)wide_count,(unsigned long long)shift_count);
 }
 
+// Bit scans, BT and BZHI between registers, with the flags they define
+// (BSF/BSR: ZF; BT: CF; BZHI: CF, ZF, SF, OF). A 32-bit scan of zero
+// leaves its destination undefined above bit 31: only the low half counts.
+#define BITOP(name,insn,mod,mask) \
+static struct result name(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return (struct result){a,flags & mask}; \
+}
+#define BITOP3(name,insn,mod,mask) \
+static struct result name(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "0,%" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return (struct result){a,flags & mask}; \
+}
+BITOP(bsfl,"bsfl","k",0x40) BITOP(bsrl,"bsrl","k",0x40) BITOP(btl,"btl","k",0x1) BITOP3(bzhil,"bzhil","k",0x8c1)
+#ifdef __x86_64__
+BITOP(bsfq,"bsfq","q",0x40) BITOP(bsrq,"bsrq","q",0x40) BITOP(btq,"btq","q",0x1) BITOP3(bzhiq,"bzhiq","q",0x8c1)
+#endif
+static const struct {const char *name;wide_op fn;unsigned bits;} bit_cases[]={
+    {"bsfl",bsfl,32},{"bsrl",bsrl,32},{"btl",btl,32},{"bzhil",bzhil,32},
+#ifdef __x86_64__
+    {"bsfq",bsfq,64},{"bsrq",bsrq,64},{"btq",btq,64},{"bzhiq",bzhiq,64},
+#endif
+};
+static void bit_audit(void){
+    const uint64_t values[]={0,1,2,3,31,32,33,63,64,65,0x7f,0x80,0xff,0x100,0x8000,0x10000,
+        0x7fffffff,0x80000000,0xffffffff,UINT64_C(0x100000000),UINT64_C(0x8000000000000000),UINT64_MAX,UINT64_C(0x5555555555555555)};
+    const unsigned n=sizeof(values)/sizeof(values[0]);
+    uint64_t total=0;
+    for(unsigned i=0;i<sizeof(bit_cases)/sizeof(bit_cases[0]);i++){
+        uint64_t hash=UINT64_C(0xcbf29ce484222325),random=UINT64_C(0x2718281828459045);
+        for(unsigned j=0;j<2048;j++)for(unsigned f=0;f<2;f++){
+            uint64_t a,b;
+            if(j<n*n){a=values[j/n];b=values[j%n];}
+            else{random=random*UINT64_C(6364136223846793005)+1;a=random;random=random*UINT64_C(6364136223846793005)+1;b=random>>(random & 63);}
+            struct result r=bit_cases[i].fn((uintptr_t)a,(uintptr_t)b,f?0xad7:0x202);
+            if(bit_cases[i].bits==32)r.value&=0xffffffff;
+            hash=mix(mix(hash,r.value),r.flags);total++;
+        }
+        printf("integer-bit: %s cases=4096 digest=%016llx\n",bit_cases[i].name,(unsigned long long)hash);
+    }
+    printf("integer-bit: total=%llu\n",(unsigned long long)total);
+}
+
 int main(void){
     for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
         uint64_t hash=UINT64_C(0xcbf29ce484222325);
@@ -247,5 +294,6 @@ int main(void){
     printf("integer-byte: total=%llu\n",(unsigned long long)count);
     wider_audit();
     move_audit();
+    bit_audit();
     return 0;
 }
