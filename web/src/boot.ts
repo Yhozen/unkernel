@@ -25,12 +25,14 @@
 // With the Tailscale option (?tailscale=1) the network is a spec with the
 // node (tailscale.ts) in both modes; a node that cannot start leaves the boot
 // with the Wisp network only.
+import { startTursoWorker, type TursoWorker } from "./turso/client.ts";
+import { startSyncWorker } from "./sync/client.ts";
+import { canResume } from "./machine/spec.ts";
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
-import { autoHide } from "./autohide.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, glBlocker, vkAdapterBlocker, vkBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -42,8 +44,9 @@ import { openCommand } from "./open.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
+import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
-import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
+import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, useTursoSessions, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
@@ -186,6 +189,9 @@ export function start(): void {
 	// Inline it is kept in IndexedDB (attachDataDisk()); in worker mode the
 	// worker builds it from a spec, in OPFS by default (cfg.datastore, dataSpec()).
 	let data: DataAttach | null = null;
+	/** ?machine= (R2's key prefix), and with ?datastore=sync the machine's own disk (kwdisk/kwm-<machine>-v1) and lock. */
+	const machineId = /^[A-Za-z0-9_-]{1,64}$/.test(new URLSearchParams(location.search).get("machine") ?? "") ? new URLSearchParams(location.search).get("machine")! : "default";
+	const lockName = cfg.datastore === "sync" ? `kwm-${machineId}` : undefined;
 	/** The data disk's lock, taken before anything touches the disk (claimDisk()); null: none taken (?data=0, no IndexedDB). */
 	let diskLock: DiskLock | null = null;
 	/** Another tab has the data disk and this one runs without it (claimDisk(): Start without the disk). */
@@ -203,7 +209,7 @@ export function start(): void {
 	 */
 	async function claimDisk(): Promise<void> {
 		if (!cfg.data || (typeof indexedDB === "undefined" && cfg.datastore === "idb")) return;
-		diskLock = await acquireDiskLock();
+		diskLock = await acquireDiskLock(lockName);
 		if (diskLock.held) return;
 		ui.hostLog(`[host] data disk: open in another tab (${diskLock.how})`);
 		unquiet();
@@ -211,8 +217,8 @@ export function start(): void {
 		/** The lock, once the other tab let go of it (never while `signal` is aborted: it is let go again). */
 		const taken = async (signal: AbortSignal): Promise<DiskLock> => {
 			for (;;) {
-				await diskLockFreed(signal);
-				const l = await acquireDiskLock();
+				await diskLockFreed(signal, lockName);
+				const l = await acquireDiskLock(lockName);
 				if (signal.aborted) { l.release?.(); return new Promise<DiskLock>(() => {}); }
 				if (l.held) return l;
 			}
@@ -250,7 +256,7 @@ export function start(): void {
 			const t = await Promise.race([retried, taken(watch.signal)]);
 			watch.abort();
 			if (t !== "retry") { ui.otherTab(null); return gotIt(t); }
-			const l = await acquireDiskLock();
+			const l = await acquireDiskLock(lockName);
 			if (l.held) {
 				diskLock = l;
 				ui.otherTab(null);
@@ -262,7 +268,7 @@ export function start(): void {
 	}
 	/** Worker mode on OPFS: the background removal of the fenced IndexedDB copy's blocks, while it runs. */
 	let oldRemoval: Promise<void> | null = null;
-	const storeName = (b: DataDiskBackend) => (b === "opfs" ? "OPFS" : "IndexedDB");
+	const storeName = (b: DataDiskBackend | "sync") => (b === "opfs" || b === "sync" ? "OPFS" : b === "turso" ? "Turso" : "IndexedDB");
 	let saveErrorShown = -Infinity, storageFailed = false;
 	/** The last failed save, as Settings' status line says it (dataStatus()). */
 	let saveFailure = "";
@@ -291,18 +297,150 @@ export function start(): void {
 	/** Worker mode: the worker's latest snapshot of the data disk (spec 0), if it was built. */
 	const workerData = (): DiskState | undefined => (vm instanceof WorkerKernel ? vm.disks.find((d) => d.index === 0 && d.kind === "data") : undefined);
 	/** Where a disk is kept, as the status line says it: "IndexedDB kwdisk:kwdata-v1" or "OPFS kwdisk/kwdata-v1". */
-	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : `IndexedDB ${store ?? ""}`);
+	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : backend === "turso" ? `a SQLite file in OPFS (${turso?.remote ? `synced to ${turso.label}` : "local only"})` : `IndexedDB ${store ?? ""}`);
+	/** The Turso worker (?datastore=turso, src/turso/): the data disk's database and its sync. */
+	let turso: (TursoWorker & { remote: string | null; cloud: "turso" | "r2" | "none"; label: string | null; machine: string }) | null = null;
+	const tursoState: Record<string, any> = {};
+	const ago = (t: number) => { const s = Math.round((Date.now() - t) / 1000); return s < 2 ? "just now" : s < 120 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
+	const tursoLine = () => {
+		if (tursoState.moved) return `This machine moved to ${tursoState.moved}. Reload to bring it back here`;
+		if (tursoState.leaseLost) return `This machine is running on another device now: changes here are not saved to ${turso?.label}. Reload to continue from there`;
+		if (tursoState.error) return `${turso?.label ?? "State"}: ${tursoState.error}`;
+		if (!turso?.remote) return "Saved in a SQLite file in this browser (not synced: no cloud on the server)";
+		const q = tursoState.queuedBlocks ? `, ${tursoState.queuedBlocks} blocks to write` : "";
+		const m = turso.cloud === "r2" ? ` (machine ${turso.machine})` : "";
+		return tursoState.lastPush ? `Synced to ${turso.label}${m} ${ago(tursoState.lastPush)}${q}` : `Saved in this browser, syncing to ${turso.label}${m}${q}`;
+	};
+	const tursoDetail = () => `${tursoState.commits ?? 0} commits (${fmtSize(tursoState.committedBytes ?? 0)}), ${tursoState.pushes ?? 0} pushes (the last in ${tursoState.pushMs ?? 0} ms, ${fmtSize(tursoState.pushBytes ?? 0)} sent in all), written and pushed by the state worker, off the desktop's threads`;
+	/** ?datastore=sync: the sync worker's start (pull, claim): the disk's size if the cloud has the machine. */
+	let syncStart: { size: number | null; how: string; name: string; version: string } | null = null;
+	async function startSync(): Promise<string> {
+		const t = startSyncWorker({ machine: machineId, base: `${location.origin}/_r2/v2/${machineId}`, size: cfg.dataSizeGiB * 1073741824, spec: KW.machine?.spec });
+		turso = Object.assign(t, { remote: `${location.origin}/_r2/v2`, cloud: "r2" as const, label: "R2", machine: machineId });
+		(KW as unknown as { turso: unknown }).turso = turso;
+		t.onStatus((m) => {
+			Object.assign(tursoState, m);
+			if (m.type === "error") ui.hostLog(`[host] sync: ${m.error}`);
+			if (m.type === "log") ui.hostLog(`[host] sync: ${m.msg}`);
+			if (m.type === "collected" && m.deleted) ui.hostLog(`[host] sync: cleanup deleted ${m.deleted} objects the machine no longer names`);
+			if (m.type === "conflict") ui.toast(`This browser had changes R2 never got, on an older state: the cloud's state was taken`);
+			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
+			if (m.type === "pushed" || m.type === "error" || m.type === "handoff-kept" || m.type === "released") dataStatus();
+			// The machine stopped here (its disk state is gone with it): the line says where it went.
+			if (m.type === "moved") ui.dataStatus(tursoLine(), { detail: `taken by ${m.to}`, tone: "warn" });
+		});
+		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
+		syncStart = (await t.ready) as typeof syncStart;
+		ui.hostLog(`[host] data disk: sync worker ready (machine ${machineId}: ${syncStart!.how})`);
+		const busy = (syncStart as unknown as { busy: { owner: { name: string }; time: number } | null }).busy;
+		const force = busy ? await moveHere(t, busy) : false;
+		await t.call("begin", { force });
+		// The owner's side: another device asks for this machine.
+		t.onStatus((m) => { if (m.type === "handoff-request") void moveAway(m.want); });
+		return t.channel;
+	}
+	/**
+	 * This device opened a machine another device owns: ask to move it here (the owner parks it, sends it and
+	 * waits; this one downloads it, checks it can run it, and takes it), or take it from its last save when
+	 * the owner does not answer. True: taken without the owner (begin's force).
+	 */
+	async function moveHere(t: TursoWorker, busy: { owner: { name: string }; time: number }): Promise<boolean> {
+		const name = busy.owner.name;
+		unquiet();
+		for (;;) {
+			ui.bootStep(`Open on ${name}`);
+			const move = await ui.ask({
+				title: "open on another device",
+				msg: `This machine is running on ${name}. Move it here? It pauses there and goes on here as it is.`,
+				ok: "Move it here", cancel: "Not now", required: true,
+			});
+			if (!move) {
+				ui.bootStep(`Running on ${name}`);
+				ui.hostLog(`[host] sync: the machine stays on ${name}; reload to move it here`);
+				return new Promise<boolean>(() => {});
+			}
+			ui.bootStep(`Moving from ${name}`);
+			const r = await t.call<{ offered: boolean; why?: string; id?: string; session?: Record<string, unknown> | null; bytes?: number; ms?: number; time?: number }>("request");
+			if (r.offered) {
+				// The dry run: what the SDK will check, before this device takes it (it cannot give it back after).
+				const spec = KW.machine?.spec;
+				const verdict = spec ? canResume(spec, { kernel: __KW_BUILD__.kernel, cpuMax: Math.max(1, navigator.hardwareConcurrency || 1), gl: !glBlocker(), vk: !vkBlocker() }) : { resume: true as const };
+				await t.call("accept", r.id);
+				ui.hostLog(`[host] sync: moved here from ${name} (${fmtSize(r.bytes ?? 0)} in ${fmtS((r.ms ?? 0) / 1000)})${verdict.resume ? "" : `; it boots from its disk: ${verdict.why}`}`);
+				ui.toast(verdict.resume ? `Moved here from ${name}` : `Moved here from ${name}; it starts from its disk (${verdict.why})`);
+				return false;
+			}
+			if (r.why === "released") return false; // suspended there meanwhile: nobody owns it
+			const when = r.time ? new Date(r.time).toLocaleTimeString() : "its last save";
+			const take = await ui.ask({
+				title: "no answer",
+				msg: r.why === "no answer"
+					? `${name} does not answer (closed, asleep or offline). Take the machine as it was saved at ${when}? Anything newer on ${name} is lost.`
+					: `${name} kept the machine.`,
+				ok: r.why === "no answer" ? "Take it" : "Try again", cancel: "Not now", required: true,
+			});
+			if (!take) continue;
+			if (r.why === "no answer") { await t.call("takeover"); return true; }
+		}
+	}
+	/** Another device asks for this machine: park it, send it, and stop if it took it (else it goes on here). */
+	async function moveAway(want: { id: string; device: string; name: string }) {
+		if (!vm || ended() || !running || suspending) return;
+		ui.toast(`Moving this machine to ${want.name}…`);
+		try {
+			const r = await KW.suspend!({ handoff: { id: want.id, to: want.device, name: want.name } });
+			if (r.moved) { ui.setMoved(want.name); ui.toast(`This machine moved to ${want.name}`); }
+			else ui.toast(`${want.name} did not take it: it goes on here`);
+		} catch (e) {
+			ui.hostLog(`[host] sync: moving to ${want.name} failed: ${(e as Error)?.message ?? e}`);
+		}
+	}
+	async function startTurso(): Promise<string> {
+		if (cfg.datastore === "sync") return startSync();
+		// which clouds the server offers (/_cloud/.config), and the one this load uses: ?cloud=turso|r2|none, else R2, else Turso
+		const probe = await fetch("/_cloud/.config").then((r) => (r.ok ? r.json() : null)).catch(() => null) as { turso?: { host: string } | null; r2?: boolean } | null;
+		const q = new URLSearchParams(location.search), want = q.get("cloud");
+		const machine = /^[A-Za-z0-9_-]{1,64}$/.test(q.get("machine") ?? "") ? q.get("machine")! : "default";
+		const has = { r2: !!probe?.r2, turso: !!probe?.turso, none: true } as const;
+		const cloud: "turso" | "r2" | "none" = want === "turso" || want === "r2" || want === "none" ? (has[want] ? want : "none") : has.r2 ? "r2" : has.turso ? "turso" : "none";
+		if (want && want !== cloud) ui.toast(`No ${want} on this server: the state stays in this browser`);
+		const remote = cloud === "r2" ? `${location.origin}/_r2` : cloud === "turso" ? `${location.origin}/_turso` : null;
+		const label = cloud === "r2" ? "R2" : cloud === "turso" ? "Turso Cloud" : null;
+		const t = startTursoWorker({ cloud, remote, machine });
+		turso = Object.assign(t, { remote, cloud, label, machine });
+		(KW as unknown as { turso: unknown }).turso = turso;
+		t.onStatus((m) => {
+			Object.assign(tursoState, m);
+			if (m.type === "error") ui.hostLog(`[host] ${cloud}: ${m.error}`);
+			if (m.type === "conflict") ui.toast(`This browser had ${m.dropped} changed blocks ${label} never got, on an older state: the cloud's state was taken`);
+			if (m.type === "lease-lost") { ui.toast(`This machine is running on another device now. Changes here are not saved; reload to continue from there.`); dataStatus(); }
+			if (m.type === "pushed" || m.type === "error" || m.type === "committed") dataStatus();
+		});
+		setInterval(() => { if (tursoState.lastPush) dataStatus(); }, 5000);
+		const r = await t.ready;
+		ui.hostLog(`[host] data disk: state worker ready in ${r.ms} ms (${cloud === "r2" ? `synced to R2, machine ${machine}` : cloud === "turso" ? `a replica of Turso Cloud ${probe!.turso!.host}` : "local only: no cloud"})`);
+		return t.channel;
+	}
+	/** Started once, by whoever needs it first: the suspended session's check (sessionInfo) or the data disk's spec. */
+	let tursoStart: Promise<string> | null = null;
+	const ensureTurso = () => (tursoStart ??= startTurso());
+	useTursoSessions(cfg.datastore === "turso" || cfg.datastore === "sync" ? async () => { await ensureTurso(); return turso!; } : null);
 	/**
 	 * Settings' status line of the data disk: where it is kept (the store, the
 	 * size and what it holds in its details, the title), why it is not saved, or
 	 * that saving failed; the numbers are the quota line's (StorageQuota.tsx).
 	 */
 	function dataStatus() {
+		// A synced machine that went to another device: that, whatever is left of it here.
+		if (cfg.datastore === "sync" && (tursoState.moved || tursoState.leaseLost)) { ui.dataStatus(tursoLine(), { tone: "warn" }); return; }
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
 		const show = (persistent: boolean, backend: string | undefined, detail: string, notice: string | undefined) => {
-			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(backend === "opfs" ? "opfs" : "idb")} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
-			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(backend === "opfs" ? "opfs" : "idb")})`, { detail });
+			const b: DataDiskBackend = backend === "opfs" || backend === "turso" ? backend : "idb";
+			if (persistent && cfg.datastore === "sync" && !saveFailure) { ui.dataStatus(tursoLine(), { detail: `${detail}; ${tursoDetail()}`, tone: tursoState.error ? "warn" : undefined }); return; }
+			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(b)} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
+			else if (persistent && b === "turso") ui.dataStatus(tursoLine(), { detail: `${detail}; ${tursoDetail()}`, tone: tursoState.error ? "warn" : undefined });
+			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(b)})`, { detail });
 			else ui.dataStatus(`In memory only: ${notice ?? "not saved"}.`, { tone: "warn" });
 		};
 		if (w) {
@@ -486,6 +624,7 @@ export function start(): void {
 	 * the worker opens the store and builds it.
 	 */
 	async function dataSpec(size: number | undefined): Promise<DiskSpec[]> {
+		if (cfg.datastore === "sync") return syncSpec(size);
 		let backend: DataDiskBackend = cfg.datastore;
 		if (cfg.datastoreWhy) ui.hostLog(`[host] data disk: IndexedDB, not OPFS: ${cfg.datastoreWhy}`);
 		if (!cfg.data) data = { disk: null, lock: null, backend, reason: "off (?data=0)" };
@@ -494,7 +633,7 @@ export function start(): void {
 		else {
 			const lock = diskLock ?? await acquireDiskLock();
 			let why: string | null = null;
-			if (backend === "opfs" && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
+			if ((backend === "opfs" || backend === "turso") && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
 			else if (backend === "opfs") why = await migrationCheck();
 			if (why) {
 				backend = "idb";
@@ -503,6 +642,13 @@ export function start(): void {
 			}
 			if (backend === "idb" && typeof indexedDB === "undefined") {
 				data = { disk: null, lock, backend, reason: "no IndexedDB in this browser" };
+			} else if (backend === "turso") {
+				// the Turso worker first: it pulls what Turso Cloud has (another device's disk) before the kernel reads a block
+				let channel: string | null = null;
+				try { channel = await ensureTurso(); } catch (e) { warn(`Data disk: the Turso worker did not start: ${(e as Error).message}`); ui.toast(`Turso did not start: ${(e as Error).message}`); }
+				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
+				if (channel) return [{ kind: "data", template: "bundled", mode: "persistent", backend, channel, size, optional: true }];
+				data.reason = "the Turso worker did not start";
 			} else {
 				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
 				return [{ kind: "data", template: "bundled", mode: "persistent", backend, size, optional: true }];
@@ -511,6 +657,22 @@ export function start(): void {
 		KW.dataDisk = null;
 		showData(null, 0);
 		return [];
+	}
+	/**
+	 * ?datastore=sync: the machine's OPFS disk, tracked, after the sync worker made it the cloud's
+	 * (its size then is the cloud's, whatever this browser's quota says).
+	 */
+	async function syncSpec(size: number | undefined): Promise<DiskSpec[]> {
+		const lock = diskLock ?? await acquireDiskLock(lockName);
+		const fail = (reason: string) => { data = { disk: null, lock, backend: "opfs", reason }; KW.dataDisk = null; showData(null, 0); return []; };
+		if (!cfg.data) return fail("off (?data=0)");
+		if (otherTab) return fail(OTHER_TAB);
+		if (!(await opfsAvailable())) return fail("the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)");
+		let channel: string;
+		try { channel = await ensureTurso(); }
+		catch (e) { warn(`Data disk: the sync worker did not start: ${(e as Error).message}`); ui.toast(`Sync did not start: ${(e as Error).message}`); return fail("the sync worker did not start"); }
+		data = { disk: null, lock, backend: "opfs", from: "bundled in the kernel", spec: true };
+		return [{ kind: "data", template: "bundled", mode: "persistent", backend: "opfs", name: syncStart!.name, version: syncStart!.version, size: syncStart!.size ?? size, track: { channel }, optional: true }];
 	}
 	/** Worker mode, once booted: what the worker built (or why not), shown like an inline attach. */
 	function workerDataAttached(w: WorkerKernel, ms: number) {
@@ -581,10 +743,41 @@ export function start(): void {
 		u.searchParams.delete("reset");
 		location.replace(u);
 	}
+	// ?datastore=sync: the machine's history, a checkpoint now, and going back to one (src/sync/; the panel is
+	// cloud-ui/history.ts in Settings' Storage section). A rollback reloads the page: the next start rebuilds the
+	// disk from the checkpoint and offers its session, if it has one.
+	if (cfg.datastore === "sync") {
+		const w = async () => { await ensureTurso(); return turso!; };
+		const changed = new Set<() => void>();
+		void w().then((t) => t.onStatus((m) => { if (m.type === "pushed" || m.type === "rolled-back" || m.type === "ready" || m.type === "forked") for (const f of changed) f(); }), () => {});
+		KW.cloud = {
+			history: async () => (await w()).call("history"),
+			checkpoint: async (label) => (await w()).call("checkpoint", label),
+			rollback: async (seq, { confirm = true } = {}) => {
+				if (confirm && !(await ui.ask({
+					title: "restore",
+					msg: `Go back to checkpoint #${seq}? The machine stops and boots as it was then. What it has now is saved as a checkpoint first, so you can come back to it.`,
+					ok: "Restore", danger: true,
+				}))) return false;
+				ui.setState("running", "Restoring", "saving");
+				const r = await (await w()).call<{ seq: number }>("rollback", seq);
+				ui.hostLog(`[host] sync: restored checkpoint #${seq} (head ${r.seq}); reloading`);
+				reloadPage();
+				return true;
+			},
+			fork: async (seq) => {
+				const r = await (await w()).call<{ machine: string; from: number; session: boolean }>("fork", seq);
+				ui.hostLog(`[host] sync: forked checkpoint #${seq} into ${r.machine}${r.session ? ", with its running state" : ""} (copy on write)`);
+				return r;
+			},
+			onChange: (fn) => { changed.add(fn); return () => { changed.delete(fn); }; },
+		};
+	}
 	/** Where import and reset act: the store this load keeps the data disk in. */
-	const dataBackend = (): DataDiskBackend => data?.backend ?? cfg.datastore;
+	const dataBackend = (): DataDiskBackend => data?.backend ?? (cfg.datastore === "sync" ? "opfs" : cfg.datastore);
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
 	KW.importData = async (file) => {
+		if (cfg.datastore === "sync") throw new Error("a synced machine's disk cannot be replaced yet (roll back a checkpoint instead)");
 		const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
 		await takeOverData();
 		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
@@ -597,6 +790,7 @@ export function start(): void {
 	};
 	/** Forget the saved data disk (the next boot starts from the template), then reload. */
 	KW.resetData = async () => {
+		if (cfg.datastore === "sync") throw new Error("a synced machine's disk cannot be reset yet");
 		await takeOverData();
 		if (dataBackend() === "opfs") await resetOpfsDataDisk();
 		else await resetDataDisk();
@@ -684,15 +878,13 @@ export function start(): void {
 	void guestReady.then(showBase, () => {});
 	KW.preview = { open: openPreview, close: closePreview, url: previewUrl };
 	// Paste, the key bar, the touch controls and the shortcuts act on the current window.
-	// The console minimizes itself once the system runs if nobody used it (autohide.ts); these count as use.
-	autoHide.init();
 	KW.term = {
-		focus: () => { autoHide.used(); terminals.focus(); },
-		paste: (t) => { autoHide.used(); terminals.sendCurrent(pasteText(terminals.currentTerm(), t)); }, // the key bar's Paste
-		send: (d) => { autoHide.used(); terminals.sendCurrent(d); },
+		focus: () => terminals.focus(),
+		paste: (t) => terminals.sendCurrent(pasteText(terminals.currentTerm(), t)), // the key bar's Paste
+		send: (d) => terminals.sendCurrent(d),
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
-		notice: (m) => { autoHide.needed(); write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`); }, // the console's (shown again if it hid itself)
+		notice: (m) => write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`), // the console's
 	};
 	KW.screenText = () => termText(term);
 
@@ -791,7 +983,6 @@ export function start(): void {
 		ui.stage("userspace", "done", why);
 		ui.setState("running");
 		ui.bootDone(); // the boot indicator fades out as what is below is written, in this same task
-		if (!resumed) autoHide.arm(); // a resumed session's windows stay as they were
 		if (phase === "boot" && !cfg.verbose) {
 			phase = "user";
 			setLive(null); // "Starting Linux", replaced by its result
@@ -819,7 +1010,6 @@ export function start(): void {
 	/** Text the terminal shows once user space runs (kept for the redraw until then). */
 	function show(t: string) {
 		screenTail.push(t);
-		autoHide.output();
 		if (phase === "user") write(t);
 		else if (!cfg.verbose && (replay += t).length > 65536) replay = replay.slice(-49152);
 	}
@@ -838,7 +1028,6 @@ export function start(): void {
 			const reason = plain(rs[1]!);
 			ui.hostLog(`[host] the base started its base shell: ${reason}`);
 			ui.baseShell(reason);
-			autoHide.needed();
 		}
 		const m = safeSeen ? null : /kw-overlay: SAFE MODE: ([^\r\n]*)\r?\n/.exec(userTail);
 		if (!m) return;
@@ -846,7 +1035,6 @@ export function start(): void {
 		const reason = plain(m[1]!);
 		ui.hostLog(`[host] the guest booted in safe mode: ${reason}`);
 		ui.safeMode(reason);
-		autoHide.needed();
 	}
 	/** A whole line during the boot phase, above the transient line. */
 	const bootLine = (s: string) => { if (quietResume) held += s; else write(live ? `\r\x1b[K${s}${live}` : s); };
@@ -1106,7 +1294,7 @@ export function start(): void {
 	 * browser kills meanwhile resumes it on its next load. Asked for while
 	 * held, Suspend turns the hold into the stop.
 	 */
-	KW.suspend = async ({ hold = false } = {}) => {
+	KW.suspend = async ({ hold = false, handoff }: { hold?: boolean; handoff?: { id: string; to: string; name: string } } = {}) => {
 		if (holdState) {
 			const h = holdState;
 			await stopHeld();
@@ -1125,6 +1313,11 @@ export function start(): void {
 		let tSnap = 0, tStored = 0, bytes = 0, saved = 0, wrote = false;
 		let nowHeld!: () => void;
 		const holding = new Promise<void>((r) => { nowHeld = r; });
+		// ?datastore=sync: no cut of the disk may run at the snapshot point (it holds the disk); the session's own
+		// cut, once the disks are sealed, runs in saveSession; cuts go on after the commit (the upload, while held).
+		const synced = cfg.datastore === "sync" ? turso : null;
+		let handed: SnapshotHoldDecision | null = null;
+		if (synced) await synced.call("pause");
 		const p = target.snapshot({
 			commitTimeoutMs: SUSPEND_COMMIT_MS,
 			commit: async (snap, signal) => {
@@ -1137,6 +1330,7 @@ export function start(): void {
 				}, signal);
 				wrote = true;
 				tStored = performance.now() - t0;
+				if (synced) void synced.call("resume");
 				// Committed only after the snapshot was given up (the timeout): the machine runs on past it.
 				if (signal.aborted) {
 					await clearSession(saved).catch(() => { strandedSaved = saved; });
@@ -1145,7 +1339,10 @@ export function start(): void {
 				// Stored: a page killed while held resumes it on its next load, quietly.
 				if (hold) setResumeRequest(true);
 			},
-			...(hold ? {
+			// The hand-off: parked while the session goes to the cloud and the other device decides (worker.ts offer()).
+			...(handoff && synced ? {
+				hold: async () => (handed = await synced.call<SnapshotHoldDecision>("offer", handoff.id, handoff.to)),
+			} : hold ? {
 				hold: (_snap: KernelSnapshot, signal: AbortSignal) => new Promise<SnapshotHoldDecision>((decide) => {
 					const h = { saved, since: Date.now(), bytes, decide, lost: false };
 					holdState = h;
@@ -1162,10 +1359,25 @@ export function start(): void {
 				ui.hostLog(`[host] ${autoSuspending ? "suspended in the background" : "paused"}: ${fmtMiB(bytes)} saved in this browser (parked and copied in ${fmtS(tSnap)}, stored in ${fmtS(tStored - tSnap)}); held at its snapshot point ${autoSuspending ? "while the tab is hidden" : "until Continue"}`);
 				return { bytes, ms: performance.now() - t0, held: true };
 			}
+			if (handoff) {
+				if (handed === "continue") {
+					// Not taken: it ran on, so its saved session is not this machine's any more.
+					suspending = null;
+					await clearSession(saved).catch(() => { strandedSaved = saved; });
+					ui.setState("running", "Running");
+					return { bytes, ms: performance.now() - t0, moved: false };
+				}
+				suspendedBytes = bytes;
+				ui.hostLog(`[host] moved to ${handoff.name}: ${fmtMiB(bytes)} sent (parked in ${fmtS(tSnap)}, stopped after ${fmtS(performance.now() - t0)})`);
+				return { bytes, ms: performance.now() - t0, moved: true };
+			}
+			// A plain suspend: its state is in the cloud once pushed; then nobody owns it, so the next device takes it at once.
+			if (synced) void synced.call("release");
 			suspendedBytes = bytes;
 			ui.hostLog(`[host] suspended${autoSuspending ? " in the background" : ""}: ${fmtMiB(bytes)} saved in this browser (parked and copied in ${fmtS(tSnap)}, stored in ${fmtS(tStored - tSnap)}, stopped after ${fmtS(performance.now() - t0)})`);
 			return { bytes, ms: performance.now() - t0 };
 		} catch (e) {
+			if (synced) void synced.call("resume");
 			// Written, but given up after all (the commit's timeout came first): the machine runs on past it, so it is not this machine's.
 			if (wrote && e instanceof SnapshotCommitError) await clearSession(saved).catch(() => { strandedSaved = saved; });
 			if (ended()) throw e;
@@ -1803,6 +2015,7 @@ export function start(): void {
 		// page less the site's other data; a larger disk would fail its writes once the quota is used up. The
 		// saved disk's own bytes (part of the usage) are looked up only when the clamp would apply without them.
 		const dataSize = async () => {
+			if (cfg.datastore === "sync") return cfg.dataSizeGiB * 1073741824; // the cloud's size wins (syncSpec())
 			if (otherTab || (await session.catch(() => null))?.devices?.data) return undefined;
 			const est = await navigator.storage?.estimate?.().catch(() => undefined);
 			let cap = dataSizeCap(est);
@@ -2055,6 +2268,8 @@ export function start(): void {
 		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
+		// The desktop's machine (desktop.has(), machine$): it follows vm.exited, and the next boot's replaces it.
+		desktop.setMachine(vm);
 		// The Tailscale node's status (Settings, Network) and its Environment row, from its events.
 		attachTailscale(vm, cfg);
 		if (cfg.tailscaleParam) {

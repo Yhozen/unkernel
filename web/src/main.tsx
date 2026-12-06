@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Page entry: read the configuration from the URL (config.ts), set up the
 // chrome (ui.ts, and its React components in components/: the desktop
-// replaces index.html's static first paint of it in the same frame), run the
+// replaces index.html's splash), run the
 // feature preflight with the SDK's checkSupport() while the boot module
 // (boot.ts: wterm, the kernel) loads, and start that module only once the
 // preflight passed. A browser without JSPI gets System's Errors with the
@@ -12,10 +12,13 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./components/App.tsx";
 import { readConfig } from "./config.ts";
+import { linux } from "./machine/linux.ts";
+import { cacheSpec, machineSpecFor, specSettings } from "./machine/spec.ts";
 import { initDrop } from "./drop.ts";
 import { KW } from "./kw.ts";
 import { previewEscape } from "./preview.ts";
 import { checkSupport } from "./sdk.ts";
+import { initTheme } from "./themes/index.ts";
 import { browser, createUi } from "./ui.ts";
 
 // A guest page in the preview followed a root-relative link out of
@@ -38,11 +41,23 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 	document.addEventListener("fullscreenchange", fit);
 }
 
-const cfg = (KW.config = readConfig());
+// ?datastore=sync: the machine's spec first (its head on the cloud, or this browser's copy): its settings win.
+const synced = await machineSpecFor(location.search);
+// Another kind of machine has a page of its own (an Android device: android/index.html).
+if (synced?.spec?.kind === "android") {
+	location.replace(`/android/?machine=${encodeURIComponent(synced.machine)}`);
+	await new Promise(() => {});
+}
+const cfg = (KW.config = readConfig(location.search, undefined, synced?.spec ? specSettings(synced.spec) : {}));
+if (synced && cfg.datastore === "sync") {
+	KW.machine = { id: synced.machine, spec: synced.spec ?? linux.specFrom(cfg), created: !synced.spec };
+	cacheSpec(synced.machine, KW.machine.spec);
+}
 const ui = createUi(cfg);
 KW.ui = ui;
-// Rendered at once (it replaces index.html's static desktop, which it draws
-// the same), so boot.ts finds the terminal's element.
+// The desktop theme first (themes/index.ts: a saved one other than the page's own is a chunk to fetch), so the first render is its.
+await initTheme();
+// Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
 flushSync(() => createRoot(document.getElementById("root")!).render(<App />));
 initDrop();
 

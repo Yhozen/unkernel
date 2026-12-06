@@ -33,6 +33,7 @@ import { MountTable, type FsSource, type Mount, type MountOptions, type parseMou
 import type { GlHost } from "./gl.ts";
 import type { VkHost } from "./vk.ts";
 import type { VaHost } from "./va.ts";
+import type { VdecHost } from "./vdec.ts";
 import type { GpuRenderer } from "./gl-gpu.ts";
 import { CameraBridge, FrameClient, RemoteEvdev, SoundBridge, SoundInBridge } from "./worker-devices.ts";
 import { SharedOwner, newSharedControl, sharedMemoryAvailable, type KernelTransport } from "./worker-shared.ts";
@@ -255,6 +256,7 @@ export class WorkerKernel implements KernelHandle {
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
+	#vdec: VdecHost | undefined;
 	#tailscale: TailscaleClient | undefined;
 	#tunnelOut: Uint8Array[] = [];
 	#gpu: GpuRenderer | undefined;
@@ -681,6 +683,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#gl?.shutdown();
 		this.#vk?.shutdown();
 		this.#va?.shutdown();
+		this.#vdec?.shutdown();
 		void this.#tailscale?.close();
 		this.#commands.shutdown();
 		this.#mounts.shutdown();
@@ -965,6 +968,17 @@ export class WorkerKernel implements KernelHandle {
 	/** With the va option: the VA-API decoder's host side (va.ts), on this thread as inline. */
 	get va(): VaHost | undefined {
 		return this.#va;
+	}
+
+	/** @internal createKernel's `vdec`, once the kernel runs: served on this thread, as vsock is. */
+	attachVdec(vdec: VdecHost | undefined): void {
+		this.#vdec = vdec;
+		if (vdec && this.#result) vdec.shutdown();
+	}
+
+	/** With the vdec option: the guest video decoder's host side (vdec.ts), on this thread as inline. */
+	get vdec(): VdecHost | undefined {
+		return this.#vdec;
 	}
 
 	/**
@@ -1293,11 +1307,12 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		vm.abandon((e as Error)?.message ?? String(e));
 		throw e;
 	}
-	if (signal) {
-		const onAbort = () => endpoint.post({ t: "abort" });
-		signal.addEventListener("abort", onAbort, { once: true });
-		void vm.exited.then(() => signal.removeEventListener("abort", onAbort));
-	}
+	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
+	const onAbort = () => endpoint.post({ t: "abort" });
+	if (signal?.aborted) onAbort(); // before "boot": the worker's boot sees it aborted
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const unwatch = () => signal?.removeEventListener("abort", onAbort);
+	void vm.started.then(unwatch, unwatch);
 	try {
 		endpoint.post({ t: "boot", spec }, transfer);
 	} catch (e) {
@@ -1320,5 +1335,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	}
 	if (tailscale) vm.attachTailscale(tailscale, (opts.net as NetSpec).tailscale?.guestAddress !== false);
 	await vm.started;
+	// Aborted after the worker's kernel started but before its "started" arrived here.
+	if (signal?.aborted) {
+		void vm.stop({ code: 130, reason: "aborted" });
+		throw new BootError("boot", "aborted", { cause: signal.reason });
+	}
 	return vm;
 }

@@ -271,23 +271,29 @@ export interface VaGpu {
 	 * not (nothing written). Absent: CPU conversion only.
 	 */
 	video?(resource: number, frame: VideoFrameLike, width: number, height: number): string | null;
+	/** Set by vdec.ts: draws the guest asks for in its GPU command stream (gl-gpu.ts VDEC_DRAW_LEVEL). */
+	videoDraw?: ((resource: number, fid: number, width: number, height: number) => void) | null;
 	/** A resource's texels back (rows from the top, the guest's layout), or null. */
 	read?(resource: number, box: { x: number; y: number; width: number; height: number }): Uint8Array | null;
 }
 
-type WebCodecs = {
+/** @internal The part of WebCodecs the decoders use. */
+export type WebCodecs = {
 	VideoDecoder: {
 		new (init: { output: (f: VideoFrameLike) => void; error: (e: Error) => void }): VideoDecoderLike;
 		isConfigSupported(c: object): Promise<{ supported?: boolean }>;
 	};
 	EncodedVideoChunk: new (init: { type: "key" | "delta"; timestamp: number; data: Uint8Array }) => unknown;
 };
-interface VideoDecoderLike {
+/** @internal */
+export interface VideoDecoderLike {
 	readonly state: "unconfigured" | "configured" | "closed";
 	readonly decodeQueueSize?: number;
 	configure(c: object): void;
 	decode(chunk: unknown): void;
 	flush(): Promise<void>;
+	/** (vdec.ts: a flush drops what is queued) */
+	reset?(): void;
 	close(): void;
 }
 interface PlaneLayout {
@@ -306,12 +312,14 @@ export interface VideoFrameLike {
 	close(): void;
 }
 
-function webCodecs(): WebCodecs | undefined {
+/** @internal This thread's WebCodecs, or undefined (Node). */
+export function webCodecs(): WebCodecs | undefined {
 	const g = globalThis as unknown as Partial<WebCodecs>;
 	return g.VideoDecoder && g.EncodedVideoChunk ? (g as WebCodecs) : undefined;
 }
 
-const why = (e: unknown) => (e as Error)?.message ?? String(e);
+/** @internal */
+export const why = (e: unknown) => (e as Error)?.message ?? String(e);
 
 /**
  * @internal createKernel's `va` before the boot (both modes, on the thread
@@ -526,6 +534,87 @@ export function frameConversion(f: VideoFrameLike): { bt601: boolean; full: bool
 
 const convName = (c: { bt601: boolean; full: boolean }) => `${c.bt601 ? "BT.601" : "BT.709"} ${c.full ? "full" : "limited"}`;
 
+// ---- framing (va/PROTOCOL.md; kwvdec's, vdec.ts, is the same) ----
+
+/**
+ * @internal A guest stream's frames: u32 total, u32 json_len (little
+ * endian), the JSON, zero padding to 4 bytes, then the binary. The bytes
+ * come in pieces of any size; a frame is copied only where it spans them.
+ */
+export class FrameReader {
+	#parts: Uint8Array[] = [];
+	#have = 0;
+	#max: number;
+
+	constructor(max = MAX_FRAME) {
+		this.#max = max;
+	}
+
+	push(bytes: Uint8Array): void {
+		this.#parts.push(bytes);
+		this.#have += bytes.length;
+	}
+
+	/** The next whole frame, or null. Throws for one the stream cannot go on after (bad, too large, not a JSON object). */
+	next(): { msg: any; bin: Uint8Array } | null {
+		if (this.#have < 8) return null;
+		const head = this.#take(8, false);
+		const dv = new DataView(head.buffer, head.byteOffset, 8);
+		const total = dv.getUint32(0, true), jl = dv.getUint32(4, true), pad = (4 - (jl & 3)) & 3;
+		if (jl + pad > total || total > this.#max) throw new Error(`a bad frame (${total} bytes, JSON ${jl}; at most ${this.#max})`);
+		if (this.#have < 8 + total) return null;
+		this.#take(8, true);
+		const f = this.#take(total, true);
+		const msg = JSON.parse(new TextDecoder().decode(f.subarray(0, jl)));
+		if (!msg || typeof msg !== "object") throw new Error("a frame that is not a JSON object");
+		return { msg, bin: f.subarray(jl + pad) };
+	}
+
+	/** n bytes from the front of the parts, copied only when they span parts; consume or peek. */
+	#take(n: number, consume: boolean): Uint8Array {
+		const first = this.#parts[0]!;
+		let out: Uint8Array;
+		if (first.length >= n) out = first.subarray(0, n);
+		else {
+			out = new Uint8Array(n);
+			let o = 0;
+			for (const p of this.#parts) {
+				const k = Math.min(p.length, n - o);
+				out.set(p.subarray(0, k), o);
+				if ((o += k) === n) break;
+			}
+		}
+		if (consume) {
+			let left = n;
+			while (left) {
+				const p = this.#parts[0]!;
+				if (p.length > left) {
+					this.#parts[0] = p.subarray(left);
+					left = 0;
+				} else {
+					this.#parts.shift();
+					left -= p.length;
+				}
+			}
+			this.#have -= n;
+		}
+		return out;
+	}
+}
+
+/** @internal One frame to the guest (FrameReader's format). */
+export function encodeFrame(obj: object, bin?: Uint8Array): Uint8Array {
+	const json = new TextEncoder().encode(JSON.stringify(obj));
+	const pad = (4 - (json.length & 3)) & 3, binlen = bin?.length ?? 0;
+	const out = new Uint8Array(8 + json.length + pad + binlen);
+	const dv = new DataView(out.buffer);
+	dv.setUint32(0, json.length + pad + binlen, true);
+	dv.setUint32(4, json.length, true);
+	out.set(json, 8);
+	if (bin) out.set(bin, 8 + json.length + pad);
+	return out;
+}
+
 // ---- one guest stream ----
 
 const now = () => globalThis.performance?.now() ?? Date.now();
@@ -713,8 +802,7 @@ export class VaSession {
 	#stats: VaStats;
 	#shared: VaShared;
 	#log: (msg: string) => void;
-	#parts: Uint8Array[] = [];
-	#have = 0;
+	#frames = new FrameReader();
 	#chain: Promise<void> = Promise.resolve();
 	#ctxs = new Map<number, Context>();
 	#pics = new Map<number, Picture>();
@@ -767,19 +855,9 @@ export class VaSession {
 
 	/** The driver's bytes. Throws for a stream that cannot go on (a bad or too large frame): the caller ends it. */
 	feed(bytes: Uint8Array): void {
-		this.#parts.push(bytes);
-		this.#have += bytes.length;
-		while (this.#have >= 8) {
-			const head = this.#take(8, false);
-			const dv = new DataView(head.buffer, head.byteOffset, 8);
-			const total = dv.getUint32(0, true), jl = dv.getUint32(4, true), pad = (4 - (jl & 3)) & 3;
-			if (jl + pad > total || total > MAX_FRAME) throw new Error(`a bad frame (${total} bytes, JSON ${jl}; at most ${MAX_FRAME})`);
-			if (this.#have < 8 + total) break;
-			this.#take(8, true);
-			const f = this.#take(total, true);
-			const msg = JSON.parse(new TextDecoder().decode(f.subarray(0, jl)));
-			if (!msg || typeof msg !== "object") throw new Error("a frame that is not a JSON object");
-			const bin = f.subarray(jl + pad);
+		this.#frames.push(bytes);
+		for (let f; (f = this.#frames.next()); ) {
+			const { msg, bin } = f;
 			// in order: hello and ctx wait for WebCodecs' answers, so later messages wait for them
 			this.#chain = this.#chain.then(() => this.#handle(msg, bin)).catch((e) => {
 				this.#log(`[host] va: ${msg.op}: ${why(e)}`);
@@ -787,37 +865,6 @@ export class VaSession {
 				if (p) this.#finish(p, "error", why(e));
 			});
 		}
-	}
-
-	/** n bytes from the front of the parts, copied only when they span parts; consume or peek. */
-	#take(n: number, consume: boolean): Uint8Array {
-		const first = this.#parts[0]!;
-		let out: Uint8Array;
-		if (first.length >= n) out = first.subarray(0, n);
-		else {
-			out = new Uint8Array(n);
-			let o = 0;
-			for (const p of this.#parts) {
-				const k = Math.min(p.length, n - o);
-				out.set(p.subarray(0, k), o);
-				if ((o += k) === n) break;
-			}
-		}
-		if (consume) {
-			let left = n;
-			while (left) {
-				const p = this.#parts[0]!;
-				if (p.length > left) {
-					this.#parts[0] = p.subarray(left);
-					left = 0;
-				} else {
-					this.#parts.shift();
-					left -= p.length;
-				}
-			}
-			this.#have -= n;
-		}
-		return out;
 	}
 
 	/** The host ends the stream: the driver's last frame says why. */
@@ -840,15 +887,7 @@ export class VaSession {
 
 	#out(obj: object, bin?: Uint8Array): void {
 		if (this.#closed) return;
-		const json = new TextEncoder().encode(JSON.stringify(obj));
-		const pad = (4 - (json.length & 3)) & 3, binlen = bin?.length ?? 0;
-		const out = new Uint8Array(8 + json.length + pad + binlen);
-		const dv = new DataView(out.buffer);
-		dv.setUint32(0, json.length + pad + binlen, true);
-		dv.setUint32(4, json.length, true);
-		out.set(json, 8);
-		if (bin) out.set(bin, 8 + json.length + pad);
-		this.#send(out);
+		this.#send(encodeFrame(obj, bin));
 	}
 
 	#reply(r: unknown, obj: object, bin?: Uint8Array): void {

@@ -78,13 +78,15 @@ block is shaped is the ISA's (a64/tier.md).
   validated with. Flushes, `kw_set_pgd` and instruction-cache invalidation
   (A64 IC IVAU, `Cpu.icInvalidate`) retire generations. A stale block is
   revalidated (same pc, host address and raw bits) or re-decoded. Guest
-  stores are tracked exactly: pages holding code sit in a hashed filter
-  (4096 slots) with a 64-byte-chunk bitmap, and their write-TLB entries
-  carry `code_flag`, which sends stores to the slow path. A slot two pages
-  share is wild and marks every page hashing to it; the write TLB is
-  scanned only when a slot changes state. A store into a marked chunk
-  retires the page's generations and ends the block, so self-modifying
-  code takes effect at the next instruction. Code changed by another CPU:
+  stores are tracked exactly: pages holding code have a mark (host page
+  and a 64-byte-chunk bitmap; 4096 marks in sets of 8 ways), and their
+  write-TLB entries carry `code_flag`, which sends stores to the slow
+  path; the write TLB is scanned only when a page gets its first marked
+  chunk. A page that finds its set full takes the way of another page,
+  whose generations are retired, so its blocks revalidate (and mark again)
+  before they run. A store into a marked chunk retires the page's
+  generations and ends the block, so self-modifying code takes effect at
+  the next instruction. Code changed by another CPU:
   a64/tier.md, Coherence.
 - **Several CPUs** (an SMP kernel, kernel/smp.md): each CPU has its own
   `struct kw_cpu` on one shared memory, and code tracking is per kw_cpu.
@@ -121,6 +123,13 @@ block is shaped is the ISA's (a64/tier.md).
   block table cannot grow past 64K entries (region members are u16 block
   indexes); a nursery beyond 320K was no faster (a64/performance.md,
   Tenured ring).
+- **Code-store completion.** `writeHost` and `rmwPtr` notify before the
+  actual store. A reader can consume that notification and revalidate old
+  x86 code while the writer still holds the returned pointer. Every
+  instruction completion or fault path must call `Cpu.finishSmc()` rather
+  than clear `priv.smc` directly: it publishes the shared x86 code epoch
+  again after the write, before a later guest instruction can expose
+  completion. This applies to both ISAs and to raw-pointer atomics.
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
   & Melquiond's emulated FMA (Dekker product, TwoSum, round to odd),
@@ -148,21 +157,39 @@ not translated is never compiled.
 written back at a single exit. Loads and stores inline the data-TLB fast
 path on the same `tlb_r`/`tlb_w` arrays; a miss hands the op back before
 it executes, which covers faults, straddles and stores into code pages,
-so SMC detection is unchanged. A self-loop becomes a wasm `loop` that
+so SMC detection is unchanged. A shared TLB hit establishes translation,
+not ISA-specific address validity: the optional `memoryNeedsCheck` hook
+can require handback even on a hit. x86 uses it to validate high addresses
+that an A64 task could have cached without x86's canonical-address rules.
+A self-loop becomes a wasm `loop` that
 polls `*irqp` and checks `jl` at each back edge. The result is `(jl_left
 << 8) | code`: 0..63 = handed back before op k, 64..127 = done
 (terminator retired, or a stop), 128+k = side exit at op k. The code
 depends only on pc, the ops, cpu-relative offsets and block-table
 positions, never on host addresses or generations: a revalidated block
 keeps its code, a re-decoded one frees it. Modules use MVP instructions
-plus memory64, and fixed-width SIMD only when the host offers it.
+plus memory64, and fixed-width SIMD only when the host offers it (and
+relaxed SIMD's fused multiply-adds only where the host found them fused).
 
 **When.** After a block has retired 2^17 interpreted instructions,
 counted per entry and per self-loop pass. The countdown lives in the
 block's state word, so a block never compiled costs one load per entry.
 Eager mode (caps bit 2) compiles on first entry, for tests. Compiling
 everything eagerly is much slower for short programs (riscv64 guest: 13
-vs 110 MIPS); a64/performance.md has the thresholds tried.
+vs 110 MIPS); a64/performance.md has the thresholds tried. The threshold
+follows the host's compile cost: `jit.ts` tells kwemu in each compile's
+result whether its compiles are slow (over 68 µs per KiB of module for
+compile, instantiation and first call, judged after 64 compiles; back
+below 54), and blocks decoded from then on count 2^18 (`costShift`, at
+most `max_cost_shift` = one step). An i7-10700K in Node 24 compiles at
+40-50 µs/KiB (a Galaxy S21's Liftoff alone about 53). There, in the sum of
+`test/app-bench.mjs`'s commands (two sessions, 3 boots each, 2026-12-01),
+2^17 and 2^18 tie (-0.6%, -1.2%) and 2^16 is 8% slower; with every compile
+made 2x as slow (a spin after it) 2^18 was 4.8% and the adaptive
+threshold 2.1% faster than 2^17, at 4x 6.8% and 7.7% (adaptive 7.0%),
+while 2^16 was 12% slower and 2^19 (one boot) no better than 2^17. The
+Perl kernels (`work.pl 1`) compile about 1% of their time and moved only
+within their noise (about ±8%).
 
 **Slots.** kwemu owns 1024 stub functions in the function table: no
 table growth and no allocator. A stub returns "handed back at op 0", so
@@ -181,13 +208,16 @@ each time. A module that overflowed is never handed to the host.
 
 ### Regions
 
-A module holds up to 16 decoded blocks (members), on any pages. The body
+A module holds up to 16 decoded blocks (members) of one ISA, on any pages. The body
 is a `loop` over a `br_table` with two entries per member: its checked
 entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
-member's pc) sets the index and branches to the loop; other exits return
-to `run`. `cpu.jit.cur` names the member a region left from.
+member's pc) branches directly to a later member's checked entry of the
+same dispatch loop through its enclosing block label, or sets the index
+and branches to the loop for an earlier member. Self branches use the
+member's own loop. Other exits return to `run`, or enter the next module
+themselves (Chaining). `cpu.jit.cur` names the member a region left from.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
@@ -196,7 +226,7 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   exact while the block holds the same decode. `State.members` lists
   both, `member_op` the low 16 bits of each member's op index.
 - **Membership.** When a block gets hot, `compile` takes it, the members
-  of an open region of the same virtual page that has room (that region
+  of an open region of the same ISA and virtual page that has room (that region
   is replaced), the blocks of that page that could be members and have
   counted at least a quarter of the threshold (`pageWarm`, which probes
   every pc of the page; without it most of them got hot later, one at a
@@ -210,6 +240,12 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   guest (growth along exits), where its back edge branches to its own
   member's `loop` (`backEdge`). A region cut to fit the buffer is closed,
   and so is a full one.
+- **ISA identity.** `State.page` records the region's ISA beside its virtual
+  page number. Page joins and exit growth require that identity. A guest's
+  block-table slot may be reused by the other front end without freeing
+  the region containing its copy: rebuilding must check the slot's ISA
+  through `blockSetFor` before interpreting its ops. The generated member's
+  existing op-index check still rejects an obsolete copy at execution time.
 - **Growth along exits** (`noteExit`/`noteHot`). After compiled code
   leaves an open region (not a hand-back), `run` checks the block it
   looks up next. If it is compiled in another region (on any page, the
@@ -220,30 +256,70 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   closed). Calls into libc and PLT stubs, functions spanning pages,
   blocks of the page compiled into other modules and self-loops entered
   from the region then stay in one module. `noteExit` tests the closed
-  bit inline: most exits leave closed regions. A grow recompiles the
+  bit and ISA inline: most exits leave closed regions. A grow recompiles the
   whole region (a few hundred µs), so the threshold is high and per KiB
   makes big regions wait longer; a round trip through `run` costs about
   30 ns (A64, 7-Zip's LZMA, 2026-11-23).
 - **Checked entry** (`checkedEntry`). Every branch into another member m
-  goes through m's checked entry: m's `op` is still the op index it was
-  compiled from; m is valid under the current exec-TLB fill of its page
-  (`tgen` equals l_g, the running member's `tgen`, or the generation of
-  one of the two exec-TLB entries of m's set; l_g then becomes m's
-  `tgen`); `jl` covers all of m; `*irqp` is 0. Then it charges m. An
+  goes through m's checked entry: `jl` covers all of m; `*irqp` is 0; and
+  at the first entry into m in a run of the function, m's `op` is still
+  the op index it was compiled from and m is valid under the current
+  exec-TLB fill of its page (`tgen` is the generation of one of the two
+  exec-TLB entries of m's set). l_g has a bit per member that passed
+  these two (the entered member's is set): nothing in compiled code
+  changes a block or the exec TLB, so they hold until the function
+  returns, except after an interpreter call that stored into decoded code
+  or ran IC IVAU, which clears l_g (`forgetChecks`). Checking every entry
+  cost the hop-heavy harness guests 11-16% (fib, sha, interp; 2026-12-01).
+  Then it charges m. An
   indirect branch to the start of the running member tests only `jl` and
   `*irqp`. A failed check returns "done" with pc = m's start, and `run`
-  looks m up. The checks exist once per member, and a branch site is 6
-  bytes (an indirect target 18); inline checks per site would be 40% of
-  module bytes in apk (riscv64 guest).
+  looks m up. Direct forward branches and dispatcher routes reach the
+  same checks, which exist once per member. Inline checks per site would
+  be 40% of module bytes in apk (riscv64 guest).
 - **Register file.** The prologue loads the union of the registers any
   member uses (the ISA's `blockUse`), the single epilogue writes back the
-  union of those written. ISA state kept as emit-time knowledge (A64:
-  lazy NZCV) is made architectural before every branch that leaves
-  straight-line code (`sync`).
+  union of those written. A64 makes emit-time lazy NZCV architectural
+  before leaving straight-line code (`sync`). x86 can carry arithmetic
+  operands and a mode in private Wasm locals across member and loop
+  transfers (`syncTransfer` and `syncHead`). Every failed check, fault,
+  hand-back and module exit materializes complete flags. Deferred state
+  never crosses a module boundary or changes the CPU layout.
 - **Invalidation.** A re-decoded member loses only its own home state
   (`dropMember`); its copies elsewhere fail the op check from then on. A
   region is freed when its last home member goes, when the clock evicts
   it, when it is grown (replaced), or on `resetCache`.
+- **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
+  function (registers stored, pc and `cpu.jit.cur` written), code that is
+  "done" (a region's side exits refunded; a one-block module refunds its
+  own) does `run`'s fast path itself: the block-table lookup of pc against
+  the generations of its page's exec-TLB set, compiled, the budget covers
+  it, `I.poll` says nothing stops it; then it charges the block, sets its
+  clock bit, names it in `cpu.jit.cur` and tail-calls its slot
+  (`return_call_indirect`; the pool's table indices are
+  `State.slot_base + slot_off[i]`, the linker places the stubs in no
+  order). Anything else returns to `run`. Tail calls keep the wasm stack
+  flat, so the host stack does not grow with the guest's call depth;
+  where tail calls do not pay (JavaScriptCore on a phone or in Bun:
+  `jitTail()`) there is no chaining. Growth
+  along exits goes on: `State.cur_slot` names the module that runs (set by
+  `enter` and by every chained entry), `chainOut` counts an exit from an
+  open region to another module's block in that block's `hits`, and the
+  exit that reaches the threshold returns to `run`, whose `noteExit`
+  (with `cur_slot`) grows the region. Both front ends use the same
+  chaining path with their ISA/mode block hash. Checked-entry stops return
+  to the dispatcher; x86 also returns when a generic instruction changes
+  debug state or leaves an interrupt shadow.
+- **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
+  region's members are split into clusters, the strongly connected
+  components of their branches (`I.clusterEdges`), and each cluster is a
+  v1 region body in a function of its own; `f` calls the entered member's
+  cluster, and a branch to a member of another cluster stores the
+  cluster's registers and tail-calls that cluster (jl carries the
+  member's position). A region of one cluster stays v1. ISA helpers follow
+  the cluster functions; x86 clusters share one flag-recovery helper and
+  materialize flags before crossing a function boundary. Every exit uses
+  the ISA's architectural PC writer, including bounded no-tail exits.
 
 ### Invariants (what the tests check)
 
@@ -258,9 +334,9 @@ to `run`. `cpu.jit.cur` names the member a region left from.
 - Precise state on fault, trap and hand-back: registers are written back
   at the single exit, and `run` continues from op k of the named member.
 - A member runs only while it is the decode it was compiled from and valid
-  under the current fill of its page, checked at every branch into it.
-  Nothing in compiled code changes the exec TLB, so the check holds until
-  the module returns. Flushes, `kw_set_pgd`, IC IVAU, SMC, remaps and
+  under the current fill of its page, checked at the first branch into it
+  in a run of its function (Checked entry). Nothing in compiled code
+  changes the exec TLB, so the check holds until the function returns. Flushes, `kw_set_pgd`, IC IVAU, SMC, remaps and
   unmaps stop exactly the branches into the affected page.
 - SMC: compiled stores into code pages miss the write TLB and hand back;
   the interpreter's store retires the generations.
@@ -304,9 +380,10 @@ its own thread, on one shared memory. The JIT is per CPU:
   exchange: either the flusher saw the window closed and waits as before,
   or kwemu sees the mark, flushes everything and `run` looks the block up
   again (`Go.again`, also after a grow). V8 compiles a wasm function at its
-  first call: every module starts with `if (cpu == 0) return 0`, and the
-  host calls `f(0, 0, 0, 0)` inside the import (`flags` bit 0), so that
-  compile is in the window too. Before gathering, kwemu takes an interrupt
+  first call: the host calls `f(0, 0, 0, 0)` inside the import (`flags`
+  bit 0). That path warms any helpers requiring first-call compilation
+  and returns zero without accessing CPU or guest memory, keeping their
+  compilation in the window too. Before gathering, kwemu takes an interrupt
   already pending (an IPI whose sender waits), and the block compiles at
   its next pass. Still waited for: an IPI raised in the ~1-2 µs between a
   flusher's read of `jit_busy` and its IPI; IPIs that are not TLB flushes;
@@ -325,7 +402,8 @@ its own thread, on one shared memory. The JIT is per CPU:
   lives in the CPU's `Hart` (cleared at every entry to user mode), never
   in a module.
 - **Task switches.** Compiled code writes registers back at its single
-  exit and returns to `run` before the kernel can run, so a task's state
+  exit (chained modules each at theirs) and returns to `run` before the
+  kernel can run, so a task's state
   is in `kw_regs` whenever it can be switched out or moved.
 - **Host.** Each CPU's thread has its own `JitHost` (js.md, CPU threads),
   whose counters CPU 0's host reads; it yields to its event loop every
@@ -339,8 +417,8 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 
 | Import | |
 | --- | --- |
-| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). |
-| `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
+| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). Bit 6 (only with bit 5) = the engine compiles relaxed SIMD and its f32x4/f64x2 `relaxed_madd`/`relaxed_nmadd` are fused here (both hosts set it after a start-up probe whose operands give 2^-54 and 2^-24 fused and 0 unfused: V8 on an x86-64 without FMA3 is unfused, Safari 27.2 has no relaxed SIMD; the test host unless `KWEMU_JIT_FMA=0`). Bit 7 = tail calls pay on the engine (`jit.ts` `jitTail()`: they validate and the engine is not JavaScriptCore on a phone or in Bun; `KW_JIT_TAIL=1` or `0` answers instead; the test host unless `KWEMU_JIT_TAIL=0`). Bit 8 = regions in module format v2 (`jit.ts` with `KW_JIT_V2=1`, the test host with `KWEMU_JIT_V2=1`). Bit 9 = chaining, with bits 4 and 7 (`jit.ts` unless `KW_JIT_CHAIN=0`, the test host with `KWEMU_JIT_CHAIN=1`). |
+| `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled), > 0 = installed, and the threshold of blocks decoded from now on is the built-in one times 2^(result - 1), at most one step up (`jit.ts`: 2 while its compiles are slow, else 1; kwemu.md When; the test host always 0). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 
 kwemu's 1024 stubs are the last 1024 entries of the kernel's exported

@@ -90,8 +90,10 @@ The CPU that holds a moved task's old stack learns it from a per-CPU list
 could switch to that task (or a new task at the same address) again, calls
 `wasm_stack_drop(task)`; its host unwinds the stack (its suspended import
 throws `STACK_DROPPED`, js/core/wasi.ts, as for an exited task's), which
-frees it at once: left parked it would wait for a garbage collection, and
-Firefox allows a thread about 2000 stacks ("too many continuation stacks").
+frees it at once: left parked it would stay until the kernel ends (the
+host keeps its resumer, and V8 keeps a suspended stack as a
+garbage-collection root anyway), and Firefox allows a thread about 2000
+stacks ("too many continuation stacks").
 A full list only leaks that stack until the task next starts fresh on that
 CPU. A task picked again on its own CPU resumes its stack rather than
 starting fresh: preemptions are frequent and moves rare, and a fresh start
@@ -127,7 +129,12 @@ to the arch instead (`arch_stay_move_to()`, which sets TIF_KW_MOVE and
 
 The task finishes its system call where it slept, and
 `kw_exit_to_user_move()` takes the hint on its way to user mode only if
-that CPU is idle then and its own CPU has other work
+its own CPU has other work and the target remains active and allowed.
+An ordinary hint requires an idle target. A WF_SYNC hint preserves the
+scheduler's expectation that the waker is about to sleep: the target may
+still run that one task, as in `wake_affine_idle()`. Requiring it to be idle
+can lose every hint when a fast wakee replies before the waker sleeps.
+The scheduler rechecks the target's runnable count at the movable return
 (`sched_stay_release(dest)` queues the move as for an affinity change);
 otherwise it goes on without a reschedule. A sleeper woken behind a busy
 task thus leaves once and then wakes on its new CPU. Sleepers are not
@@ -141,7 +148,8 @@ SMP only. Counts user tasks switched out where they may move (`released`),
 resumed on their CPU (`resumed`) or started on another (`moved`), kthreads
 started again elsewhere (`restarted`), stacks dropped (`dropped`, `lost`),
 and exits that found a CPU named by exec or a wakeup (`hinted`) and moved
-there (`followed`). An Alpine boot to a shell (2026-11-16) released 10-18
+there (`followed`, including an available synchronous target). An Alpine
+boot to a shell (2026-11-16) released 10-18
 times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 
 ## Interrupts, IPIs and idle

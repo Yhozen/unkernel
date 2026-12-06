@@ -18,7 +18,9 @@
 import { BaseDisk, CowDisk, HttpBase } from "../core/block.ts";
 import { bundledBoot } from "../core/kernel.ts";
 import { coreDevices, extendDevices, type DataDiskSpec, type DeviceContext, type DeviceRegistry, type HttpDiskSpec } from "../core/devices.ts";
-import { IdbStore, openDataDisk } from "./disk.ts";
+import { OpfsDisk } from "../core/opfs-disk.ts";
+import { DATA_DISK_NAME, DATA_DISK_VERSION, IdbStore, openDataDisk } from "./disk.ts";
+import { attachTracker } from "./track.ts";
 
 export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
@@ -39,7 +41,13 @@ export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 				return openDataDisk({ ...common, mode: "snapshot", snapshotLimit: spec.snapshotLimit });
 			}
 			try {
-				return await openDataDisk({ ...common, backend: opfs ? "opfs" : "idb", onError: (e) => ctx.onDiskError(ctx.index, e) });
+				const disk = await openDataDisk({ ...common, backend: opfs ? "opfs" : spec.backend === "turso" ? "turso" : "idb", channel: spec.channel, onError: (e) => ctx.onDiskError(ctx.index, e) });
+				if (spec.track && disk instanceof OpfsDisk) {
+					// Untracked, the disk still works: only its changes stay in this browser.
+					try { await attachTracker(disk, `${spec.name ?? DATA_DISK_NAME}-${spec.version ?? DATA_DISK_VERSION}`, spec.track, ctx.log); }
+					catch (e) { disk.notice = `its changes are not synced (tracking failed: ${(e as Error)?.message ?? e})`; ctx.log(`[host] data disk: ${disk.notice}`); }
+				}
+				return disk;
 			} catch (e) {
 				const err = e as Error;
 				ctx.log(`[host] data disk: not attached persistently: ${err.name}: ${err.message}`);

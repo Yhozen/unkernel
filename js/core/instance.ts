@@ -7,7 +7,7 @@
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
 import type { BlockDevice, BlockStats } from "./block.ts";
-import type { CpuEndpoint, CpuInit } from "./cpu.ts";
+import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
@@ -20,13 +20,14 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
 import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
+import { prepareVdec, startVdec, type VdecHost } from "./vdec.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
@@ -161,10 +162,11 @@ export interface CreateKernelOptions {
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
 	 * platform that starts CPU threads (Platform.spawnCpu: Node, and browsers
 	 * where the kernel runs in a worker of a cross-origin isolated page, as
-	 * `worker: true` does). Default 1, or with `restore` the snapshot's. A UP
-	 * kernel ignores it, and so does a thread that cannot start CPUs (both
-	 * with a log line; a restore then rejects); stats().cpus says how many
-	 * it got.
+	 * `worker: true` does). Default 1, or with `restore` the snapshot's. At
+	 * most MAX_CPUS (the kernel's limit). A UP kernel ignores it, and so
+	 * does a thread that cannot start CPUs (both with a log line; a restore
+	 * then rejects); the kernel boots anyway. stats().cpus says how many it
+	 * got, and stats().cpuLimit why, when fewer than asked for.
 	 */
 	cpus?: number;
 	/**
@@ -340,6 +342,16 @@ export interface CreateKernelOptions {
 	 * line. Default false.
 	 */
 	va?: VaOption;
+	/**
+	 * Guest video decoding (vdec.ts, docs/vdec.md): a guest decoder (an
+	 * Android Codec2 component) sends compressed access units over vsock port
+	 * 1026 to a WebCodecs VideoDecoder on this thread, and has each frame drawn
+	 * into one of its virtio-gpu resources (with `gl` and `gpu`) or read back
+	 * as NV12. Nothing is asked of WebCodecs before the guest's first
+	 * connection. Needs vsock and VideoDecoder: where there is none (Node) it
+	 * is ignored with a log line. Default false.
+	 */
+	vdec?: boolean;
 	/** Initial console size (cols x rows); resize() changes it later. */
 	consoleSize?: { cols: number; rows: number };
 	/** Console output, from the first byte. */
@@ -348,7 +360,12 @@ export interface CreateKernelOptions {
 	log?: (msg: string) => void;
 	/** Download, compile and boot progress. */
 	onProgress?: (p: BootProgress) => void;
-	/** Aborts the downloads; once booted, stops the kernel (stop()). */
+	/**
+	 * Aborts the boot (the downloads, the compile and the boot until
+	 * createKernel() resolves; it then rejects with a BootError "aborted").
+	 * It has no effect on the running kernel: to stop it on abort, call
+	 * stop() from the signal's "abort" event.
+	 */
 	signal?: AbortSignal;
 	/**
 	 * Sample where guest user time goes (profile.ts; read it with
@@ -433,8 +450,14 @@ export interface WorkerOption {
 export interface InstanceStats extends KernelStats {
 	/** Milliseconds since kernel entry. */
 	uptimeMs: number;
-	/** CPUs the kernel was offered (CreateKernelOptions.cpus, or 1 for a UP kernel or where CPU threads cannot start). */
+	/**
+	 * CPUs the guest runs on: CreateKernelOptions.cpus, at most MAX_CPUS
+	 * (the kernel's limit), or 1 for a kernel without SMP or where CPU
+	 * threads cannot start (cpuLimit says which).
+	 */
 	cpus: number;
+	/** Set when the guest got fewer CPUs than CreateKernelOptions.cpus asked for: how many were asked for, and why. */
+	cpuLimit?: CpuLimit;
 	/** Milliseconds to download and compile the kernel (0 if a Module was given). */
 	compileMs: number;
 	block: BlockStats;
@@ -475,7 +498,7 @@ export interface Platform {
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
-	whyNoCpus?: () => string | undefined;
+	whyNoCpus?: () => CpuBlocker | undefined;
 	/** A relative kernel or initrd location as an absolute URL, for the worker (Node: a path -> file: URL). */
 	absoluteUrl?: (src: string) => string | undefined;
 	/** The device kinds this platform builds from specs (devices.ts). */
@@ -664,6 +687,8 @@ export interface KernelHandle {
 	readonly vk: VkHost | undefined;
 	/** With the va option, where it could start: the VA-API decoder's host side (status, stats); on this thread in both modes. */
 	readonly va: VaHost | undefined;
+	/** With the vdec option, where it could start: the guest video decoder's host side (stats); on this thread in both modes. */
+	readonly vdec: VdecHost | undefined;
 	/** With `net.tailscale`: the guest's Tailscale node (status(), resolve(), logout()); on this thread in both modes, closed at exit. */
 	readonly tailscale: TailscaleClient | undefined;
 }
@@ -721,6 +746,7 @@ export class KernelInstance implements KernelHandle {
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
+	#vdec: VdecHost | undefined;
 	#tailscale: TailscaleClient | undefined;
 
 	/** @internal Use createKernel(). */
@@ -736,6 +762,7 @@ export class KernelInstance implements KernelHandle {
 			this.#gl?.shutdown();
 			this.#vk?.shutdown();
 			this.#va?.shutdown();
+			this.#vdec?.shutdown();
 			this.#commands.shutdown();
 			this.#mounts.shutdown();
 			this.#vsock?.shutdown();
@@ -831,6 +858,17 @@ export class KernelInstance implements KernelHandle {
 	/** With the va option: the VA-API decoder's host side (va.ts), or undefined. */
 	get va(): VaHost | undefined {
 		return this.#va;
+	}
+
+	/** @internal createKernel's `vdec`, once the kernel runs. */
+	attachVdec(vdec: VdecHost | undefined): void {
+		this.#vdec = vdec;
+		if (vdec && this.kernel.result) vdec.shutdown();
+	}
+
+	/** With the vdec option: the guest video decoder's host side (vdec.ts), or undefined. */
+	get vdec(): VdecHost | undefined {
+		return this.#vdec;
 	}
 
 	/** createKernel's `mounts` and `commands` first (see KernelHandle.spawn()). */
@@ -1050,6 +1088,7 @@ export class KernelInstance implements KernelHandle {
 			...k.stats,
 			uptimeMs: k.bootTime ? performance.now() - k.bootTime : 0,
 			cpus: k.cpus,
+			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
 			block: { ...k.block.stats },
 			jit: k.jitStatsAll(),
@@ -1194,6 +1233,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const vkPrep = prepareVk(opts.vk, !!vopt && !raw, platform.vk?.(), opts.log ?? ((m: string) => console.error(m)));
 	// va: nothing is asked of WebCodecs before the guest's first VA-API connection (va.ts).
 	const vaPrep = prepareVa(opts.va, !!vopt && !raw, opts.log ?? ((m: string) => console.error(m)));
+	// vdec: the same, before the guest's first connection on its port (vdec.ts).
+	const vdecPrep = prepareVdec(opts.vdec, !!vopt && !raw, opts.log ?? ((m: string) => console.error(m)));
 	// a camera source that probes an encoder (js/web/camera.ts) says what it makes before the kernel asks (camera.ts)
 	await prepareCamera(opts.camera, opts.log ?? ((m: string) => console.error(m)));
 	// the camera's frames, kept for the VA encoder on the thread of the VA host and the camera's source (camera.ts CameraFrameStore)
@@ -1201,6 +1242,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
 		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
+		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.usb) attachUsbBackends(vm.usb, typeof opts.usb === "object" ? opts.usb.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
@@ -1209,6 +1251,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
+		vm.attachVdec(startVdec(vdecPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu));
 		return vm;
 	}
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
@@ -1342,6 +1385,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 	instance.attachTailscale(tailscale);
 	if (vsock) instance.attachVsock(vsock);
+	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);
 	if (serialHost) attachSerialBackends(serialHost, serialOpt?.attach, log);
 	instance.attachBluetooth(btHost);
@@ -1368,14 +1412,27 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 
 	const booting = kernel.boot();
+	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
+	let onAbort: (() => void) | undefined;
+	const aborted = signal && new Promise<void>((resolve) => {
+		onAbort = resolve;
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	});
 	try {
-		await Promise.race([startedP, booting]);
+		await Promise.race(aborted ? [startedP, booting, aborted] : [startedP, booting]);
 	} catch (e) {
 		const err = e as Error;
 		instance.stop({ code: 1, reason: err.message });
 		throw new BootError(err.name === "MemoryAllocationError" ? "memory" : "boot", err.message, { cause: e });
+	} finally {
+		if (onAbort) signal!.removeEventListener("abort", onAbort);
 	}
 	booting.catch(() => {});
+	if (signal?.aborted) {
+		instance.stop({ code: 130, reason: "aborted" });
+		throw new BootError("boot", "aborted", { cause: signal.reason });
+	}
 	// A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
 	if (opts.restore) kernel.gpu?.displayChanged(true);
 	instance.startMounts(rest);
@@ -1387,13 +1444,6 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
-	if (signal) {
-		const onAbort = () => instance.stop({ code: 130, reason: "aborted" });
-		if (signal.aborted) onAbort();
-		else {
-			signal.addEventListener("abort", onAbort, { once: true });
-			void instance.exited.then(() => signal.removeEventListener("abort", onAbort));
-		}
-	}
+	instance.attachVdec(startVdec(vdecPrep, vsock, log, glPrep?.gpu));
 	return instance;
 }

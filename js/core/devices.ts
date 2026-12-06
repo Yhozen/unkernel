@@ -39,6 +39,7 @@ import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
 import { wispBackend } from "./net-wisp.ts";
+import { fallbackBackend } from "./net-fallback.ts";
 
 /** The spec format. A spec may carry `v`; a factory refuses other versions. */
 export const DEVICE_SPEC_VERSION = 1;
@@ -82,14 +83,22 @@ export interface DataDiskSpec extends SpecCommon {
 	template: Uint8Array | "bundled";
 	/** "persistent" (default; the caller holds the one-tab lock) or "snapshot" (memory only, e.g. another tab owns it; IndexedDB only). */
 	mode?: "persistent" | "snapshot";
-	/** Where it is kept: "idb" (IndexedDB, the default) or "opfs" (OPFS extent files; the kernel worker is a dedicated worker, inline it fails). */
-	backend?: "idb" | "opfs";
+	/** Where it is kept: "idb" (IndexedDB, the default), "opfs" (OPFS extent files; the kernel worker is a dedicated worker, inline it fails) or "turso" (a Turso database the page's Turso worker keeps and syncs: `channel`). */
+	backend?: "idb" | "opfs" | "turso";
+	/** backend "turso": the BroadcastChannel of the page's Turso worker (js/web/turso-store.ts). */
+	channel?: string;
 	/** Store name and format version (default "kwdata", "v1"). */
 	name?: string;
 	version?: string;
 	snapshotLimit?: number;
 	/** The disk's size in bytes: a new or smaller saved disk is made or grown this large, never shrunk (openDataDisk()'s `size`). */
 	size?: number;
+	/**
+	 * backend "opfs": track the changed blocks (js/core/tracked-disk.ts) and cut
+	 * them into segments when the page's sync worker asks, on BroadcastChannel
+	 * `<channel>:track` (js/web/track.ts).
+	 */
+	track?: { channel: string; segmentBlocks?: number };
 }
 
 export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
@@ -101,8 +110,15 @@ export interface NetSpec extends SpecCommon {
 		| { kind: "direct" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
+			/** Read the WebSockets on a helper thread (net-wisp.ts `pump`): default off for now. */
+			pump?: boolean;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/**
+			 * A second set of Wisp servers, for the hosts the first cannot reach (net-fallback.ts): a connection the
+			 * first reports unreachable, refused or blocked before any answer is opened again through these.
+			 */
+			fallback?: string | string[];
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -184,8 +200,12 @@ export const coreDevices: DeviceRegistry = {
 		},
 	},
 	backends: {
-		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) => {
+			const o = { headers: spec.headers, log: ctx.log, pump: spec.pump === true };
+			return spec.fallback?.length
+				? fallbackBackend(wispBackend(spec.servers, o), wispBackend(spec.fallback, o), { log: ctx.log })
+				: wispBackend(spec.servers, o);
+		},
 	},
 };
 

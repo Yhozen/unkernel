@@ -1,0 +1,1 @@
+{"name":"unkernel-wisp-relay","private":true,"type":"module","scripts":{"deploy":"wrangler deploy"},"devDependencies":{"@cloudflare/containers":"^0.0.30","wrangler":"^4.50.0"}}

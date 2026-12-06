@@ -15,6 +15,8 @@ declare const __KW_BUILD__: {
 
 /** KW_WISP at build time, split at commas: the page's default Wisp servers (net.ts); empty for the project's own. */
 declare const __KW_WISP__: readonly string[];
+/** KW_WISP_FALLBACK (vite.config.ts): Wisp servers for the hosts the default ones cannot reach. */
+declare const __KW_WISP_FALLBACK__: readonly string[];
 
 /**
  * The page's kernel and distro images (vite.config.ts, web/scripts/kernel.ts

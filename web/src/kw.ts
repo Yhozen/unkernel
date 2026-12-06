@@ -15,6 +15,7 @@
 import type { Config } from "./config.ts";
 import type { CowDisk, JitStats, KernelHandle } from "./sdk.ts";
 import type { Ui } from "./ui.ts";
+import type { MachineSpec } from "./machine/spec.ts";
 
 export interface KWError {
 	t: number;
@@ -76,6 +77,17 @@ export interface TerminalsApi {
 
 export interface KWGlobal {
 	t0: number;
+	/** ?datastore=sync: the machine (?machine=) and its spec (src/machine/): `created` when this load makes it. */
+	machine?: { id: string; spec: MachineSpec; created: boolean };
+	/** ?datastore=sync: the machine's history (src/sync/history.ts) and going back in it (boot.ts). */
+	cloud?: {
+		history(): Promise<{ seq: number; owner: { device: string; name: string } | null; entries: Array<Record<string, unknown> & { seq: number; time: number; reason: string; dname: string; session: boolean; bytes: number }> }>;
+		checkpoint(label?: string): Promise<{ seq: number }>;
+		rollback(seq: number, opts?: { confirm?: boolean }): Promise<boolean>;
+		/** A new machine from checkpoint `seq`, copy on write (src/sync/worker.ts fork()); open it at ?machine=<machine>. */
+		fork(seq: number): Promise<{ machine: string; from: number; session: boolean }>;
+		onChange(fn: () => void): () => void;
+	};
 	errors: KWError[];
 	ui: Ui | null;
 	started: boolean;
@@ -99,7 +111,7 @@ export interface KWGlobal {
 	 * Save the running machine in this browser and stop it (session.ts); the next load resumes it.
 	 * `hold`: saved, then held at its snapshot point instead of stopped (a suspend in the background; boot.ts).
 	 */
-	suspend?: (opts?: { hold?: boolean }) => Promise<{ bytes: number; ms: number; held?: boolean }>;
+	suspend?: (opts?: { hold?: boolean; handoff?: { id: string; to: string; name: string } }) => Promise<{ bytes: number; ms: number; held?: boolean; moved?: boolean }>;
 	/** Pause by hand (boot.ts, autosuspend.ts Pause): save and hold until continuePaused(); a failure is a toast (the system runs on). */
 	pause?: () => void;
 	/** End a pause by hand: the machine goes on where it was, and its saved session is deleted. */

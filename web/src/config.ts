@@ -6,11 +6,11 @@
 //
 // The settings below are kept in localStorage (SETTINGS_KEY: {name: value},
 // only those that differ from the defaults). Each one except ?simulate,
-// ?showcase, ?routes and ?autohide has a control in Settings (Options.tsx); Reboot saves
+// ?showcase and ?routes has a control in Settings (Options.tsx); Reboot saves
 // them there (ui.ts nextSettings()) and loads the page's bare URL. A URL
 // parameter of the same name overrides the saved one for that load (links,
-// the browser tests); the page never writes the URL. ?simulate, ?showcase,
-// ?routes and ?autohide are read from the URL only.
+// the browser tests); the page never writes the URL. ?simulate, ?showcase
+// and ?routes are read from the URL only.
 //
 //   ?mem=MiB                           kernel memory (default: auto, from the SDK's autoMemoryMiB():
 //                                      512 on phones, 2048 otherwise, less on low-memory devices)
@@ -63,7 +63,14 @@
 //                                      buttons in Settings). Hiding or leaving the page and
 //                                      Reboot ask the guest to sync first (KW.sync(), the SDK's
 //                                      sync()).
-//   ?datastore=idb|opfs                this load only: where the data disk is kept. Default: opfs
+//   ?datastore=idb|opfs|turso|sync     this load only: where the data disk is kept. Default: sync (the
+//                                      OPFS disk, its changes tracked and synced to R2 by the sync worker,
+//                                      src/sync/, one disk per ?machine=; docs/cloud.md); turso: one SQLite
+//                                      file in OPFS, kept by a worker of its own, src/turso/, and synced to
+//                                      the cloud ?cloud= picks (PoC 1); IndexedDB where OPFS cannot run
+//   ?cloud=r2|turso|none               with datastore=turso: where the state file syncs (src/cloud/). Default:
+//                                      r2 if the server has it (/_cloud/.config), else turso, else none
+//   ?machine=<id>                      with cloud=r2 or datastore=sync: which machine (a key prefix on R2). Default: default
 //                                      (the SDK's OpfsDisk, extent files in the origin private
 //                                      file system, written by the kernel worker with synchronous
 //                                      handles) in worker mode where OPFS works (a secure context,
@@ -214,12 +221,8 @@
 //   ?showcase[=warm,<step>,...]        URL only: a fast scripted tour of the apps with captions;
 //                                      warm pre-installs them, step ids pick a subset
 //                                      (showcase.ts); read in launcher.ts
-//   ?autohide=0|1                      URL only: 0: the console never minimizes itself after
-//                                      boot; 1: it does even where Settings > Desktop turned it
-//                                      off or automation drives the browser (navigator.webdriver,
-//                                      off by default there); read in autohide.ts
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
-import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
 
@@ -386,7 +389,7 @@ export interface Config {
 	/** The data disk's size in GiB (?datasize=; DATA_SIZE_DEFAULT): openDataDisk()'s `size`. */
 	dataSizeGiB: number;
 	/** Where this load keeps the data disk (?datastore=, datastoreFor()): OPFS in worker mode where it works, else IndexedDB. boot.ts may still fall back to IndexedDB (OPFS refused, a migration that did not fit). */
-	datastore: "idb" | "opfs";
+	datastore: "idb" | "opfs" | "turso" | "sync";
 	/** Why this load keeps it in IndexedDB although OPFS would be the default or ?datastore=opfs asks for it, or null. */
 	datastoreWhy: string | null;
 	/** ?root=initramfs: safe mode (kw.root=initramfs) for this boot, else null. */
@@ -583,7 +586,7 @@ export async function vkAdapterBlocker(): Promise<string | null> {
 }
 
 /** The kernel's limit (NR_CPUS in kw_smp.config). */
-export const MAX_CPUS = 16;
+export { MAX_CPUS };
 
 /**
  * Why this page cannot boot the SMP kernel, or null: no SMP kernel in the
@@ -641,11 +644,12 @@ function takeOnce(key: string): string | null {
  * synchronous file handles), else IndexedDB; with why when it is not OPFS
  * for a reason other than the URL's.
  */
-export function datastoreFor(param: string | null, worker: boolean, blocker: string | null = opfsBlocker()): { datastore: "idb" | "opfs"; why: string | null } {
+export function datastoreFor(param: string | null, worker: boolean, blocker: string | null = opfsBlocker()): { datastore: "idb" | "opfs" | "turso" | "sync"; why: string | null } {
 	if (param === "idb") return { datastore: "idb", why: null };
-	if (!worker) return { datastore: "idb", why: param === "opfs" ? "OPFS needs worker mode (this load runs the kernel on the page's thread)" : null };
+	if (!worker) return { datastore: "idb", why: param === "opfs" || param === "turso" || param === "sync" ? `${param === "turso" ? "Turso" : "OPFS"} needs worker mode (this load runs the kernel on the page's thread)` : null };
 	if (blocker) return { datastore: "idb", why: blocker };
-	return { datastore: "opfs", why: null };
+	// This fork's default: the OPFS disk, tracked and synced by the sync worker (src/sync/); ?datastore=turso: PoC 1's Turso file
+	return { datastore: param === "opfs" ? "opfs" : param === "turso" ? "turso" : "sync", why: null };
 }
 
 const isCoarse = (): boolean => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
@@ -653,10 +657,12 @@ const isMobileUA = (): boolean => typeof navigator !== "undefined" && /Android|i
 /** A touch device or a mobile user agent (Config.mobile). */
 export const isMobile = (): boolean => isCoarse() || isMobileUA();
 
-export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings()): Config {
+export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings(), machine: Record<string, string> = {}): Config {
 	const url = new URLSearchParams(search);
 	const params = new URLSearchParams(saved);
 	for (const k of SETTING_NAMES) if (url.has(k)) params.set(k, url.get(k)!);
+	// A synced machine's own settings (src/machine/spec.ts) win over the URL's and the saved ones.
+	for (const [k, v] of Object.entries(machine)) if (SETTING_NAMES.includes(k)) params.set(k, v);
 	if (params.get("net") === "0") params.set("wisp", "0");
 	params.delete("net");
 	const coarse = isCoarse();

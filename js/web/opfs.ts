@@ -114,6 +114,16 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 	};
 }
 
+/** The directory of a tracked disk's change records (kwsync/<id>: js/core/tracked-disk.ts), never inside the disk's own. */
+const SYNC_ROOT = "kwsync";
+
+/** The OpfsDiskDir of disk `id`'s tracker (kwsync/<id>, created). Needs a dedicated worker. */
+export async function opfsSyncDir(id: string): Promise<OpfsDiskDir> {
+	const why = opfsDiskBlocker();
+	if (why) throw new OpfsUnavailableError(why);
+	return opfsDir(await (await (await root()).getDirectoryHandle(SYNC_ROOT, { create: true })).getDirectoryHandle(id, { create: true }));
+}
+
 /** The OpfsDiskDir of disk `id` (kwdisk/<id>, created). Needs a dedicated worker. */
 export async function opfsDiskDir(id: string): Promise<OpfsDiskDir> {
 	const why = opfsDiskBlocker();

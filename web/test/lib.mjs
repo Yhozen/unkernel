@@ -67,12 +67,12 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
  * page.newTab(name) opens another tab in the same browser (same profile);
  * closing the first page ends the browser.
  */
-export async function openPage(name, { shots, profile } = {}) {
+export async function openPage(name, { shots, profile, args: extraArgs = [] } = {}) {
 	const dport = 30000 + Math.floor(Math.random() * 20000);
 	profile ??= path.join(tmpdir(), `kw-chrome-${process.pid}-${name}`);
 	const chrome = spawn(findChrome(), [
 		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${dport}`,
-		`--user-data-dir=${profile}`, "about:blank",
+		`--user-data-dir=${profile}`, ...extraArgs, "about:blank",
 	], { stdio: ["ignore", "ignore", "pipe"] });
 	let target;
 	for (let i = 0; i < 100 && !target; i++) {
@@ -147,8 +147,8 @@ async function attachTarget(target, name, { shots } = {}) {
 			const u = new URL(url);
 			if (!u.searchParams.has("worker")) u.searchParams.set("worker", "0");
 			if (!u.searchParams.has("cpus")) u.searchParams.set("cpus", "1");
-			// The console stays up: the page would minimize an unused one a few seconds after boot (autohide.ts).
-			if (!u.searchParams.has("autohide")) u.searchParams.set("autohide", "0");
+			// The page's own desktop theme, which the tests are written against (without a choice the page draws KDE: themes/index.ts).
+			if (!u.searchParams.has("desktop")) u.searchParams.set("desktop", "unkernel");
 			return send("Page.navigate", { url: u.href });
 		},
 		async waitFor(expr, what, ms = 90000) {

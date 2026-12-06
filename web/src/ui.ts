@@ -15,6 +15,7 @@ import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type Check
 import { openSection, showSystem } from "./sysapps.ts";
 import { capitalize, fmtMiB, fmtT } from "./format.ts";
 import { exitPending, initialView, rebootTailscale, savedExitNode } from "./tailscale.ts";
+import { desktop } from "./wm.ts";
 
 export type { CheckResult, State } from "./store.ts";
 export type StageState = "pending" | "active" | "done" | "fail" | "skip";
@@ -165,7 +166,7 @@ export function createUi(cfg: Config) {
 	const upperDir = `/data/distros/${cfg.guest}/upper`;
 	const imageName = `${cfg.guest} image`;
 	const $ = initStore({
-		state: "checking", label: LABEL.checking, suspend: null, suspended: false, suspendedBytes: 0,
+		state: "checking", label: LABEL.checking, suspend: null, suspended: false, suspendedBytes: 0, movedTo: null,
 		// A resume asked for (the Resume button, a suspend in the background) says "Resuming" until the screen is restored (boot.ts).
 		boot: { label: "Starting", detail: "", progress: 0, resuming: resumeAskedFor(peekResumeRequest()) && !cfg.verbose, blank: true, done: false },
 		checks: [], errors: [], fatal: null,
@@ -186,6 +187,9 @@ export function createUi(cfg: Config) {
 		options,
 		tailscale: initialView(cfg),
 	} satisfies UiState);
+	// The prefix is armed in the desktop's shortcuts (keys.ts); the chrome reads it here (prefix).
+	const armed$ = desktop.shortcuts.armed$;
+	armed$.subscribe(() => { const on = armed$.get().armed; if ($.get().prefix !== on) $.set({ prefix: on }); });
 
 	const lightScheme = matchMedia("(prefers-color-scheme: light)");
 	const showTermTheme = () => {
@@ -374,7 +378,8 @@ export function createUi(cfg: Config) {
 			return e;
 		},
 
-		setPrefix(on: boolean) { if ($.get().prefix !== on) $.set({ prefix: on }); },
+		/** Arm the shortcut prefix, or disarm it (the desktop's shortcuts: keys.ts); the store's prefix follows. */
+		setPrefix(on: boolean) { desktop.shortcuts.arm(on); },
 		/** Reboot from a shortcut or the top bar's Control Center: one key away from a running session, so ask first. */
 		async confirmReboot() {
 			if (isUp($.get()) &&
@@ -397,6 +402,7 @@ export function createUi(cfg: Config) {
 		},
 		/** boot.ts, once Suspend has saved the system (`bytes`: its size) and the kernel stopped: the Resume card. */
 		setSuspended(bytes = 0) { $.set({ suspended: true, suspendedBytes: bytes }); },
+		setMoved(name: string) { $.set({ movedTo: name }); },
 		/** boot.ts: paused by hand (autosuspend.ts Pause), saved and held: the notice with Continue (components/Overlays.tsx). */
 		setPaused(on: boolean) { if ($.get().paused !== on) $.set({ paused: on }); },
 		/**
@@ -692,7 +698,9 @@ export function createUi(cfg: Config) {
 	}
 	/** The options differ from the settings this load booted with (the Reboot button says so). */
 	function optionsChanged(): boolean {
-		const sorted = (s: Record<string, string>) => JSON.stringify(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)));
+		// A synced machine's own settings (src/machine/) are not the Options' to change: its spec sets them every load.
+		const fixed = new Set(Object.keys((window as { KW?: { machine?: { spec: { settings: Record<string, string> } } } }).KW?.machine?.spec.settings ?? {}));
+		const sorted = (s: Record<string, string>) => JSON.stringify(Object.entries(s).filter(([k]) => !fixed.has(k)).sort(([a], [b]) => a.localeCompare(b)));
 		return sorted(nextSettings()) !== sorted(cfg.settings) || !!$.get().options.tsauthkey.trim() || exitPending($.get().options);
 	}
 	let rebooting = false;

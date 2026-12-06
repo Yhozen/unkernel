@@ -32,6 +32,7 @@ export function ResumeCard() {
 	const suspended = useStore((s) => s.suspended);
 	const paused = useStore((s) => s.paused);
 	const bytes = useStore((s) => s.suspendedBytes);
+	const moved = useStore((s) => s.movedTo);
 	const resume = useRef<HTMLButtonElement>(null);
 	useEffect(() => {
 		if (!suspended) return;
@@ -41,16 +42,18 @@ export function ResumeCard() {
 		resume.current?.focus({ preventScroll: true });
 	}, [suspended]);
 	if (!suspended && !paused) return null;
-	const msg = suspended
+	const msg = moved
+		? `It is running on ${moved} now, as it was here. Bring it back to move it here again.`
+		: suspended
 		? `The system is saved in this browser${bytes ? ` (${fmtMiB(bytes)})` : ""}.`
 		: "The session is saved in this browser: you can close this tab.";
 	return (
 		<div id="resume-card" data-paused={(!suspended && paused) || undefined}
 			className="pointer-events-none absolute inset-0 z-(--z-resume) grid place-items-center bg-black/30 px-4">
 			<section role="region" aria-labelledby="resume-card-title" className="alert pointer-events-auto">
-				<AlertContent id="resume-card" icon="pause" title={suspended ? "Suspended" : "Paused"} msg={msg} msgRole="status"
+				<AlertContent id="resume-card" icon="pause" title={moved ? "Moved to another device" : suspended ? "Suspended" : "Paused"} msg={msg} msgRole="status"
 					actions={suspended
-						? <AlertButton id="resume" ref={resume} kind="primary" aria-describedby="resume-card-msg" onClick={() => KW.ui!.resume()}>Resume</AlertButton>
+						? <AlertButton id="resume" ref={resume} kind="primary" aria-describedby="resume-card-msg" onClick={() => (moved ? location.reload() : KW.ui!.resume())}>{moved ? "Bring it back" : "Resume"}</AlertButton>
 						: <AlertButton id="continue" kind="primary" aria-describedby="resume-card-msg" onMouseDown={(e) => e.preventDefault()}
 							onClick={() => { KW.continuePaused?.(); if (!KW.config.coarse) KW.term?.focus(); }}>Continue</AlertButton>} />
 				{!suspended && !KW.config.coarse && <p className="alert-hint mt-2.5">or press any key</p>}

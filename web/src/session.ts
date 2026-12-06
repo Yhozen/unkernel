@@ -109,6 +109,11 @@ export interface SessionDevices {
 	cam?: boolean;
 }
 
+// With the data disk in Turso (?datastore=turso), the session goes to the same database (src/turso/worker.ts),
+// written after the disk's queued saves and pushed with them, so another device pulls both and resumes it.
+let turso: (() => Promise<{ call<T = unknown>(op: string, ...args: unknown[]): Promise<T>; callMoving?<T = unknown>(op: string, args: unknown[], transfer?: Transferable[]): Promise<T> }>) | null = null;
+export function useTursoSessions(worker: typeof turso): void { turso = worker; }
+
 const reqP = <T>(r: IDBRequest<T>): Promise<T> =>
 	new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
@@ -147,6 +152,7 @@ async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => Promi
 
 /** The saved session's meta, or null (none, or no IndexedDB). */
 export async function sessionInfo(): Promise<SessionMeta | null> {
+	if (turso) { const m = await (await turso()).call<SessionMeta | null>("sessionInfo"); return m && typeof m.saved === "number" ? m : null; }
 	if (typeof indexedDB === "undefined") return null;
 	const m = await run("readonly", (s) => reqP(s.get("meta")));
 	return m && typeof m === "object" && typeof (m as SessionMeta).saved === "number" ? m as SessionMeta : null;
@@ -154,6 +160,7 @@ export async function sessionInfo(): Promise<SessionMeta | null> {
 
 /** The saved snapshot, decoded. */
 export async function loadSession(): Promise<KernelSnapshot> {
+	if (turso) { const w = await turso(); return decodeSnapshot(await (w.callMoving ? w.callMoving<Uint8Array>("sessionGet", []) : w.call<Uint8Array>("sessionGet"))); }
 	const b = await run("readonly", (s) => reqP(s.get("bytes")));
 	if (!(b instanceof Blob)) throw new Error("the suspended session has no snapshot data");
 	return decodeSnapshot(new Uint8Array(await b.arrayBuffer()));
@@ -166,8 +173,17 @@ export async function loadSession(): Promise<KernelSnapshot> {
  */
 export async function saveSession(snap: KernelSnapshot, meta: Omit<SessionMeta, "fingerprint" | "memoryMiB" | "cpus" | "disks" | "bytes">, signal?: AbortSignal): Promise<number> {
 	const bytes = encodeSnapshot(snap);
-	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>]);
 	const full: SessionMeta = { ...meta, fingerprint: snap.fingerprint, memoryMiB: snap.memory.byteLength / 1048576, cpus: snap.cpus ?? 1, disks: snap.disks, bytes: bytes.length };
+	if (turso) {
+		signal?.throwIfAborted();
+		const w = await turso();
+		// moved to the worker (the bytes are not used here after): a large session is not copied
+		const r = await (w.callMoving ? w.callMoving<Record<string, number>>("sessionPut", [full, bytes], [bytes.buffer as ArrayBuffer]) : w.call<Record<string, number>>("sessionPut", full, bytes));
+		console.log(`[host] session: saved in the state file: ${r.chunks} chunks of 64 KiB, ${r.fresh} new (${r.gzipMiB} MiB gzipped), hashed in ${r.hashMs} ms, written in ${r.writeMs} ms`);
+		signal?.throwIfAborted();
+		return full.bytes;
+	}
+	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>]);
 	await run("readwrite", (s) => {
 		s.put(blob, "bytes");
 		s.put(full, "meta");
@@ -177,6 +193,7 @@ export async function saveSession(snap: KernelSnapshot, meta: Omit<SessionMeta, 
 
 /** Forget the saved session; with `saved`, only if it is still the one saved then (SessionMeta.saved). */
 export async function clearSession(saved?: number): Promise<void> {
+	if (turso) return (await turso()).call<void>("sessionClear", saved);
 	if (typeof indexedDB === "undefined") return;
 	await run("readwrite", async (s) => {
 		if (saved !== undefined && (await reqP(s.get("meta")) as SessionMeta | undefined)?.saved !== saved) return;
