@@ -349,6 +349,25 @@ uint64_t kw_x64_isa_supported(void);
 uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
 
 /*
+ * riscv64 user mode (RV64GC with the extensions of src/rv64/core.zig's
+ * `implemented`, on the same struct kw_cpu, page tables and TLBs; src/rv64,
+ * the reference interpreter, without decoded blocks). Events as for A64:
+ * KW_EV_SYSCALL is ECALL with pc already past it, the number in x17 (a7),
+ * the arguments in x10..x15 (a0..a5).
+ */
+struct kw_rv64_regs {
+	uint64_t x[32];    /* x[0] reads as 0 */
+	uint64_t pc;
+	uint64_t f[32];
+	uint32_t fcsr;
+	uint32_t _pad;
+};
+
+uint32_t kw_rv64_run(struct kw_cpu *cpu, struct kw_rv64_regs *regs);
+uint64_t kw_rv64_isa_supported(void);
+uint64_t kw_rv64_set_isa(struct kw_cpu *cpu, uint64_t isa);
+
+/*
  * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded
  * blocks are compiled to wasm (src/a64/jit on the ISA-neutral core in
  * src/emu/jitcore.zig). A library built with it imports these from wasm

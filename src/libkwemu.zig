@@ -8,6 +8,7 @@
 comptime {
     @import("a64/run.zig").exportAbi();
     @import("x64/run.zig").exportAbi();
+    @import("rv64/run.zig").exportAbi();
 }
 
 /// Safety checks are compiled out in release builds; anything that still

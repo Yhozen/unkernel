@@ -115,6 +115,8 @@ pub fn cpuInit(cpu: *Cpu) void {
     tier.epochInit(cpu);
     // The same struct kw_cpu runs x86 tasks too (src/x64).
     x64_run.stateInit(cpu);
+    // ... and riscv64 tasks (src/rv64).
+    @import("../rv64/run.zig").stateInit(cpu);
 }
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {

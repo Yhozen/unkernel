@@ -180,6 +180,7 @@ const no_tgen = std.math.maxInt(u64);
 
 const a64_state = @import("../a64/state.zig");
 const x64_state = @import("../x64/state.zig");
+const rv64_run = @import("../rv64/run.zig");
 const a64_tier = @import("../a64/tier.zig");
 /// x86 has no instruction that announces new code (A64: IC IVAU), so with
 /// several CPUs the pages holding x86 code are tracked in shared memory and
@@ -385,6 +386,7 @@ const Priv = extern struct {
     jit: jc.State,
     a64: a64_state.Priv,
     x64: x64_state.Priv,
+    rv64: rv64_run.Priv,
 };
 
 inline fn hostLoad(comptime T: type, addr: u64) T {

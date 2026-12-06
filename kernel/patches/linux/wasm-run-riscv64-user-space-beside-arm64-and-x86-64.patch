@@ -1,0 +1,1081 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gabriel Perez <gabriel@garox.org>
+Date: Sun, 6 Dec 2026 20:32:37 -0300
+Subject: [PATCH] wasm: run riscv64 user space beside arm64 and x86-64
+
+A riscv64 ELF program (e_machine EM_RISCV) becomes a task of its own on
+kwemu's RV64GC front end (kw_rv64_run), picked at exec as x86-64 ones are
+(CONFIG_WASM_RV64, TIF_RV64, PT_ISA_RV64, registers in pt_regs.rv). Its
+system calls go through the generic table, arm64's, with translations
+where arm64's ABI is not the generic one (open flags, sigaction without
+sa_restorer, uname's machine); it gets riscv64 signal frames, returning
+through a riscv64 trampoline on the [sigpage], riscv64's AT_HWCAP and
+AT_PLATFORM, and /proc/cpuinfo in riscv64's format.
+---
+ arch/wasm/Kconfig                   |  12 +
+ arch/wasm/include/asm/elf.h         |  29 +-
+ arch/wasm/include/asm/kw_emu.h      |  19 ++
+ arch/wasm/include/asm/ptrace.h      |  39 +++
+ arch/wasm/include/asm/rv64.h        |  23 ++
+ arch/wasm/include/asm/syscall.h     |  33 +++
+ arch/wasm/include/asm/thread_info.h |   3 +
+ arch/wasm/kernel/Makefile           |   1 +
+ arch/wasm/kernel/cpu.c              |   6 +
+ arch/wasm/kernel/kwemu_stub.c       |  18 ++
+ arch/wasm/kernel/process.c          |  27 ++
+ arch/wasm/kernel/rv64.c             | 431 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/signal.c           |   7 +
+ arch/wasm/kernel/traps.c            | 102 ++++++-
+ arch/wasm/mm/sigpage.c              |   5 +
+ 15 files changed, 751 insertions(+), 4 deletions(-)
+ create mode 100644 arch/wasm/include/asm/rv64.h
+ create mode 100644 arch/wasm/kernel/rv64.c
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -83,6 +83,18 @@ config WASM_X86
+ 	  get the x86-64 syscall table, signal frames and registers;
+ 	  arm64 tasks are unchanged.
+ 
++config WASM_RV64
++	bool "riscv64 user space beside arm64 and x86-64"
++	depends on WASM_X86
++	default y
++	help
++	  Run riscv64 Linux ELF programs too, on kwemu's RV64GC front end
++	  (kw_rv64_run in include/kw_emu.h), picked at exec from e_machine
++	  like x86-64 ones. riscv64 tasks use the generic syscall table
++	  arm64's is (with translations where arm64's ABI differs: open
++	  flags, sigaction without sa_restorer, uname), riscv64 signal
++	  frames, and a sigreturn trampoline on the [sigpage].
++
+ config KW_PARK
+ 	def_bool y
+ 
+diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
+--- a/arch/wasm/include/asm/elf.h
++++ b/arch/wasm/include/asm/elf.h
+@@ -26,9 +26,16 @@ typedef struct user_fpsimd_state elf_fpregset_t;
+ 
+ #ifdef CONFIG_WASM_X86
+ /* x86-64 programs too (asm/x86.h): SET_PERSONALITY picks the task's ISA. */
++#ifdef CONFIG_WASM_RV64
++#define elf_check_arch(x) ((((x)->e_machine == EM_AARCH64) ||		\
++			    ((x)->e_machine == EM_X86_64) ||		\
++			    ((x)->e_machine == EM_RISCV)) &&		\
++			   ((x)->e_ident[EI_CLASS] == ELF_CLASS))
++#else
+ #define elf_check_arch(x) ((((x)->e_machine == EM_AARCH64) ||		\
+ 			    ((x)->e_machine == EM_X86_64)) &&		\
+ 			   ((x)->e_ident[EI_CLASS] == ELF_CLASS))
++#endif
+ #else
+ #define elf_check_arch(x) (((x)->e_machine == EM_AARCH64) && \
+ 			   ((x)->e_ident[EI_CLASS] == ELF_CLASS))
+@@ -40,7 +47,12 @@ typedef struct user_fpsimd_state elf_fpregset_t;
+ 
+ #define ELF_PLATFORM_SIZE	16
+ #ifdef CONFIG_WASM_X86
++#ifdef CONFIG_WASM_RV64
++#define ELF_PLATFORM		(test_thread_flag(TIF_X86) ? "x86_64" :	\
++				 test_thread_flag(TIF_RV64) ? "riscv64" : "aarch64")
++#else
+ #define ELF_PLATFORM		(test_thread_flag(TIF_X86) ? "x86_64" : "aarch64")
++#endif
+ #else
+ #define ELF_PLATFORM		("aarch64")
+ #endif
+@@ -50,7 +62,16 @@ typedef struct user_fpsimd_state elf_fpregset_t;
+  * An x86 task gets CPUID.1:EDX (x86_cpu.c).
+  */
+ #ifdef CONFIG_WASM_X86
++#ifdef CONFIG_WASM_RV64
++/* riscv64: one bit per base extension letter, IMAFDC (arch/riscv's COMPAT_HWCAP_ISA_*). */
++#define KW_RV64_HWCAP		((1UL << ('i' - 'a')) | (1UL << ('m' - 'a')) |	\
++				 (1UL << ('a' - 'a')) | (1UL << ('f' - 'a')) |	\
++				 (1UL << ('d' - 'a')) | (1UL << ('c' - 'a')))
++#define ELF_HWCAP		(test_thread_flag(TIF_X86) ? kw_x86_elf_hwcap :	\
++				 test_thread_flag(TIF_RV64) ? KW_RV64_HWCAP : kw_elf_hwcap)
++#else
+ #define ELF_HWCAP		(test_thread_flag(TIF_X86) ? kw_x86_elf_hwcap : kw_elf_hwcap)
++#endif
+ #define ELF_HWCAP2		(0UL)
+ #define ELF_HWCAP3		(0UL)
+ #else
+@@ -69,10 +90,12 @@ do {								\
+ 	if (test_thread_flag(TIF_X86))				\
+ 		NEW_AUX_ENT(AT_SYSINFO_EHDR, current->mm->context.vdso); \
+ 	NEW_AUX_ENT(AT_MINSIGSTKSZ, test_thread_flag(TIF_X86) ?	\
+-		    x86_signal_minsigstksz : signal_minsigstksz); \
++		    x86_signal_minsigstksz : test_thread_flag(TIF_RV64) ? \
++		    rv64_signal_minsigstksz : signal_minsigstksz); \
+ } while (0)
+ extern unsigned long kw_x86_elf_hwcap;
+ extern unsigned long x86_signal_minsigstksz;
++extern unsigned long rv64_signal_minsigstksz;
+ #else
+ #define ARCH_DLINFO						\
+ do {								\
+@@ -111,6 +134,10 @@ do {									\
+ 		set_thread_flag(TIF_X86);				\
+ 	else								\
+ 		clear_thread_flag(TIF_X86);				\
++	if (IS_ENABLED(CONFIG_WASM_RV64) && (ex).e_machine == EM_RISCV)	\
++		set_thread_flag(TIF_RV64);				\
++	else								\
++		clear_thread_flag(TIF_RV64);				\
+ 	set_personality(PER_LINUX | (current->personality & (~PER_MASK))); \
+ } while (0)
+ #else
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -347,6 +347,25 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
+ uint64_t kw_x64_isa_supported(void);
+ uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
+ 
++/*
++ * riscv64 user mode (RV64GC with the extensions of src/rv64/core.zig's
++ * `implemented`, on the same struct kw_cpu, page tables and TLBs; src/rv64,
++ * the reference interpreter, without decoded blocks). Events as for A64:
++ * KW_EV_SYSCALL is ECALL with pc already past it, the number in x17 (a7),
++ * the arguments in x10..x15 (a0..a5).
++ */
++struct kw_rv64_regs {
++	uint64_t x[32];    /* x[0] reads as 0 */
++	uint64_t pc;
++	uint64_t f[32];
++	uint32_t fcsr;
++	uint32_t _pad;
++};
++
++uint32_t kw_rv64_run(struct kw_cpu *cpu, struct kw_rv64_regs *regs);
++uint64_t kw_rv64_isa_supported(void);
++uint64_t kw_rv64_set_isa(struct kw_cpu *cpu, uint64_t isa);
++
+ /*
+  * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded
+  * blocks are compiled to wasm (src/a64/jit on the ISA-neutral core in
+diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
+--- a/arch/wasm/include/asm/ptrace.h
++++ b/arch/wasm/include/asm/ptrace.h
+@@ -31,11 +31,25 @@ struct pt_regs {
+ 	unsigned long isa;
+ 	unsigned long orig_ax;
+ 	struct kw_x64_regs x86;
++#ifdef CONFIG_WASM_RV64
++	/*
++	 * A riscv64 task (isa = PT_ISA_RV64): its registers are in rv; user
++	 * again only holds a syscall's arguments (orig_x0, x[0..5]).
++	 */
++	struct kw_rv64_regs rv;
++#endif
+ #endif
+ };
+ 
+ #define PT_ISA_ARM64	0
+ #define PT_ISA_X86	1
++#define PT_ISA_RV64	2
++
++#ifdef CONFIG_WASM_RV64
++#define pt_regs_is_rv64(regs)	((regs)->isa == PT_ISA_RV64)
++#else
++#define pt_regs_is_rv64(regs)	false
++#endif
+ 
+ #ifdef CONFIG_WASM_X86
+ #define pt_regs_is_x86(regs)	((regs)->isa == PT_ISA_X86)
+@@ -56,10 +70,19 @@ struct pt_regs {
+ #define user_mode(regs)			(!(regs)->kernel)
+ #ifdef CONFIG_WASM_X86
+ /* x86-64 rsp and rax (struct kw_x64_regs gpr[4] and gpr[0]). */
++#ifdef CONFIG_WASM_RV64
++#define instruction_pointer(regs)	\
++	(pt_regs_is_x86(regs) ? (regs)->x86.rip :	\
++	 pt_regs_is_rv64(regs) ? (regs)->rv.pc : (regs)->user.pc)
++#define user_stack_pointer(regs)	\
++	(pt_regs_is_x86(regs) ? (regs)->x86.gpr[4] :	\
++	 pt_regs_is_rv64(regs) ? (regs)->rv.x[2] : (regs)->user.sp)
++#else
+ #define instruction_pointer(regs)	\
+ 	(pt_regs_is_x86(regs) ? (regs)->x86.rip : (regs)->user.pc)
+ #define user_stack_pointer(regs)	\
+ 	(pt_regs_is_x86(regs) ? (regs)->x86.gpr[4] : (regs)->user.sp)
++#endif
+ #else
+ #define instruction_pointer(regs)	((regs)->user.pc)
+ #define user_stack_pointer(regs)	((regs)->user.sp)
+@@ -74,6 +97,12 @@ static inline void instruction_pointer_set(struct pt_regs *regs,
+ 		regs->x86.rip = val;
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		regs->rv.pc = val;
++		return;
++	}
+ #endif
+ 	regs->user.pc = val;
+ }
+@@ -83,6 +112,10 @@ static inline unsigned long regs_return_value(struct pt_regs *regs)
+ #ifdef CONFIG_WASM_X86
+ 	if (pt_regs_is_x86(regs))
+ 		return regs->x86.gpr[0];
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs))
++		return regs->rv.x[10];
+ #endif
+ 	return regs->user.x[0];
+ }
+@@ -95,6 +128,12 @@ static inline void regs_set_return_value(struct pt_regs *regs,
+ 		regs->x86.gpr[0] = val;
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		regs->rv.x[10] = val;
++		return;
++	}
+ #endif
+ 	regs->user.x[0] = val;
+ }
+diff --git a/arch/wasm/include/asm/rv64.h b/arch/wasm/include/asm/rv64.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/rv64.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * riscv64 user tasks beside arm64 and x86-64 ones (CONFIG_WASM_RV64,
++ * kernel/rv64.c): kwemu's RV64GC front end runs them (kw_rv64_run), with
++ * their registers in pt_regs.rv.
++ */
++#ifndef _ASM_WASM_RV64_H
++#define _ASM_WASM_RV64_H
++
++#ifdef CONFIG_WASM_RV64
++struct pt_regs;
++struct seq_file;
++
++/* The [sigpage] offset of "li a7, 139; ecall" (mm/sigpage.c). */
++#define RV64_SIGRET_OFF	16
++
++long rv64_sys_call(struct pt_regs *regs, long nr);
++void rv64_do_signal_or_restart(struct pt_regs *regs);
++int rv64_cpuinfo_show(struct seq_file *m, unsigned long cpu_id);
++void rv64_show_regs(struct pt_regs *regs);
++#endif
++
++#endif /* _ASM_WASM_RV64_H */
+diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
+--- a/arch/wasm/include/asm/syscall.h
++++ b/arch/wasm/include/asm/syscall.h
+@@ -40,6 +40,12 @@ static inline void syscall_rollback(struct task_struct *task,
+ 		regs->x86.gpr[0] = regs->orig_ax;
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		regs->rv.x[10] = regs->orig_x0;
++		return;
++	}
+ #endif
+ 	regs->user.x[0] = regs->orig_x0;
+ }
+@@ -79,6 +85,17 @@ static inline void syscall_get_arguments(struct task_struct *task,
+ 		args[5] = regs->x86.gpr[9];	/* r9 */
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		args[0] = regs->orig_x0;	/* a0 at entry */
++		args[1] = regs->rv.x[11];
++		args[2] = regs->rv.x[12];
++		args[3] = regs->rv.x[13];
++		args[4] = regs->rv.x[14];
++		args[5] = regs->rv.x[15];
++		return;
++	}
+ #endif
+ 	args[0] = regs->orig_x0;
+ 	args[1] = regs->user.x[1];
+@@ -102,6 +119,18 @@ static inline void syscall_set_arguments(struct task_struct *task,
+ 		regs->x86.gpr[9] = args[5];
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		regs->orig_x0 = args[0];
++		regs->rv.x[10] = args[0];
++		regs->rv.x[11] = args[1];
++		regs->rv.x[12] = args[2];
++		regs->rv.x[13] = args[3];
++		regs->rv.x[14] = args[4];
++		regs->rv.x[15] = args[5];
++		return;
++	}
+ #endif
+ 	regs->orig_x0 = args[0];
+ 	regs->user.x[0] = args[0];
+@@ -117,6 +146,10 @@ static inline int syscall_get_arch(struct task_struct *task)
+ #ifdef CONFIG_WASM_X86
+ 	if (test_tsk_thread_flag(task, TIF_X86))
+ 		return AUDIT_ARCH_X86_64;
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (test_tsk_thread_flag(task, TIF_RV64))
++		return AUDIT_ARCH_RISCV64;
+ #endif
+ 	return AUDIT_ARCH_AARCH64;
+ }
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -52,5 +52,8 @@ struct thread_info {
+ /* CONFIG_WASM_X86: the task runs x86-64 code (set at exec, asm/elf.h) */
+ #define TIF_X86			19
+ #define _TIF_X86		(1 << TIF_X86)
++/* CONFIG_WASM_RV64: the task runs riscv64 code (set at exec, asm/elf.h) */
++#define TIF_RV64		20
++#define _TIF_RV64		(1 << TIF_RV64)
+ 
+ #endif /* _ASM_WASM_THREAD_INFO_H */
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -22,6 +22,7 @@ obj-y += syscall_table.o
+ obj-y += time.o
+ obj-y += traps.o
+ obj-y += wasi.o
++obj-$(CONFIG_WASM_RV64) += rv64.o
+ obj-$(CONFIG_WASM_X86) += x86_cpu.o x86_fpu.o x86_ptrace.o x86_signal.o x86_sys.o x86_syscall_table.o
+ 
+ # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
+diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
+--- a/arch/wasm/kernel/cpu.c
++++ b/arch/wasm/kernel/cpu.c
+@@ -8,6 +8,7 @@
+ #include <linux/printk.h>
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
++#include <asm/rv64.h>
+ #include <asm/hwcap.h>
+ #include <asm/kw_emu.h>
+ 
+@@ -175,6 +176,11 @@ static int c_show(struct seq_file *m, void *v)
+ 	/* x86's format for an x86 task (x86_cpu.c). */
+ 	if (test_thread_flag(TIF_X86))
+ 		return x86_cpuinfo_show(m, cpu_id);
++#endif
++#ifdef CONFIG_WASM_RV64
++	/* riscv64's format for a riscv64 task. */
++	if (test_thread_flag(TIF_RV64))
++		return rv64_cpuinfo_show(m, cpu_id);
+ #endif
+ 	/* arm64's format (arch/arm64/kernel/cpuinfo.c), for kwemu's MIDR_EL1. */
+ 	seq_printf(m, "processor\t: %lu\n", cpu_id);
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -75,3 +75,21 @@ uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa)
+ {
+ 	return 0;
+ }
++
++uint32_t kw_rv64_run(struct kw_cpu *cpu, struct kw_rv64_regs *regs)
++{
++	cpu->ev.kind = KW_EV_ILLEGAL;
++	cpu->ev.addr = regs->pc;
++	cpu->ev.insn = 0;
++	return KW_EV_ILLEGAL;
++}
++
++uint64_t kw_rv64_isa_supported(void)
++{
++	return 0;
++}
++
++uint64_t kw_rv64_set_isa(struct kw_cpu *cpu, uint64_t isa)
++{
++	return 0;
++}
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -27,6 +27,7 @@
+ #include <asm/park.h>
+ #include <asm/wasm.h>
+ #include <asm/x86.h>
++#include <asm/rv64.h>
+ 
+ #ifdef CONFIG_SMP
+ /*
+@@ -440,6 +441,16 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 			x86_copy_thread(childregs, args);
+ 			goto user_done;
+ 		}
++#endif
++#ifdef CONFIG_WASM_RV64
++		if (pt_regs_is_rv64(childregs)) {
++			childregs->rv.x[10] = 0;	/* child returns 0 */
++			if (args->stack)
++				childregs->rv.x[2] = args->stack;
++			if (args->flags & CLONE_SETTLS)
++				childregs->rv.x[4] = args->tls;	/* tp */
++			goto user_done;
++		}
+ #endif
+ 		childregs->user.x[0] = 0; /* child returns 0 */
+ 		if (args->stack)
+@@ -488,6 +499,16 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 		x86_start_thread(regs, pc, sp);
+ 		return;
+ 	}
++#ifdef CONFIG_WASM_RV64
++	if (test_thread_flag(TIF_RV64)) {
++		regs->isa = PT_ISA_RV64;
++		memset(&regs->rv, 0, sizeof(regs->rv));
++		regs->rv.pc = pc;
++		regs->rv.x[2] = sp;
++		regs->kernel = 0;
++		return;
++	}
++#endif
+ 	regs->isa = PT_ISA_ARM64;
+ #endif
+ 	memset(&regs->user, 0, sizeof(regs->user));
+@@ -506,6 +527,12 @@ void show_regs(struct pt_regs *regs)
+ 		x86_show_regs(regs);
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		rv64_show_regs(regs);
++		return;
++	}
+ #endif
+ 	pr_cont("pc : %016llx lr : %016llx sp : %016llx nzcv: %08x\n",
+ 		regs->user.pc, regs->user.x[30], regs->user.sp,
+diff --git a/arch/wasm/kernel/rv64.c b/arch/wasm/kernel/rv64.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/rv64.c
+@@ -0,0 +1,431 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * riscv64 user space beside arm64 and x86-64 (CONFIG_WASM_RV64).
++ *
++ * A riscv64 task runs on kwemu's RV64GC front end (kw_rv64_run). Its
++ * system calls are the generic table, which is arm64's (traps.c copies
++ * a0..a5 into the argument slots and the result back to a0), except where
++ * arm64's ABI is not the generic one:
++ *  - O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE have arm64's values
++ *    in this kernel: openat() and fcntl(F_GETFL/F_SETFL) convert them;
++ *  - riscv64's struct sigaction has no sa_restorer: rt_sigaction()
++ *    converts it, and a handler returns through the [sigpage]'s riscv64
++ *    trampoline;
++ *  - signal frames are riscv64's (from the riscv64 signal.c this
++ *    architecture had before it switched to arm64 user space, unkernel
++ *    a1acf31^);
++ *  - uname()'s machine is "riscv64"; riscv_hwprobe() is not there (ENOSYS:
++ *    callers fall back to AT_HWCAP), riscv_flush_icache() has nothing to do
++ *    (the RV64 front end keeps no decoded code).
++ */
++
++#include <linux/entry-common.h>
++#include <linux/nospec.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/signal.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <linux/utsname.h>
++#include <linux/rseq.h>
++#include <linux/resume_user_mode.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++#include <asm/rv64.h>
++#include <asm/syscall.h>
++
++/* ---- generic open flags <-> this kernel's (arm64's) ---- */
++
++static const struct { unsigned int rv, kernel; } rv64_oflags[] = {
++	{ 0040000, O_DIRECT },
++	{ 0100000, O_LARGEFILE },
++	{ 0200000, O_DIRECTORY },
++	{ 0400000, O_NOFOLLOW },
++};
++#define RV64_OFLAGS_MASK	(0040000 | 0100000 | 0200000 | 0400000)
++
++static unsigned long oflags_from_rv64(unsigned long f)
++{
++	unsigned long r = f & ~(unsigned long)(RV64_OFLAGS_MASK | O_DIRECT |
++					       O_LARGEFILE | O_DIRECTORY | O_NOFOLLOW);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(rv64_oflags); i++)
++		if (f & rv64_oflags[i].rv)
++			r |= rv64_oflags[i].kernel;
++	return r;
++}
++
++static long oflags_to_rv64(long f)
++{
++	long r;
++	int i;
++
++	if (f < 0)
++		return f;
++	r = f & ~(long)(RV64_OFLAGS_MASK | O_DIRECT | O_LARGEFILE | O_DIRECTORY | O_NOFOLLOW);
++	for (i = 0; i < ARRAY_SIZE(rv64_oflags); i++)
++		if (f & rv64_oflags[i].kernel)
++			r |= rv64_oflags[i].rv;
++	return r;
++}
++
++asmlinkage long __wasm_sys_openat(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_fcntl(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_newuname(const struct pt_regs *regs);
++
++static long rv64_openat(struct pt_regs *regs)
++{
++	regs->user.x[2] = oflags_from_rv64(regs->user.x[2]);
++	return __wasm_sys_openat(regs);
++}
++
++static long rv64_fcntl(struct pt_regs *regs)
++{
++	unsigned int cmd = regs->user.x[1];
++
++	if (cmd == F_SETFL)
++		regs->user.x[2] = oflags_from_rv64(regs->user.x[2]);
++	if (cmd == F_GETFL)
++		return oflags_to_rv64(__wasm_sys_fcntl(regs));
++	return __wasm_sys_fcntl(regs);
++}
++
++static long rv64_newuname(struct pt_regs *regs)
++{
++	struct new_utsname __user *name = (void __user *)regs->orig_x0;
++	static const char machine[] = "riscv64";
++	long ret = __wasm_sys_newuname(regs);
++
++	if (!ret && copy_to_user(name->machine, machine, sizeof(machine)))
++		return -EFAULT;
++	return ret;
++}
++
++/* ---- sigaction without sa_restorer ---- */
++
++struct rv64_sigaction {
++	__sighandler_t handler;
++	unsigned long flags;
++	sigset_t mask;
++};
++
++static long rv64_rt_sigaction(struct pt_regs *regs)
++{
++	int sig = regs->orig_x0;
++	const struct rv64_sigaction __user *act = (void __user *)regs->user.x[1];
++	struct rv64_sigaction __user *oact = (void __user *)regs->user.x[2];
++	size_t sigsetsize = regs->user.x[3];
++	struct k_sigaction new_ka, old_ka;
++	struct rv64_sigaction a;
++	int ret;
++
++	if (sigsetsize != sizeof(sigset_t))
++		return -EINVAL;
++	memset(&new_ka, 0, sizeof(new_ka));
++	if (act) {
++		if (copy_from_user(&a, act, sizeof(a)))
++			return -EFAULT;
++		new_ka.sa.sa_handler = a.handler;
++		new_ka.sa.sa_flags = a.flags & ~SA_RESTORER;
++		new_ka.sa.sa_mask = a.mask;
++	}
++	ret = do_sigaction(sig, act ? &new_ka : NULL, oact ? &old_ka : NULL);
++	if (!ret && oact) {
++		memset(&a, 0, sizeof(a));
++		a.handler = old_ka.sa.sa_handler;
++		a.flags = old_ka.sa.sa_flags & ~SA_RESTORER;
++		a.mask = old_ka.sa.sa_mask;
++		if (copy_to_user(oact, &a, sizeof(a)))
++			return -EFAULT;
++	}
++	return ret;
++}
++
++/* ---- riscv64 signal frames (arch/riscv/include/uapi/asm/{sigcontext,ucontext}.h) ---- */
++
++struct rv64_user_regs {			/* user_regs_struct: pc, x1..x31 */
++	unsigned long pc;
++	unsigned long x[31];
++};
++
++struct rv64_d_ext_state {
++	__u64 f[32];
++	__u32 fcsr;
++};
++
++struct rv64_q_ext_state {
++	__u64 f[64] __aligned(16);
++	__u32 fcsr;
++	__u32 reserved[3];
++};
++
++struct rv64_ctx_hdr {
++	__u32 magic;
++	__u32 size;
++};
++
++struct rv64_extra_ext_header {
++	__u32 __padding[129] __aligned(16);
++	__u32 reserved;
++	struct rv64_ctx_hdr hdr;
++};
++
++struct rv64_sigcontext {
++	struct rv64_user_regs sc_regs;
++	union {
++		struct rv64_d_ext_state d;
++		struct rv64_q_ext_state q;
++		struct rv64_extra_ext_header sc_extdesc;
++	};
++};
++
++struct rv64_ucontext {
++	unsigned long uc_flags;
++	struct rv64_ucontext __user *uc_link;
++	stack_t uc_stack;
++	sigset_t uc_sigmask;
++	__u8 __unused[1024 / 8 - sizeof(sigset_t)];
++	struct rv64_sigcontext uc_mcontext;
++};
++
++struct rv64_rt_sigframe {
++	struct siginfo info;
++	struct rv64_ucontext uc;
++};
++
++#define RV64_END_MAGIC		0x0
++#define RV64_END_HDR_SIZE	0x0
++
++unsigned long rv64_signal_minsigstksz __ro_after_init;
++
++static size_t rv64_frame_size(void)
++{
++	return round_up(sizeof(struct rv64_rt_sigframe), 16);
++}
++
++static long rv64_restore_sigcontext(struct pt_regs *regs,
++				    struct rv64_sigcontext __user *sc)
++{
++	struct rv64_user_regs uregs;
++	struct rv64_d_ext_state fstate;
++	__u32 rsvd, magic, size;
++	long err;
++	int i;
++
++	err = __copy_from_user(&uregs, &sc->sc_regs, sizeof(uregs));
++	err |= __copy_from_user(&fstate, &sc->d, sizeof(fstate));
++	err |= __get_user(rsvd, &sc->sc_extdesc.reserved);
++	err |= __get_user(magic, &sc->sc_extdesc.hdr.magic);
++	err |= __get_user(size, &sc->sc_extdesc.hdr.size);
++	if (err)
++		return -EFAULT;
++	if (rsvd || magic != RV64_END_MAGIC || size != RV64_END_HDR_SIZE)
++		return -EINVAL;
++	regs->rv.pc = uregs.pc;
++	regs->rv.x[0] = 0;
++	for (i = 1; i < 32; i++)
++		regs->rv.x[i] = uregs.x[i - 1];
++	memcpy(regs->rv.f, fstate.f, sizeof(regs->rv.f));
++	regs->rv.fcsr = fstate.fcsr & 0xff;
++	return 0;
++}
++
++static long rv64_rt_sigreturn(struct pt_regs *regs)
++{
++	struct rv64_rt_sigframe __user *frame;
++	sigset_t set;
++
++	/* Always make any pending restarted system calls return -EINTR */
++	current->restart_block.fn = do_no_restart_syscall;
++
++	frame = (struct rv64_rt_sigframe __user *)regs->rv.x[2];
++	if (!access_ok(frame, rv64_frame_size()))
++		goto badframe;
++	if (__copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
++		goto badframe;
++	set_current_blocked(&set);
++	if (rv64_restore_sigcontext(regs, &frame->uc.uc_mcontext))
++		goto badframe;
++	if (restore_altstack(&frame->uc.uc_stack))
++		goto badframe;
++
++	regs->cause = PT_CAUSE_NONE;
++	kw_clear_reservation(wasm_kw_cpu);
++	return regs->rv.x[10];
++
++badframe:
++	pr_info_ratelimited("%s[%d]: bad riscv64 frame in rt_sigreturn: frame=%p pc=%llx sp=%llx\n",
++			    current->comm, task_pid_nr(current), frame,
++			    regs->rv.pc, regs->rv.x[2]);
++	force_sig(SIGSEGV);
++	return 0;
++}
++
++static long rv64_setup_sigcontext(struct rv64_rt_sigframe __user *frame,
++				  struct pt_regs *regs)
++{
++	struct rv64_sigcontext __user *sc = &frame->uc.uc_mcontext;
++	struct rv64_user_regs uregs;
++	struct rv64_d_ext_state fstate;
++	long err;
++	int i;
++
++	uregs.pc = regs->rv.pc;
++	for (i = 1; i < 32; i++)
++		uregs.x[i - 1] = regs->rv.x[i];
++	memcpy(fstate.f, regs->rv.f, sizeof(fstate.f));
++	fstate.fcsr = regs->rv.fcsr;
++
++	err = __copy_to_user(&sc->sc_regs, &uregs, sizeof(uregs));
++	err |= __copy_to_user(&sc->d, &fstate, sizeof(fstate));
++	err |= __put_user(0, &sc->sc_extdesc.reserved);
++	err |= __put_user(RV64_END_MAGIC, &sc->sc_extdesc.hdr.magic);
++	err |= __put_user(RV64_END_HDR_SIZE, &sc->sc_extdesc.hdr.size);
++	return err;
++}
++
++static int rv64_setup_rt_frame(struct ksignal *ksig, sigset_t *set,
++			       struct pt_regs *regs)
++{
++	struct rv64_rt_sigframe __user *frame;
++	size_t frame_size = rv64_frame_size();
++	unsigned long sp = regs->rv.x[2];
++	long err = 0;
++
++	if (on_sig_stack(sp) && !likely(on_sig_stack(sp - frame_size)))
++		return -EFAULT;
++	sp = (sigsp(sp, ksig) - frame_size) & ~0xfUL;
++	frame = (struct rv64_rt_sigframe __user *)sp;
++	if (!access_ok(frame, frame_size))
++		return -EFAULT;
++
++	err |= copy_siginfo_to_user(&frame->info, &ksig->info);
++	err |= __put_user(0, &frame->uc.uc_flags);
++	err |= __put_user(NULL, &frame->uc.uc_link);
++	err |= __save_altstack(&frame->uc.uc_stack, regs->rv.x[2]);
++	err |= rv64_setup_sigcontext(frame, regs);
++	err |= __copy_to_user(&frame->uc.uc_sigmask, set, sizeof(*set));
++	if (err)
++		return -EFAULT;
++
++	/* A handler must not complete an interrupted LR/SC sequence. */
++	kw_clear_reservation(wasm_kw_cpu);
++
++	regs->rv.x[1] = current->mm->context.sigpage + RV64_SIGRET_OFF;	/* ra */
++	regs->rv.pc = (unsigned long)ksig->ka.sa.sa_handler;
++	regs->rv.x[2] = (unsigned long)frame;
++	regs->rv.x[10] = ksig->sig;
++	regs->rv.x[11] = (unsigned long)&frame->info;
++	regs->rv.x[12] = (unsigned long)&frame->uc;
++	return 0;
++}
++
++void rv64_do_signal_or_restart(struct pt_regs *regs)
++{
++	unsigned long continue_addr = 0, restart_addr = 0;
++	bool syscall = (regs->cause == PT_CAUSE_SYSCALL);
++	struct ksignal ksig;
++	long retval = 0;
++
++	if (syscall) {
++		continue_addr = regs->rv.pc;
++		restart_addr = continue_addr - 4;	/* ECALL */
++		retval = regs->rv.x[10];
++
++		/* Avoid additional syscall restarting */
++		regs->cause = PT_CAUSE_NONE;
++
++		switch (retval) {
++		case -ERESTARTNOHAND:
++		case -ERESTARTSYS:
++		case -ERESTARTNOINTR:
++		case -ERESTART_RESTARTBLOCK:
++			regs->rv.x[10] = regs->orig_x0;
++			regs->rv.pc = restart_addr;
++			break;
++		}
++	}
++
++	if (get_signal(&ksig)) {
++		int ret;
++
++		if (regs->rv.pc == restart_addr &&
++		    (retval == -ERESTARTNOHAND ||
++		     retval == -ERESTART_RESTARTBLOCK ||
++		     (retval == -ERESTARTSYS &&
++		      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
++			regs->rv.x[10] = -EINTR;
++			regs->rv.pc = continue_addr;
++		}
++		rseq_signal_deliver(&ksig, regs);
++		ret = rv64_setup_rt_frame(&ksig, sigmask_to_save(), regs);
++		signal_setup_done(ret, &ksig, 0);
++		return;
++	}
++
++	if (syscall && regs->rv.pc == restart_addr &&
++	    retval == -ERESTART_RESTARTBLOCK)
++		regs->rv.x[17] = __NR_restart_syscall;
++
++	restore_saved_sigmask();
++}
++
++static int __init rv64_init_signal_minsigstksz(void)
++{
++	rv64_signal_minsigstksz = rv64_frame_size();
++	return 0;
++}
++arch_initcall(rv64_init_signal_minsigstksz);
++
++/* ---- the system call table ---- */
++
++long rv64_sys_call(struct pt_regs *regs, long nr)
++{
++	switch (nr) {
++	case __NR_fcntl:
++		return rv64_fcntl(regs);
++	case __NR_openat:
++		return rv64_openat(regs);
++	case __NR_rt_sigaction:
++		return rv64_rt_sigaction(regs);
++	case __NR_rt_sigreturn:
++		return rv64_rt_sigreturn(regs);
++	case __NR_uname:
++		return rv64_newuname(regs);
++	case 258:	/* riscv_hwprobe */
++		return -ENOSYS;
++	case 259:	/* riscv_flush_icache */
++		return 0;
++	}
++	if (nr >= 0 && nr < NR_syscalls) {
++		nr = array_index_nospec(nr, NR_syscalls);
++		return ((syscall_t)sys_call_table[nr])(regs);
++	}
++	return -ENOSYS;
++}
++
++/* ---- /proc/cpuinfo and show_regs ---- */
++
++int rv64_cpuinfo_show(struct seq_file *m, unsigned long cpu_id)
++{
++	seq_printf(m, "processor\t: %lu\n", cpu_id);
++	seq_printf(m, "hart\t\t: %lu\n", cpu_id);
++	seq_puts(m, "isa\t\t: rv64imafdc_zicntr_zicsr_zifencei_zihpm_zba_zbb_zbc_zbs\n");
++	seq_puts(m, "mmu\t\t: sv48\n");
++	seq_puts(m, "uarch\t\t: kwemu,rv64-interp\n\n");
++	return 0;
++}
++
++void rv64_show_regs(struct pt_regs *regs)
++{
++	int i;
++
++	pr_cont("riscv64 pc : %016llx ra : %016llx sp : %016llx\n",
++		regs->rv.pc, regs->rv.x[1], regs->rv.x[2]);
++	for (i = 3; i < 32; i += 3)
++		pr_cont(" x%-2d %016llx x%-2d %016llx x%-2d %016llx\n",
++			i, regs->rv.x[i], i + 1, i + 1 < 32 ? regs->rv.x[i + 1] : 0,
++			i + 2, i + 2 < 32 ? regs->rv.x[i + 2] : 0);
++}
+diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
+--- a/arch/wasm/kernel/signal.c
++++ b/arch/wasm/kernel/signal.c
+@@ -29,6 +29,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/x86.h>
++#include <asm/rv64.h>
+ 
+ struct rt_sigframe {
+ 	struct siginfo info;
+@@ -278,6 +279,12 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
+ 		x86_do_signal_or_restart(regs);
+ 		return;
+ 	}
++#endif
++#ifdef CONFIG_WASM_RV64
++	if (pt_regs_is_rv64(regs)) {
++		rv64_do_signal_or_restart(regs);
++		return;
++	}
+ #endif
+ 	struct ksignal ksig;
+ 	bool syscall = (regs->cause == PT_CAUSE_SYSCALL);
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -23,6 +23,7 @@
+ #include <asm/tlbflush.h>
+ #include <asm/wasm.h>
+ #include <asm/x86.h>
++#include <asm/rv64.h>
+ 
+ /*
+  * Instructions per slice; timers, host IRQs and the host yield are checked
+@@ -94,7 +95,7 @@ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+ 	if (show_unhandled_signals && unhandled_signal(current, signo))
+ 		pr_info_ratelimited("%s[%d]: unhandled trap sig=%d pc=%llx addr=%lx insn=%llx\n",
+ 				    current->comm, task_pid_nr(current), signo,
+-				    regs->user.pc, addr,
++				    (unsigned long long)instruction_pointer(regs), addr,
+ 				    (unsigned long long)wasm_kw_cpu->ev.insn);
+ 	force_sig_fault(signo, code, (void __user *)addr);
+ 	local_irq_disable();
+@@ -234,8 +235,8 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 		switch (ev) {
+ 		case KW_EV_SYSCALL:
+ 			do_syscall(regs);
+-			/* An execve() of an x86-64 program (asm/x86.h). */
+-			if (unlikely(pt_regs_is_x86(regs)))
++			/* An execve() of an x86-64 or riscv64 program. */
++			if (unlikely(pt_regs_is_x86(regs) || pt_regs_is_rv64(regs)))
+ 				return;
+ 			break;
+ 		case KW_EV_FAULT:
+@@ -524,6 +525,95 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ }
+ #endif /* CONFIG_WASM_X86 */
+ 
++#ifdef CONFIG_WASM_RV64
++/*
++ * A riscv64 task's system call: number in a7, arguments in a0..a5, the
++ * result in a0 (kernel/rv64.c has the table). The arguments go to the slots
++ * the generic handlers read (orig_x0, user.x[1..5]) after the entry work,
++ * which may have changed them (a tracer, seccomp).
++ */
++static void rv64_do_syscall(struct pt_regs *regs)
++{
++	struct kw_rv64_regs *r = &regs->rv;
++	long nr = (long)r->x[17];
++	int i;
++
++	regs->orig_x0 = r->x[10];
++	regs->syscallno = nr;
++	regs->cause = PT_CAUSE_SYSCALL;
++
++	if (nr == NO_SYSCALL)
++		r->x[10] = -ENOSYS;
++
++	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
++	    nr != NO_SYSCALL) {
++		regs->user.x[0] = regs->orig_x0;
++		for (i = 1; i < 6; i++)
++			regs->user.x[i] = r->x[10 + i];
++		r->x[10] = rv64_sys_call(regs, nr);
++	}
++
++	syscall_exit_to_user_mode(regs);
++}
++
++static void rv64_user_mode_loop(struct pt_regs *regs)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++	unsigned int ev;
++
++	for (;;) {
++		regs->cause = PT_CAUSE_NONE;
++
++		if (unlikely(READ_ONCE(kw_park_users)))
++			kw_park_user();
++
++		/* LR/SC: every return to user mode clears the reservation. */
++		kw_clear_reservation(cpu);
++
++#ifdef CONFIG_SMP
++		trace_hardirqs_on();
++		kw_irq_flags_set(ARCH_IRQ_ENABLED);
++#else
++		local_irq_enable();
++#endif
++		ev = kw_rv64_run(cpu, &regs->rv);
++		local_irq_disable();
++
++		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
++			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++
++		switch (ev) {
++		case KW_EV_SYSCALL:
++			rv64_do_syscall(regs);
++			/* An execve() of an arm64 or x86-64 program. */
++			if (unlikely(!pt_regs_is_rv64(regs)))
++				return;
++			break;
++		case KW_EV_FAULT:
++			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
++			break;
++		case KW_EV_ILLEGAL:
++			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->rv.pc);
++			break;
++		case KW_EV_BREAKPOINT:
++			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->rv.pc);
++			break;
++		case KW_EV_MISALIGNED:
++			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
++			break;
++		case KW_EV_BUDGET:
++		case KW_EV_INTERRUPT:
++			do_user_interrupt(regs);
++			cpu->budget = KW_SLICE;
++			break;
++		default:
++			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->rv.pc);
++			break;
++		}
++	}
++}
++#endif /* CONFIG_WASM_RV64 */
++
+ /*
+  * The "return to user" path of every user task: the loop of its ISA,
+  * then the other one's when an execve() changed it.
+@@ -536,6 +626,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 			x86_user_mode_loop(regs);
+ 			continue;
+ 		}
++#endif
++#ifdef CONFIG_WASM_RV64
++		if (pt_regs_is_rv64(regs)) {
++			rv64_user_mode_loop(regs);
++			continue;
++		}
+ #endif
+ 		a64_user_mode_loop(regs);
+ 	}
+diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
+--- a/arch/wasm/mm/sigpage.c
++++ b/arch/wasm/mm/sigpage.c
+@@ -134,6 +134,11 @@ static int __init sigpage_init(void)
+ 	insn = page_address(sigpage);
+ 	insn[0] = 0xd2801168;	/* mov x8, #139 (__NR_rt_sigreturn) */
+ 	insn[1] = 0xd4000001;	/* svc #0 */
++#ifdef CONFIG_WASM_RV64
++	/* riscv64 tasks return here (RV64_SIGRET_OFF, kernel/rv64.c). */
++	insn[4] = 0x08b00893;	/* li a7, 139 (__NR_rt_sigreturn) */
++	insn[5] = 0x00000073;	/* ecall */
++#endif
+ #ifdef CONFIG_WASM_X86
+ 	vdso64_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+ 	if (!vdso64_page)
