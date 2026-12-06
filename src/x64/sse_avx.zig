@@ -69,6 +69,18 @@ inline fn setLane16(v: *[4]u64, i: usize, val: u16) void {
     v[i >> 2] = (v[i >> 2] & ~(@as(u64, 0xffff) << sh)) | (@as(u64, val) << sh);
 }
 
+/// PCMPEQB/W/D on 64 bits at once: all ones in each `bits`-wide lane where
+/// x and y are equal there. (The lanes' low bits are added to all ones but
+/// the top one: the top bit of a lane then says whether x ^ y is nonzero in it.)
+inline fn eqLanes(comptime bits: u8, x: u64, y: u64) u64 {
+    const lane: u64 = comptime (@as(u64, 1) << @intCast(bits - 1)) * 2 - 1;
+    const ones: u64 = comptime std.math.maxInt(u64) / lane; // 1 in each lane
+    const top: u64 = comptime ones << @intCast(bits - 1);
+    const v = x ^ y;
+    const nonzero = ((v & ~top) +% ~top) | v;
+    return ((~nonzero & top) >> @intCast(bits - 1)) *% lane;
+}
+
 inline fn getLane8(v: [4]u64, i: usize) u8 {
     return @truncate(v[i >> 3] >> @intCast((i & 7) * 8));
 }
@@ -549,15 +561,15 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x74 => {
-            for (0..nbytes) |i| setLane8(&out, i, if (getLane8(a, i) == getLane8(b, i)) 0xff else 0);
+            for (0..nbytes / 8) |i| out[i] = eqLanes(8, a[i], b[i]);
             return out;
         },
         0x75 => {
-            for (0..nbytes / 2) |i| setLane16(&out, i, if (getLane16(a, i) == getLane16(b, i)) 0xffff else 0);
+            for (0..nbytes / 8) |i| out[i] = eqLanes(16, a[i], b[i]);
             return out;
         },
         0x76 => {
-            for (0..nbytes / 4) |i| setLane32(&out, i, if (getLane32(a, i) == getLane32(b, i)) 0xffff_ffff else 0);
+            for (0..nbytes / 8) |i| out[i] = eqLanes(32, a[i], b[i]);
             return out;
         },
         0xd1 => {
@@ -1484,9 +1496,11 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             0xd7 => {
                 if (!insn.isReg()) return c.ill(s, insn.rawWord());
                 const src = c.getYmm(r, insn.rmField());
+                // (the top bits of 8 bytes gathered by one multiplication)
                 var mask: u32 = 0;
-                for (0..nbytes) |i| {
-                    if ((getLane8(src, i) & 0x80) != 0) mask |= @as(u32, 1) << @intCast(i);
+                for (0..nbytes / 8) |i| {
+                    const top = src[i] & 0x8080_8080_8080_8080;
+                    mask |= @as(u32, @intCast((top *% 0x0002_0408_1020_4081) >> 56)) << @intCast(i * 8);
                 }
                 c.setGpr(r, dst, 32, true, mask);
                 return .next;
