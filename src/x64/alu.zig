@@ -62,6 +62,10 @@ pub fn writeRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8, val: u64) c.Error
 }
 
 pub fn setLogicFlags(r: *c.Regs, res: u64, size: u8) void {
+    logicFlags(r, res, size);
+}
+
+inline fn logicFlags(r: *c.Regs, res: u64, size: u8) void {
     const m = widthMask(size);
     const v = res & m;
     var f = r.rflags & ~(c.CF | c.OF | c.SF | c.ZF | c.PF | c.AF);
@@ -72,6 +76,10 @@ pub fn setLogicFlags(r: *c.Regs, res: u64, size: u8) void {
 }
 
 pub fn addWithCarry(r: *c.Regs, a: u64, b: u64, carry_in: u1, size: u8) u64 {
+    return addFlags(r, a, b, carry_in, size);
+}
+
+inline fn addFlags(r: *c.Regs, a: u64, b: u64, carry_in: u1, size: u8) u64 {
     const m = widthMask(size);
     const sb = signBit(size);
     const ua = a & m;
@@ -95,6 +103,10 @@ pub fn addWithCarry(r: *c.Regs, a: u64, b: u64, carry_in: u1, size: u8) u64 {
 }
 
 pub fn subWithBorrow(r: *c.Regs, a: u64, b: u64, borrow_in: u1, size: u8) u64 {
+    return subFlags(r, a, b, borrow_in, size);
+}
+
+inline fn subFlags(r: *c.Regs, a: u64, b: u64, borrow_in: u1, size: u8) u64 {
     const m = widthMask(size);
     const sb = signBit(size);
     const ua = a & m;
@@ -141,6 +153,40 @@ pub fn aluOp(r: *c.Regs, op: u3, dst: u64, src: u64, size: u8) struct { val: u64
         },
         7 => .{ .val = subWithBorrow(r, dst, src, 0, size), .write = false },
     };
+}
+
+/// aluOp for an operation and a width known at compile time, inlined: the
+/// same formulas (logicFlags, addFlags, subFlags) with the width's masks
+/// folded, and no call. The result; a compare (op 7) writes nothing. For
+/// the decoded tier's hot forms (opexec.zig, aluSized).
+pub inline fn aluOpSized(r: *c.Regs, comptime op: u3, comptime size: u8, dst: u64, src: u64) u64 {
+    const cin: u1 = @truncate(r.rflags & 1);
+    switch (op) {
+        0 => return addFlags(r, dst, src, 0, size),
+        1 => {
+            const v = (dst | src) & widthMask(size);
+            logicFlags(r, v, size);
+            return v;
+        },
+        2 => return addFlags(r, dst, src, cin, size),
+        3 => return subFlags(r, dst, src, cin, size),
+        4 => {
+            const v = (dst & src) & widthMask(size);
+            logicFlags(r, v, size);
+            return v;
+        },
+        5, 7 => return subFlags(r, dst, src, 0, size),
+        6 => {
+            const v = (dst ^ src) & widthMask(size);
+            logicFlags(r, v, size);
+            return v;
+        },
+    }
+}
+
+/// setLogicFlags for a width known at compile time, inlined.
+pub inline fn setLogicFlagsSized(r: *c.Regs, res: u64, comptime size: u8) void {
+    logicFlags(r, res, size);
 }
 
 fn readVaSized(s: c.St, va: u64, size: u8) c.Error!u64 {

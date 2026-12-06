@@ -425,13 +425,21 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const blk_va = if ((blk.pc >> 32) == 0x8000_0000) blk.pc & 0xffff_ffff else blk.pc;
         const raw_base: [*]const u8 = @ptrCast(first_op + blk.n);
         const vpage = blk_va & ~page_mask;
-        const res = opexec.runOps(o, first_op, raw_base, regs, cpu, blk_va, vpage, blk.ninsn, cap);
+        // (runOps goes on with further blocks where it can: the block, the
+        // budget and the allowance are those of the last one it ran)
+        var ch: opexec.Chain = .{ .blk = blk, .left = left, .cap = cap };
+        const res = opexec.runOps(o, first_op, raw_base, regs, cpu, blk_va, vpage, blk.ninsn, &ch);
+        blk = ch.blk;
+        first_op = arena + cpu.opIndex(blk.op);
+        left = ch.left;
+        cap = ch.cap;
+        const end_va = if ((blk.pc >> 32) == 0x8000_0000) blk.pc & 0xffff_ffff else blk.pc;
         const passes = cap - res.left;
         left -= passes;
         if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
 
         if (res.next == .done) {
-            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
+            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, end_va);
             _ = epochCheck(cpu);
             continue;
         }
@@ -439,7 +447,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (res.next == .side) {
             left += blk.ninsn - (k + 1);
             cpu.finishSmc();
-            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
+            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, end_va);
             _ = epochCheck(cpu);
             continue;
         }

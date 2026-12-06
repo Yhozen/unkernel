@@ -1029,6 +1029,21 @@ pub const Cpu = extern struct {
         return self.lookupSlow(D, set, pc);
     }
 
+    /// lookupIn where the block is in the cache and its page's translation
+    /// has not changed; null where lookupIn would do more than that.
+    pub inline fn lookupFast(self: *Cpu, comptime D: type, pc: u64) ?*Block {
+        const set = blockSetFor(isX86(D), pc);
+        const va = if (isX86(D)) keyVa(pc) else pc;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast((va >> page_shift) & (tlb_n - 1))) ..][0..2];
+        const g0 = x[0].gen;
+        const g1 = x[1].gen;
+        const b0 = &self.priv.blocks[set];
+        if (b0.pc == pc and (b0.tgen == g0 or b0.tgen == g1)) return b0;
+        const b1 = &self.priv.blocks[set + 1];
+        if (b1.pc == pc and (b1.tgen == g0 or b1.tgen == g1)) return b1;
+        return null;
+    }
+
     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
         count(self, "lookups_slow", 1);
         try D.check(pc);

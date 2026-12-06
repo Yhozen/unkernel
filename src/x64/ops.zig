@@ -361,6 +361,13 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x50...0x57 => if (insn.op_size != 16) {
                 return .{ .op = .{ .h = .push_r, .d = insn.opReg(), .sz = insn.op_size, .len = insn.len, .off = off }, .ends = false };
             },
+            // cwde, cdqe: rAX sign-extended from its lower half (cbw stays generic, as the 16-bit movsx forms).
+            0x98 => if (insn.op_size == 32 or insn.op_size == 64) {
+                return .{
+                    .op = .{ .h = .movsx_rr, .d = c.RAX, .e = c.RAX, .sz = insn.op_size, .len = insn.len, .aux = insn.op_size / 2, .off = off },
+                    .ends = false,
+                };
+            },
             0x58...0x5f => if (insn.op_size != 16) {
                 return .{ .op = .{ .h = .pop_r, .d = insn.opReg(), .sz = insn.op_size, .len = insn.len, .off = off }, .ends = false };
             },

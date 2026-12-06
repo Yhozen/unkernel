@@ -162,12 +162,8 @@ pub inline fn parity8(v: u8) u64 {
     return if ((@popCount(v) & 1) == 0) PF else 0;
 }
 
-pub inline fn evalCc(rflags: u64, cc: u4) bool {
-    const cf = (rflags & CF) != 0;
-    const zf = (rflags & ZF) != 0;
-    const sf = (rflags & SF) != 0;
-    const of = (rflags & OF) != 0;
-    const pf = (rflags & PF) != 0;
+/// Condition `cc` on the five flags it may read.
+fn ccOf(cc: u4, cf: bool, pf: bool, zf: bool, sf: bool, of: bool) bool {
     return switch (cc) {
         0 => of,
         1 => !of,
@@ -186,6 +182,28 @@ pub inline fn evalCc(rflags: u64, cc: u4) bool {
         14 => zf or (sf != of),
         15 => !zf and (sf == of),
     };
+}
+
+/// Per condition, a bit for each combination of the five flags (bit index:
+/// CF | PF << 1 | ZF << 2 | SF << 3 | OF << 4), from ccOf at compile time.
+const cc_table: [16]u32 = blk: {
+    @setEvalBranchQuota(10000);
+    var t: [16]u32 = undefined;
+    for (0..16) |cc| {
+        var m: u32 = 0;
+        for (0..32) |i| {
+            if (ccOf(@intCast(cc), i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, i & 16 != 0)) m |= @as(u32, 1) << @intCast(i);
+        }
+        t[cc] = m;
+    }
+    break :blk t;
+};
+
+/// Whether condition `cc` holds: a table bit, no branch (the decoded tier
+/// evaluates one per conditional jump, cmov and setcc).
+pub inline fn evalCc(rflags: u64, cc: u4) bool {
+    const i: u5 = @truncate((rflags & 1) | ((rflags >> 1) & 2) | ((rflags >> 4) & 0xc) | ((rflags >> 7) & 0x10));
+    return (cc_table[cc] >> i) & 1 != 0;
 }
 
 pub inline fn getGpr(r: *const Regs, idx: u4, size: u8, has_rex: bool) u64 {

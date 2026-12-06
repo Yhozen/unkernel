@@ -9,6 +9,7 @@ const so = @import("simd_ops.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
 const kwemu = @import("../emu/kwemu.zig");
+const jc = @import("../emu/jitcore.zig");
 const Op = ops.Op;
 const Cpu = kwemu.Cpu;
 const Regs = c.Regs;
@@ -79,6 +80,16 @@ fn countEncoding(cpu: *Cpu, key: u64, from_jit: bool) void {
 }
 
 pub const Next = enum { done, side, fault, trap, cross };
+
+/// What runOps and tier.run share about the block being run: runOps goes on
+/// with the next block itself where it can (see the end of its loop), so the
+/// block, the budget left after it was charged, and the self-loop allowance
+/// its pass started with are run's again when runOps returns.
+pub const Chain = struct {
+    blk: *kwemu.Block,
+    left: u64,
+    cap: u64,
+};
 
 pub const Result = struct {
     next: Next,
@@ -891,55 +902,150 @@ fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const 
     return null;
 }
 
+// The fast path of runOps. A long-mode task with alignment checks off (the
+// state of every 64-bit program that has not set EFLAGS.AC) needs none of
+// what the general handlers do around each access: no segment has a base
+// or a limit but FS and GS, and no access raises #AC. `fast` in runOps says
+// so, and the handlers of the commonest ops then take the short way below
+// for an address in `lm_fast_top`; anything else (another mode, AC set, the
+// address-size prefix, an address near or past the canonical boundary)
+// takes the general code, which decides the exception.
+//
+// beginInstruction() resets what one instruction may leave for the next
+// (the access's segment, RF, the interrupt shadow). Ops of the fast path
+// change none of the three, so after one of them it is not called again
+// (`dirty`).
+
+/// An address below this is canonical together with the last byte of any
+/// scalar access at it: one compare for both of readMem's canonical checks.
+const lm_fast_top: u64 = 0x0000_7fff_ffff_f000;
+
+/// calcEa in long mode without the address-size prefix: no segment
+/// bookkeeping, FS's base where the operand has the FS prefix.
+inline fn eaLm(r: *const Regs, op: Op) u64 {
+    const base_code: u8 = op.e & 0x1f;
+    const idx_code: u8 = op.aux & 0x1f;
+    var addr: u64 = op.imm;
+    if (base_code < 16) addr +%= r.gpr[base_code];
+    if (idx_code < 16) addr +%= r.gpr[idx_code] << @as(u6, @truncate((op.e >> 5) & 3));
+    if ((op.aux & 0x20) != 0) addr +%= r.fs_base;
+    return addr;
+}
+
+inline fn sizeIndex(size: u8) u2 {
+    return switch (size) {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        else => 3,
+    };
+}
+
+/// alu.aluOp and the write of its result, with the operation and the width
+/// as cases known at compile time: each of the 32 is straight-line code.
+inline fn aluSized(r: *Regs, dst: u8, op: u3, size: u8, a: u64, b: u64) void {
+    switch (@as(u5, op) | @as(u5, sizeIndex(size)) << 3) {
+        inline else => |k| {
+            const cop: u3 = comptime @truncate(k);
+            const csz: u8 = comptime @as(u8, 8) << @as(u2, @truncate(k >> 3));
+            const res = alu.aluOpSized(r, cop, csz, a, b);
+            if (cop != 7) writeGprSized(r, dst, csz, res);
+        },
+    }
+}
+
+/// alu.setLogicFlags with the width as a case known at compile time.
+inline fn logicFlagsSized(r: *Regs, v: u64, size: u8) void {
+    switch (sizeIndex(size)) {
+        inline else => |k| alu.setLogicFlagsSized(r, v, comptime @as(u8, 8) << k),
+    }
+}
+
 pub fn runOps(
     start_op: [*]const Op,
-    first_op: [*]const Op,
-    raw_base: [*]const u8,
+    first_op_in: [*]const Op,
+    raw_base_in: [*]const u8,
     r: *Regs,
     cpu: *Cpu,
     block_pc: u64,
-    vpage: u64,
-    ninsn: u16,
-    cap_in: u64,
+    vpage_in: u64,
+    ninsn_in: u16,
+    ch: *Chain,
 ) Result {
     var o = start_op;
-    var cap = cap_in;
+    var first_op = first_op_in;
+    var raw_base = raw_base_in;
+    var vpage = vpage_in;
+    var ninsn = ninsn_in;
+    var cap = ch.cap;
     const is_compat = r.is_compat != 0;
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = r, .h = h, .m = cpu };
-    const block_key = block_pc | (@as(u64, @intFromBool(is_compat)) << 63);
+    var block_key = block_pc | (@as(u64, @intFromBool(is_compat)) << 63);
+    const arena = cpu.opArena(Op);
 
+    // (the 32 inlined cases of aluSized, three times, are past the default quota)
+    @setEvalBranchQuota(20000);
+    // (the fast path: see above runOps)
+    var dirty = true;
+    var fast = false;
     while (true) {
-        c.beginInstruction(s);
+        if (dirty) {
+            c.beginInstruction(s);
+            fast = !is_compat and (r.rflags & 0x40000) == 0;
+        }
+        dirty = true;
         if (kwemu.stats_on) cpu.priv.stats.op_hist[@intFromEnum(o[0].h)] += 1;
-        switch (o[0].h) {
-            .nop => {},
+        var pass: enum { on, done, side } = .on;
+        sw: switch (o[0].h) {
+            .nop => {
+                dirty = false;
+            },
             .mov_rr => {
                 writeGprSized(r, o[0].d, o[0].sz, readGprCode(r, o[0].e));
+                dirty = false;
             },
             .mov_ri => {
                 writeGprSized(r, o[0].d, o[0].sz, o[0].imm);
+                dirty = false;
             },
             .movzx_rr => {
                 const raw = readGprCode(r, o[0].e);
                 const val = if (o[0].aux == 8) (raw & 0xff) else (raw & 0xffff);
                 writeGprSized(r, o[0].d, o[0].sz, val);
+                dirty = false;
             },
             .movsx_rr => {
                 const raw = readGprCode(r, o[0].e);
                 const val = sextVal(raw, o[0].aux);
                 writeGprSized(r, o[0].d, o[0].sz, val);
+                dirty = false;
             },
             .alu_rr => {
-                const res = alu.aluOp(r, @truncate(o[0].aux), readGprCode(r, o[0].d), readGprCode(r, o[0].e), o[0].sz);
-                if (res.write) writeGprSized(r, o[0].d, o[0].sz, res.val);
+                aluSized(r, o[0].d, @truncate(o[0].aux), o[0].sz, readGprCode(r, o[0].d), readGprCode(r, o[0].e));
+                dirty = false;
             },
             .alu_ri => {
-                const res = alu.aluOp(r, @truncate(o[0].aux), readGprCode(r, o[0].d), o[0].imm, o[0].sz);
-                if (res.write) writeGprSized(r, o[0].d, o[0].sz, res.val);
+                aluSized(r, o[0].d, @truncate(o[0].aux), o[0].sz, readGprCode(r, o[0].d), o[0].imm);
+                dirty = false;
             },
-            .alu_m => {
+            .alu_m => am: {
                 const op = o[0];
+                if (fast and (op.e & 0x80) == 0) {
+                    const fva = eaLm(r, op);
+                    if (fva < lm_fast_top) {
+                        const value: u64 = switch (sizeIndex(op.sz)) {
+                            0 => cpu.load(u8, fva) catch |err| return accessError(s, err, o, cap),
+                            1 => cpu.load(u16, fva) catch |err| return accessError(s, err, o, cap),
+                            2 => cpu.load(u32, fva) catch |err| return accessError(s, err, o, cap),
+                            3 => cpu.load(u64, fva) catch |err| return accessError(s, err, o, cap),
+                        };
+                        const dst = op.d & 31;
+                        aluSized(r, dst, @truncate(op.d >> 5), op.sz, readGprCode(r, dst), value);
+                        dirty = false;
+                        break :am;
+                    }
+                }
                 const va = calcEa(s, op);
                 const value = readScalar(s, va, op.sz) catch |err| return accessError(s, err, o, cap);
                 const dst = op.d & 31;
@@ -966,27 +1072,34 @@ pub fn runOps(
                     };
                     if (cpu.priv.smc != 0) {
                         r.rip = next_pc;
-                        return .{ .next = .side, .op = o, .left = cap };
+                        pass = .side;
+                        break :sw;
                     }
                 }
             },
             .test_rr => {
-                alu.setLogicFlags(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
+                logicFlagsSized(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
+                dirty = false;
             },
             .test_ri => {
-                alu.setLogicFlags(r, readGprCode(r, o[0].d) & o[0].imm, o[0].sz);
+                logicFlagsSized(r, readGprCode(r, o[0].d) & o[0].imm, o[0].sz);
+                dirty = false;
             },
             .shift_ri => {
                 execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);
+                dirty = false;
             },
             .shift_rc => {
                 execShiftOp(r, o[0].d, o[0].aux, o[0].sz, r.gpr[c.RCX] & 0xff);
+                dirty = false;
             },
             .imul_rr => {
                 execImul(r, o[0].d, r.gpr[o[0].d], r.gpr[o[0].e], o[0].sz);
+                dirty = false;
             },
             .imul_ri => {
                 execImul(r, o[0].d, r.gpr[o[0].e], o[0].imm, o[0].sz);
+                dirty = false;
             },
             .neg_not_r => {
                 if (o[0].aux == 0) {
@@ -995,6 +1108,7 @@ pub fn runOps(
                     const res = alu.subWithBorrow(r, 0, r.gpr[o[0].d], 0, o[0].sz);
                     writeGprSized(r, o[0].d, o[0].sz, res);
                 }
+                dirty = false;
             },
             .inc_dec_r => {
                 const old_cf = r.rflags & c.CF;
@@ -1004,6 +1118,7 @@ pub fn runOps(
                     alu.addWithCarry(r, r.gpr[o[0].d], 1, 0, o[0].sz);
                 r.rflags = (r.rflags & ~c.CF) | old_cf;
                 writeGprSized(r, o[0].d, o[0].sz, res);
+                dirty = false;
             },
             .cmov_rr => {
                 if (c.evalCc(r.rflags, @truncate(o[0].aux))) {
@@ -1011,19 +1126,37 @@ pub fn runOps(
                 } else if (o[0].sz == 32) {
                     r.gpr[o[0].d] &= 0xffff_ffff;
                 }
+                dirty = false;
             },
             .setcc_r => {
                 const v: u64 = @intFromBool(c.evalCc(r.rflags, @truncate(o[0].aux)));
                 writeGpr8Code(r, o[0].d, v);
+                dirty = false;
             },
             .bit_r => {
                 execBit(r, o[0]);
             },
             .lea_m => {
+                // (calcEa names segment 0 for an lea: nothing to reset after it)
                 const ea = calcEa(s, o[0]);
                 writeGprSized(r, o[0].d, o[0].sz, ea);
+                dirty = false;
             },
-            .load_u => {
+            .load_u => lu: {
+                if (fast and (o[0].e & 0x80) == 0) {
+                    const fva = eaLm(r, o[0]);
+                    if (fva < lm_fast_top) {
+                        const val: u64 = switch (@as(u2, @truncate(o[0].aux >> 6))) {
+                            0 => cpu.load(u8, fva) catch |err| return accessError(s, err, o, cap),
+                            1 => cpu.load(u16, fva) catch |err| return accessError(s, err, o, cap),
+                            2 => cpu.load(u32, fva) catch |err| return accessError(s, err, o, cap),
+                            3 => cpu.load(u64, fva) catch |err| return accessError(s, err, o, cap),
+                        };
+                        writeGprSized(r, o[0].d, o[0].sz, val);
+                        dirty = false;
+                        break :lu;
+                    }
+                }
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
@@ -1035,7 +1168,21 @@ pub fn runOps(
                 };
                 writeGprSized(r, o[0].d, o[0].sz, val);
             },
-            .load_s => {
+            .load_s => ls: {
+                if (fast and (o[0].e & 0x80) == 0) {
+                    const fva = eaLm(r, o[0]);
+                    if (fva < lm_fast_top) {
+                        const val: u64 = switch (@as(u2, @truncate(o[0].aux >> 6))) {
+                            0 => sextVal(cpu.load(u8, fva) catch |err| return accessError(s, err, o, cap), 8),
+                            1 => sextVal(cpu.load(u16, fva) catch |err| return accessError(s, err, o, cap), 16),
+                            2 => sextVal(cpu.load(u32, fva) catch |err| return accessError(s, err, o, cap), 32),
+                            3 => cpu.load(u64, fva) catch |err| return accessError(s, err, o, cap),
+                        };
+                        writeGprSized(r, o[0].d, o[0].sz, val);
+                        dirty = false;
+                        break :ls;
+                    }
+                }
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
@@ -1048,7 +1195,26 @@ pub fn runOps(
                 const bits: u8 = @as(u8, 8) << wlog;
                 writeGprSized(r, o[0].d, o[0].sz, sextVal(raw, bits));
             },
-            .store_r => {
+            .store_r => sr: {
+                if (fast and (o[0].e & 0x80) == 0) {
+                    const fva = eaLm(r, o[0]);
+                    if (fva < lm_fast_top) {
+                        const fv = readGprCode(r, o[0].d);
+                        switch (@as(u2, @truncate(o[0].aux >> 6))) {
+                            0 => cpu.store(u8, fva, @truncate(fv)) catch |err| return accessError(s, err, o, cap),
+                            1 => cpu.store(u16, fva, @truncate(fv)) catch |err| return accessError(s, err, o, cap),
+                            2 => cpu.store(u32, fva, @truncate(fv)) catch |err| return accessError(s, err, o, cap),
+                            3 => cpu.store(u64, fva, fv) catch |err| return accessError(s, err, o, cap),
+                        }
+                        if (cpu.priv.smc != 0) {
+                            r.rip = vpage + o[0].off + o[0].len;
+                            pass = .side;
+                            break :sw;
+                        }
+                        dirty = false;
+                        break :sr;
+                    }
+                }
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
@@ -1061,7 +1227,8 @@ pub fn runOps(
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
             },
             .store_i => {
@@ -1071,10 +1238,25 @@ pub fn runOps(
                 writeScalar(s, va, op.sz, ops.memoryImmediate(op)) catch |err| return accessError(s, err, o, cap);
                 if (cpu.priv.smc != 0) {
                     r.rip = next_pc;
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
             },
-            .push_r => {
+            .push_r => pu: {
+                if (fast and o[0].sz == 64) {
+                    const fsp = r.gpr[c.RSP] -% 8;
+                    if (fsp < lm_fast_top) {
+                        cpu.store(u64, fsp, r.gpr[o[0].d]) catch |err| return accessError(s, err, o, cap);
+                        r.gpr[c.RSP] = fsp;
+                        if (cpu.priv.smc != 0) {
+                            r.rip = vpage + o[0].off + o[0].len;
+                            pass = .side;
+                            break :sw;
+                        }
+                        dirty = false;
+                        break :pu;
+                    }
+                }
                 const step: u64 = o[0].sz >> 3;
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
                 if (o[0].sz == 32) {
@@ -1086,10 +1268,21 @@ pub fn runOps(
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
             },
-            .pop_r => {
+            .pop_r => po: {
+                if (fast and o[0].sz == 64) {
+                    const fsp = r.gpr[c.RSP];
+                    if (fsp < lm_fast_top) {
+                        const fv = cpu.load(u64, fsp) catch |err| return accessError(s, err, o, cap);
+                        r.gpr[c.RSP] = fsp +% 8;
+                        r.gpr[o[0].d] = fv;
+                        dirty = false;
+                        break :po;
+                    }
+                }
                 const step: u64 = o[0].sz >> 3;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
                 if (o[0].sz == 32) {
@@ -1182,7 +1375,8 @@ pub fn runOps(
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
             },
             .vec_op => {
@@ -1208,17 +1402,21 @@ pub fn runOps(
                         continue;
                     }
                     r.rip = tgt;
-                    return .{ .next = .done, .op = o, .left = cap };
+                    pass = .done;
+                    break :sw;
                 }
                 r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .jcc_side => {
                 if (c.evalCc(r.rflags, @truncate(o[0].d))) {
                     if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                     r.rip = o[0].imm;
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
+                dirty = false;
             },
             .jmp_f => {
                 const tgt = o[0].imm;
@@ -1230,14 +1428,18 @@ pub fn runOps(
                     continue;
                 }
                 r.rip = tgt;
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .call_f => {
                 if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                 const step: u64 = o[0].sz >> 3;
                 const ret_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
-                if (o[0].sz == 32) {
+                if (fast and o[0].sz == 64 and new_sp < lm_fast_top) {
+                    cpu.store(u64, new_sp, ret_pc) catch |err| return accessError(s, err, o, cap);
+                    r.gpr[c.RSP] = new_sp;
+                } else if (o[0].sz == 32) {
                     c.writeMem(s, u32, c.segmentAddress(s, 3, new_sp), @truncate(ret_pc)) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp & 0xffff_ffff;
                 } else {
@@ -1247,7 +1449,8 @@ pub fn runOps(
                 if (cpu.priv.smc != 0) {
                     if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                     r.rip = o[0].imm;
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
                 const tgt = o[0].imm;
                 if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
@@ -1258,12 +1461,18 @@ pub fn runOps(
                     continue;
                 }
                 r.rip = tgt;
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .ret_op => {
                 const step: u64 = o[0].sz >> 3;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
-                if (o[0].sz == 32) {
+                if (fast and o[0].sz == 64 and sp < lm_fast_top) {
+                    const tgt = cpu.load(u64, sp) catch |err| return accessError(s, err, o, cap);
+                    if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
+                    r.gpr[c.RSP] = sp +% step;
+                    r.rip = tgt;
+                } else if (o[0].sz == 32) {
                     const tgt = c.readMem(s, u32, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);
                     if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                     r.gpr[c.RSP] = (sp +% step) & 0xffff_ffff;
@@ -1274,7 +1483,8 @@ pub fn runOps(
                     r.gpr[c.RSP] = sp +% step;
                     r.rip = tgt;
                 }
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .jmp_r, .jmp_m => {
                 const tgt = branchTarget(s, o[0]) catch |err| return accessError(s, err, o, cap);
@@ -1286,7 +1496,8 @@ pub fn runOps(
                     continue;
                 }
                 r.rip = tgt;
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .call_r, .call_m => {
                 const step: u64 = o[0].sz >> 3;
@@ -1303,7 +1514,8 @@ pub fn runOps(
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = tgt;
-                    return .{ .next = .side, .op = o, .left = cap };
+                    pass = .side;
+                    break :sw;
                 }
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                 if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
@@ -1312,7 +1524,8 @@ pub fn runOps(
                     continue;
                 }
                 r.rip = tgt;
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
             .generic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .step_cross => {
@@ -1335,10 +1548,58 @@ pub fn runOps(
                     continue;
                 }
                 r.rip = tgt;
-                return .{ .next = .done, .op = o, .left = cap };
+                pass = .done;
+                break :sw;
             },
         }
-        o += 1;
+        if (pass == .on) {
+            o += 1;
+            continue;
+        }
+        // A pass of the block is over and rip is where the guest goes on
+        // (`pass`: at its end, or a side exit after op o). What tier.run does
+        // between two blocks, here, when nothing but the next block's ops is
+        // due: a block of the cache's fast path that fits the budget and is
+        // neither compiled nor about to be. Anything else goes back to run.
+        chain: {
+            if (is_compat or cpu.priv.smc != 0 or cpu.priv.x64.debug_changed or r.interrupt_shadow != 0) break :chain;
+            if (!tier.quiet(cpu)) break :chain;
+            const pc = r.rip;
+            if (!c.canonical(pc)) break :chain;
+            const nb = cpu.lookupFast(tier.Blocks, pc) orelse break :chain;
+            const passes = ch.cap - cap;
+            var left = ch.left - passes;
+            if (pass == .side) left += ninsn - ((@intFromPtr(o) - @intFromPtr(first_op)) / @sizeOf(Op) + 1);
+            const nn: u64 = nb.ninsn;
+            if (nn > left) break :chain;
+            const nfirst = arena + cpu.opIndex(nb.op);
+            if (nfirst[0].h == .step_cross) break :chain;
+            left -= nn;
+            var ncap = left;
+            if (jc.enabled) {
+                const st = nb.jx.st;
+                if (st != jc.never) {
+                    if (st >= jc.compiled or st <= nn) break :chain;
+                    nb.jx.st = st - @as(u32, @intCast(nn));
+                    ncap = @min(left, nb.jx.st);
+                }
+                if (passes != 0) jc.loopDone(ch.blk, passes);
+            }
+            kwemu.count(cpu, "blocks", 1);
+            kwemu.count(cpu, "block_insns", nn);
+            ch.blk = nb;
+            ch.left = left;
+            ch.cap = ncap;
+            cap = ncap;
+            first_op = nfirst;
+            raw_base = @ptrCast(nfirst + nb.n);
+            block_key = pc;
+            vpage = pc & ~@as(u64, 0xfff);
+            ninsn = nb.ninsn;
+            o = nfirst;
+            continue;
+        }
+        return .{ .next = if (pass == .side) .side else .done, .op = o, .left = cap };
     }
 }
 
