@@ -1574,7 +1574,7 @@ pub fn runOps(
                     if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                     // A target among this block's own instructions: go on
                     // there (see inBlock).
-                    if (!is_compat and tgt -% vpage < 0x1000) {
+                    if (!is_compat and tgt >= block_key and tgt < ch.blk.end_pc) {
                         if (inBlock(o, first_op, ninsn, @truncate(tgt - vpage))) |q| {
                             const k = opNumber(o, first_op);
                             const j = opNumber(q, first_op);
