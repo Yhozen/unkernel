@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gabriel Perez <gabriel@garox.org>
+Date: Mon, 7 Dec 2026 12:24:21 -0300
+Subject: [PATCH] wasm: run static i386 programs on kwemu's x86 front end (no
+ CONFIG_COMPAT)
+
+kwemu already executes 32-bit x86 code (a code segment without the L bit,
+32-bit addresses, GDT TLS descriptors); the kernel had no i386 ABI. Add the
+part a static musl program needs (arch/wasm/kernel/x86_32.c):
+
+- a binfmt for ET_EXEC EM_386 ELF32 without PT_INTERP: segments, brk, a
+  32-bit argv/envp/auxv stack, TIF_X86 + TIF_X86_32 (TASK_SIZE 0xffffe000
+  so mmap stays below 4 GiB) and CS = __USER32_CS at start_thread;
+- int 0x80 from such a task goes through x86_32_table.h: the syscalls
+  whose arguments mean the same with each 32-bit register zero-extended,
+  and wrappers for 32-bit iovecs, mmap2, lseek/_llseek, terminal ioctls,
+  fcntl without record locks, uname (i686), wait4's rusage, struct
+  sigaction and set_thread_area; any other number is -ENOSYS;
+- no ia32 signal frames: a handler in an i386 task becomes SIGSEGV
+  (default actions work).
+---
+ arch/wasm/include/asm/elf.h         |   1 +
+ arch/wasm/include/asm/processor.h   |   8 +-
+ arch/wasm/include/asm/thread_info.h |   3 +
+ arch/wasm/include/asm/x86.h         |   2 +
+ arch/wasm/kernel/Makefile           |   2 +-
+ arch/wasm/kernel/traps.c            |   6 +-
+ arch/wasm/kernel/x86_32.c           | 508 ++++++++++++++++++++++++++++
+ arch/wasm/kernel/x86_32_table.h     |  93 +++++
+ arch/wasm/kernel/x86_signal.c       |   3 +-
+ arch/wasm/kernel/x86_sys.c          |   5 +
+ 10 files changed, 626 insertions(+), 5 deletions(-)
+ create mode 100644 arch/wasm/kernel/x86_32.c
+ create mode 100644 arch/wasm/kernel/x86_32_table.h
+
+diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
+--- a/arch/wasm/include/asm/elf.h
++++ b/arch/wasm/include/asm/elf.h
+@@ -134,6 +134,7 @@ do {									\
+ 		set_thread_flag(TIF_X86);				\
+ 	else								\
+ 		clear_thread_flag(TIF_X86);				\
++	clear_thread_flag(TIF_X86_32);					\
+ 	if (IS_ENABLED(CONFIG_WASM_RV64) && (ex).e_machine == EM_RISCV)	\
+ 		set_thread_flag(TIF_RV64);				\
+ 	else								\
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -25,10 +25,14 @@
+  */
+ #include <asm/thread_info.h>
+ #define TASK_SIZE_X86		((_AC(1, UL) << 47) - PAGE_SIZE)
++/* An i386 task (TIF_X86_32 too, x86_32.c): below 4 GiB, as x86's IA32 tasks. */
++#define TASK_SIZE_X86_32	(_AC(0xffffe000, UL))
+ #define TASK_SIZE_OF(tsk)	\
+-	(test_tsk_thread_flag(tsk, TIF_X86) ? TASK_SIZE_X86 : TASK_SIZE_MAX)
++	(test_tsk_thread_flag(tsk, TIF_X86_32) ? TASK_SIZE_X86_32 : \
++	 test_tsk_thread_flag(tsk, TIF_X86) ? TASK_SIZE_X86 : TASK_SIZE_MAX)
+ #define TASK_SIZE		\
+-	(test_thread_flag(TIF_X86) ? TASK_SIZE_X86 : TASK_SIZE_MAX)
++	(test_thread_flag(TIF_X86_32) ? TASK_SIZE_X86_32 : \
++	 test_thread_flag(TIF_X86) ? TASK_SIZE_X86 : TASK_SIZE_MAX)
+ #else
+ #define TASK_SIZE		TASK_SIZE_MAX
+ #endif
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -58,5 +58,8 @@ void arch_setup_new_exec(void);
+ /* CONFIG_WASM_RV64: the task runs riscv64 code (set at exec, asm/elf.h) */
+ #define TIF_RV64		20
+ #define _TIF_RV64		(1 << TIF_RV64)
++/* CONFIG_WASM_X86: an x86 task that runs i386 code (set at exec, x86_32.c) */
++#define TIF_X86_32		21
++#define _TIF_X86_32		(1 << TIF_X86_32)
+ 
+ #endif /* _ASM_WASM_THREAD_INFO_H */
+diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
+--- a/arch/wasm/include/asm/x86.h
++++ b/arch/wasm/include/asm/x86.h
+@@ -234,6 +234,8 @@ extern const struct user_regset_view x86_user_regset_view;
+ void x86_user_mode_loop(struct pt_regs *regs);
+ /* x86_signal.c */
+ void x86_do_signal_or_restart(struct pt_regs *regs);
++/* x86_32.c: an i386 task's int 0x80 */
++void i386_do_syscall(struct pt_regs *regs);
+ /* x86_sys.c (process setup) */
+ void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
+ void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -24,7 +24,7 @@ obj-y += time.o
+ obj-y += traps.o
+ obj-y += wasi.o
+ obj-$(CONFIG_WASM_RV64) += rv64.o
+-obj-$(CONFIG_WASM_X86) += x86_cpu.o x86_fpu.o x86_ptrace.o x86_signal.o x86_sys.o x86_syscall_table.o
++obj-$(CONFIG_WASM_X86) += x86_cpu.o x86_fpu.o x86_ptrace.o x86_signal.o x86_sys.o x86_syscall_table.o x86_32.o
+ 
+ # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
+ # given (path to libkwemu.a or kwemu.o), otherwise a stub that cannot run
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -291,7 +291,11 @@ static void x86_do_syscall(struct pt_regs *regs, u64 kind)
+ 	struct kw_x64_regs *r = &regs->x86;
+ 	long nr;
+ 
+-	/* int 0x80, SYSENTER or 32-bit code: no i386 syscall ABI (yet). */
++	/* an i386 task's int 0x80 (x86_32.c); SYSENTER, or int 0x80 from 64-bit code: none */
++	if (r->is_compat && kind == KW_SYSCALL_INT80 && test_thread_flag(TIF_X86_32)) {
++		i386_do_syscall(regs);
++		return;
++	}
+ 	if (kind != KW_SYSCALL_64 || r->is_compat) {
+ 		r->gpr[X64_RAX] = r->is_compat ? (u32)-ENOSYS : (u64)-ENOSYS;
+ 		return;
+diff --git a/arch/wasm/kernel/x86_32.c b/arch/wasm/kernel/x86_32.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/x86_32.c
+@@ -0,0 +1,508 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * i386 programs on kwemu's x86 front end (CONFIG_WASM_X86), without
++ * CONFIG_COMPAT: a loader for static ELF32 i386 executables and a small
++ * int 0x80 table.
++ *
++ * kwemu runs 32-bit code already (compat mode: a code segment without the
++ * L bit, 32-bit addresses, GDT TLS descriptors; src/x64). What the kernel
++ * lacked is the rest of an i386 ABI, which upstream gets from CONFIG_COMPAT
++ * (compat_binfmt_elf, the ia32 syscall table and its compat_sys_* entries,
++ * ia32 signal frames). This file is the part a static musl program needs:
++ *
++ *  - load_i386_binary: ET_EXEC, EM_386, no PT_INTERP. The task gets TIF_X86
++ *    and TIF_X86_32 (TASK_SIZE 0xffffe000, so mmap stays below 4 GiB), its
++ *    segments, a 32-bit argv/envp/auxv stack, and starts with CS = 0x23.
++ *  - i386_do_syscall: int 0x80 with the arguments in ebx, ecx, edx, esi,
++ *    edi, ebp, through x86_32_table[]. Only syscalls whose arguments mean
++ *    the same with 32-bit registers zero-extended are in it, plus a few
++ *    wrappers below (32-bit iovecs, mmap2, _llseek, set_thread_area,
++ *    struct sigaction, wait4's rusage, uname's machine). Any other number,
++ *    including those that would need compat structures (execve, socket
++ *    calls, ...), returns -ENOSYS.
++ *  - A signal with a handler is not delivered to an i386 task (there are
++ *    no ia32 signal frames): x86_signal.c makes it SIGSEGV. Default
++ *    actions (SIGPIPE, SIGINT, SIGKILL, ...) work.
++ *
++ * Copyright (C) 2026 Gabriel Perez <gabriel@garox.org>
++ */
++#include <linux/binfmts.h>
++#include <linux/elf.h>
++#include <linux/err.h>
++#include <linux/fcntl.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/random.h>
++#include <linux/resource.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/sched/task_stack.h>
++#include <linux/slab.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <linux/uio.h>
++#include <asm/ioctls.h>
++#include <linux/utsname.h>
++#include <linux/entry-common.h>
++#include <linux/nospec.h>
++#include <asm/ptrace.h>
++#include <asm/x86.h>
++
++/* ---- the loader ---- */
++
++static int i386_map(struct file *file, const struct elf32_phdr *p)
++{
++	unsigned long start = p->p_vaddr & PAGE_MASK, off = p->p_vaddr & ~PAGE_MASK;
++	unsigned long file_end = p->p_vaddr + p->p_filesz, mem_end = p->p_vaddr + p->p_memsz;
++	int prot = (p->p_flags & PF_R ? PROT_READ : 0) | (p->p_flags & PF_W ? PROT_WRITE : 0) |
++		   (p->p_flags & PF_X ? PROT_EXEC : 0);
++	unsigned long r;
++
++	if (p->p_filesz) {
++		r = vm_mmap(file, start, p->p_filesz + off, prot, MAP_PRIVATE | MAP_FIXED_NOREPLACE,
++			    p->p_offset - off);
++		if (IS_ERR_VALUE(r))
++			return (int)r;
++		if (r != start)
++			return -EINVAL;
++	}
++	if (p->p_memsz > p->p_filesz) {
++		unsigned long zero_end = PAGE_ALIGN(file_end), brk_start = p->p_filesz ? zero_end : start;
++
++		/* the rest of the last file page */
++		if (p->p_filesz && (file_end & ~PAGE_MASK) && (prot & PROT_WRITE) &&
++		    clear_user((void __user *)file_end, min(zero_end, mem_end) - file_end))
++			return -EFAULT;
++		if (PAGE_ALIGN(mem_end) > brk_start) {
++			int err = vm_brk_flags(brk_start, PAGE_ALIGN(mem_end) - brk_start,
++					       prot & PROT_EXEC ? VM_EXEC : 0);
++			if (err)
++				return err;
++		}
++	}
++	return 0;
++}
++
++/* argc, argv, envp and auxv as an i386 program reads them (u32 each) */
++static int i386_tables(struct linux_binprm *bprm, const struct elf32_hdr *eh, u32 phdr)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long p = bprm->p, sp, s;
++	u32 __user *u;
++	u8 rnd[16];
++	u32 u_rnd, u_plat, aux[2 * 20];
++	int i = 0, n;
++
++	p -= sizeof(rnd);
++	get_random_bytes(rnd, sizeof(rnd));
++	if (copy_to_user((void __user *)p, rnd, sizeof(rnd)))
++		return -EFAULT;
++	u_rnd = p;
++	p -= 5;
++	if (copy_to_user((void __user *)p, "i686", 5))
++		return -EFAULT;
++	u_plat = p;
++
++#define AUX(k, v) do { aux[i++] = (k); aux[i++] = (v); } while (0)
++	AUX(AT_HWCAP, 0x0383fbff);	/* fpu ... cmov mmx fxsr sse sse2 (cpuid 1 edx of a P4) */
++	AUX(AT_PAGESZ, PAGE_SIZE);
++	AUX(AT_CLKTCK, USER_HZ);
++	AUX(AT_PHDR, phdr);
++	AUX(AT_PHENT, sizeof(struct elf32_phdr));
++	AUX(AT_PHNUM, eh->e_phnum);
++	AUX(AT_BASE, 0);
++	AUX(AT_FLAGS, 0);
++	AUX(AT_ENTRY, eh->e_entry);
++	AUX(AT_UID, from_kuid_munged(current_user_ns(), current_uid()));
++	AUX(AT_EUID, from_kuid_munged(current_user_ns(), current_euid()));
++	AUX(AT_GID, from_kgid_munged(current_user_ns(), current_gid()));
++	AUX(AT_EGID, from_kgid_munged(current_user_ns(), current_egid()));
++	AUX(AT_SECURE, bprm->secureexec);
++	AUX(AT_RANDOM, u_rnd);
++	AUX(AT_PLATFORM, u_plat);
++	AUX(AT_EXECFN, bprm->exec);
++	AUX(AT_NULL, 0);
++#undef AUX
++
++	n = 1 + bprm->argc + 1 + bprm->envc + 1 + i;
++	sp = (p - n * 4) & ~15UL;
++	u = (u32 __user *)sp;
++	if (put_user(bprm->argc, u++))
++		return -EFAULT;
++	s = mm->arg_start = bprm->p;
++	for (n = 0; n < bprm->argc; n++) {
++		long len = strnlen_user((const char __user *)s, MAX_ARG_STRLEN);
++
++		if (!len || len > MAX_ARG_STRLEN || put_user((u32)s, u++))
++			return -EFAULT;
++		s += len;
++	}
++	if (put_user(0, u++))
++		return -EFAULT;
++	mm->arg_end = mm->env_start = s;
++	for (n = 0; n < bprm->envc; n++) {
++		long len = strnlen_user((const char __user *)s, MAX_ARG_STRLEN);
++
++		if (!len || len > MAX_ARG_STRLEN || put_user((u32)s, u++))
++			return -EFAULT;
++		s += len;
++	}
++	if (put_user(0, u++))
++		return -EFAULT;
++	mm->env_end = s;
++	if (copy_to_user(u, aux, i * sizeof(u32)))
++		return -EFAULT;
++	bprm->p = sp;
++	return 0;
++}
++
++static int load_i386_binary(struct linux_binprm *bprm)
++{
++	const struct elf32_hdr *eh = (const void *)bprm->buf;
++	struct elf32_phdr *ph;
++	struct mm_struct *mm;
++	unsigned long end_code = 0, start_code = ~0UL, start_data = 0, end_data = 0, brk = 0;
++	u32 phdr = 0;
++	int exstack = EXSTACK_DEFAULT;
++	loff_t pos;
++	int i, ret, size;
++
++	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
++	    eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_machine != EM_386 || eh->e_type != ET_EXEC)
++		return -ENOEXEC;
++	if (!kw_x64_isa_supported() || !can_mmap_file(bprm->file) ||
++	    eh->e_phentsize != sizeof(*ph) || eh->e_phnum < 1 || eh->e_phnum > 64)
++		return -ENOEXEC;
++	size = eh->e_phnum * sizeof(*ph);
++	ph = kmalloc(size, GFP_KERNEL);
++	if (!ph)
++		return -ENOMEM;
++	pos = eh->e_phoff;
++	ret = kernel_read(bprm->file, ph, size, &pos);
++	if (ret != size) {
++		ret = ret < 0 ? ret : -EIO;
++		goto out;
++	}
++	ret = -ENOEXEC;
++	for (i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type == PT_INTERP)	/* dynamic: no ld.so for i386 here */
++			goto out;
++		if (ph[i].p_type == PT_GNU_STACK)
++			exstack = ph[i].p_flags & PF_X ? EXSTACK_ENABLE_X : EXSTACK_DISABLE_X;
++		if (ph[i].p_type == PT_LOAD && (ph[i].p_vaddr + (u64)ph[i].p_memsz > TASK_SIZE_X86_32 ||
++		    (ph[i].p_vaddr & ~PAGE_MASK) != (ph[i].p_offset & ~PAGE_MASK)))
++			goto out;
++	}
++
++	ret = begin_new_exec(bprm);
++	if (ret)
++		goto out;
++	set_thread_flag(TIF_X86);
++	set_thread_flag(TIF_X86_32);
++	clear_thread_flag(TIF_RV64);
++	set_personality(PER_LINUX | (current->personality & (~PER_MASK)));
++	setup_new_exec(bprm);
++	ret = setup_arg_pages(bprm, TASK_SIZE_X86_32, exstack);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < eh->e_phnum; i++) {
++		const struct elf32_phdr *p = &ph[i];
++
++		if (p->p_type != PT_LOAD)
++			continue;
++		ret = i386_map(bprm->file, p);
++		if (ret)
++			goto out;
++		if (!phdr && eh->e_phoff >= p->p_offset && eh->e_phoff < p->p_offset + p->p_filesz)
++			phdr = p->p_vaddr - p->p_offset + eh->e_phoff;
++		if (p->p_vaddr < start_code)
++			start_code = p->p_vaddr;
++		if ((p->p_flags & PF_X) && p->p_vaddr + p->p_filesz > end_code)
++			end_code = p->p_vaddr + p->p_filesz;
++		if (!(p->p_flags & PF_X) && (p->p_flags & PF_W)) {
++			if (!start_data)
++				start_data = p->p_vaddr;
++			if (p->p_vaddr + p->p_filesz > end_data)
++				end_data = p->p_vaddr + p->p_filesz;
++		}
++		if (p->p_vaddr + p->p_memsz > brk)
++			brk = p->p_vaddr + p->p_memsz;
++	}
++
++	mm = current->mm;
++	mm->start_code = start_code;
++	mm->end_code = end_code;
++	mm->start_data = start_data;
++	mm->end_data = end_data;
++	mm->start_brk = mm->brk = PAGE_ALIGN(brk);
++
++	ret = i386_tables(bprm, eh, phdr);
++	if (ret)
++		goto out;
++	mm->start_stack = bprm->p;
++	finalize_exec(bprm);
++	start_thread(current_pt_regs(), eh->e_entry, bprm->p);
++	ret = 0;
++out:
++	kfree(ph);
++	return ret;
++}
++
++static struct linux_binfmt i386_format = {
++	.module = THIS_MODULE,
++	.load_binary = load_i386_binary,
++};
++
++static int __init init_i386_binfmt(void)
++{
++	register_binfmt(&i386_format);
++	return 0;
++}
++core_initcall(init_i386_binfmt);
++
++/* ---- syscalls whose i386 arguments need a word ---- */
++
++asmlinkage long __wasm_sys_lseek(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_ioctl(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_newuname(const struct pt_regs *regs);
++asmlinkage long __wasm_sys_x86_fcntl(const struct pt_regs *regs);
++
++struct i386_iovec { u32 base, len; };
++
++static long i386_rw(unsigned long fd, unsigned long uvec, unsigned long n, bool write)
++{
++	struct i386_iovec v;
++	long total = 0, r;
++	unsigned long i;
++
++	if (n > UIO_MAXIOV)
++		return -EINVAL;
++	for (i = 0; i < n; i++) {
++		if (copy_from_user(&v, (void __user *)(uvec + i * sizeof(v)), sizeof(v)))
++			return total ? total : -EFAULT;
++		if (!v.len)
++			continue;
++		r = write ? ksys_write(fd, (const char __user *)(unsigned long)v.base, v.len)
++			  : ksys_read(fd, (char __user *)(unsigned long)v.base, v.len);
++		if (r < 0)
++			return total ? total : r;
++		total += r;
++		if (r < v.len)
++			break;
++	}
++	return total;
++}
++
++SYSCALL_DEFINE3(i386_readv, unsigned long, fd, unsigned long, vec, unsigned long, n)
++{
++	return i386_rw(fd, vec, n, false);
++}
++
++SYSCALL_DEFINE3(i386_writev, unsigned long, fd, unsigned long, vec, unsigned long, n)
++{
++	return i386_rw(fd, vec, n, true);
++}
++
++SYSCALL_DEFINE6(i386_mmap2, unsigned long, addr, unsigned long, len, unsigned long, prot,
++		unsigned long, flags, unsigned long, fd, unsigned long, pgoff)
++{
++	return ksys_mmap_pgoff(addr, len, prot, flags, fd, pgoff);
++}
++
++/* lseek(fd, off_t (32-bit, signed), whence) */
++SYSCALL_DEFINE0(i386_lseek)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	regs->user.x[1] = (long)(s32)regs->user.x[1];
++	return __wasm_sys_lseek(regs);
++}
++
++/* _llseek(fd, high, low, loff_t *result, whence) */
++SYSCALL_DEFINE0(i386_llseek)
++{
++	struct pt_regs *regs = current_pt_regs();
++	loff_t __user *result = (void __user *)regs->user.x[3];
++	long ret;
++
++	regs->user.x[1] = (long)((regs->user.x[1] << 32) | (u32)regs->user.x[2]);
++	regs->user.x[2] = regs->user.x[4];
++	ret = __wasm_sys_lseek(regs);
++	if (ret < 0)
++		return ret;
++	return put_user((loff_t)ret, result) ? -EFAULT : 0;
++}
++
++/* terminal and file-descriptor ioctls, whose arguments are the same on i386 */
++SYSCALL_DEFINE0(i386_ioctl)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	switch ((u32)regs->user.x[1]) {
++	case TCGETS: case TCSETS: case TCSETSW: case TCSETSF:
++	case TIOCGWINSZ: case TIOCSWINSZ: case TIOCGPGRP: case TIOCSPGRP:
++	case TIOCSCTTY: case TIOCGSID: case FIONREAD: case FIONBIO: case FIOCLEX: case FIONCLEX:
++		return __wasm_sys_ioctl(regs);
++	}
++	return -ENOTTY;
++}
++
++/* fcntl and fcntl64, but not the record locks (struct flock differs) */
++SYSCALL_DEFINE0(i386_fcntl)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	switch ((u32)regs->user.x[1]) {
++	case F_GETLK: case F_SETLK: case F_SETLKW: case 12: case 13: case 14:
++	case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
++		return -EINVAL;
++	}
++	return __wasm_sys_x86_fcntl(regs);
++}
++
++SYSCALL_DEFINE0(i386_uname)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct new_utsname __user *name = (void __user *)regs->orig_x0;
++	static const char machine[] = "i686";
++	long ret;
++
++	ret = __wasm_sys_newuname(regs);
++	if (!ret && copy_to_user(name->machine, machine, sizeof(machine)))
++		ret = -EFAULT;
++	return ret;
++}
++
++/* wait4(pid, status, options, struct rusage32 *): the usage comes back as zeros */
++SYSCALL_DEFINE4(i386_wait4, int, pid, int __user *, status, int, options, void __user *, ru)
++{
++	long ret = kernel_wait4(pid, status, options, NULL);
++
++	if (ret > 0 && ru && clear_user(ru, 18 * 4))
++		return -EFAULT;
++	return ret;
++}
++
++/* rt_sigaction with i386's struct sigaction { handler, flags, restorer, mask } (u32, u32, u32, u64) */
++struct i386_sigaction { u32 handler, flags, restorer; u32 mask[2]; };
++
++SYSCALL_DEFINE4(i386_rt_sigaction, int, sig, const struct i386_sigaction __user *, act,
++		struct i386_sigaction __user *, oact, unsigned long, size)
++{
++	struct k_sigaction new_ka, old_ka;
++	struct i386_sigaction a;
++	int ret;
++
++	if (size != sizeof(sigset_t))
++		return -EINVAL;
++	if (act) {
++		if (copy_from_user(&a, act, sizeof(a)))
++			return -EFAULT;
++		memset(&new_ka, 0, sizeof(new_ka));
++		new_ka.sa.sa_handler = (__sighandler_t)(unsigned long)a.handler;
++		new_ka.sa.sa_flags = a.flags;
++		new_ka.sa.sa_restorer = (__sigrestore_t)(unsigned long)a.restorer;
++		new_ka.sa.sa_mask.sig[0] = a.mask[0] | ((u64)a.mask[1] << 32);
++	}
++	ret = do_sigaction(sig, act ? &new_ka : NULL, oact ? &old_ka : NULL);
++	if (!ret && oact) {
++		a.handler = (unsigned long)old_ka.sa.sa_handler;
++		a.flags = old_ka.sa.sa_flags;
++		a.restorer = (unsigned long)old_ka.sa.sa_restorer;
++		a.mask[0] = old_ka.sa.sa_mask.sig[0];
++		a.mask[1] = old_ka.sa.sa_mask.sig[0] >> 32;
++		if (copy_to_user(oact, &a, sizeof(a)))
++			return -EFAULT;
++	}
++	return ret;
++}
++
++/*
++ * set_thread_area(struct user_desc *): one of the three GDT TLS entries
++ * (12..14) kwemu keeps in the task's registers (tls_base, tls_limit and
++ * tls_flags: the user_desc bits, bit 31 = in use; src/x64/segment.zig).
++ */
++struct i386_user_desc { u32 entry_number, base_addr, limit, flags; };
++
++SYSCALL_DEFINE1(i386_set_thread_area, struct i386_user_desc __user *, u_info)
++{
++	struct kw_x64_regs *r = &current_pt_regs()->x86;
++	struct i386_user_desc d;
++	int slot;
++
++	if (copy_from_user(&d, u_info, sizeof(d)))
++		return -EFAULT;
++	if (d.entry_number == (u32)-1) {
++		for (slot = 0; slot < 3; slot++)
++			if (!(r->tls_flags[slot] & 0x80000000))
++				break;
++		if (slot == 3)
++			return -ESRCH;
++		if (put_user(12 + slot, &u_info->entry_number))
++			return -EFAULT;
++	} else if (d.entry_number >= 12 && d.entry_number <= 14) {
++		slot = d.entry_number - 12;
++	} else {
++		return -EINVAL;
++	}
++	/* an empty descriptor (read_exec_only and seg_not_present, nothing else) clears the entry */
++	if (!d.base_addr && !d.limit && (d.flags & 0x7f) == 0x28) {
++		r->tls_base[slot] = r->tls_limit[slot] = r->tls_flags[slot] = 0;
++	} else {
++		r->tls_base[slot] = d.base_addr;
++		r->tls_limit[slot] = d.limit;
++		r->tls_flags[slot] = (d.flags & 0x7f) | 0x80000000;
++	}
++	/* a segment register that holds this entry's selector takes the new descriptor */
++	if ((r->fs >> 3) == 12 + slot)
++		kw_reload_segment_caches(r, 1U << 4);
++	if ((r->gs >> 3) == 12 + slot)
++		kw_reload_segment_caches(r, 1U << 5);
++	return 0;
++}
++
++/* ---- the table and the entry (traps.c) ---- */
++
++#define __SYSCALL(nr, call) asmlinkage long __wasm_##call(const struct pt_regs *);
++#include "x86_32_table.h"
++#undef __SYSCALL
++#define __SYSCALL(nr, call) [nr] = __wasm_##call,
++
++static void * const x86_32_table[] = {
++	[0 ... X86_32_NR - 1] = __wasm_sys_ni_syscall,
++#include "x86_32_table.h"
++};
++
++void i386_do_syscall(struct pt_regs *regs)
++{
++	struct kw_x64_regs *r = &regs->x86;
++	long nr = (s32)r->gpr[X64_RAX];
++
++	regs->orig_ax = (u32)r->gpr[X64_RAX];
++	regs->syscallno = nr;
++	regs->cause = PT_CAUSE_SYSCALL;
++	if (nr == NO_SYSCALL)
++		r->gpr[X64_RAX] = (u64)-ENOSYS;
++
++	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) && nr != NO_SYSCALL) {
++		if (nr >= 0 && nr < X86_32_NR) {
++			nr = array_index_nospec(nr, X86_32_NR);
++			regs->orig_x0 = (u32)r->gpr[X64_RBX];
++			regs->user.x[0] = (u32)r->gpr[X64_RBX];
++			regs->user.x[1] = (u32)r->gpr[X64_RCX];
++			regs->user.x[2] = (u32)r->gpr[X64_RDX];
++			regs->user.x[3] = (u32)r->gpr[X64_RSI];
++			regs->user.x[4] = (u32)r->gpr[X64_RDI];
++			regs->user.x[5] = (u32)r->gpr[X64_RBP];
++			r->gpr[X64_RAX] = (u64)((syscall_t)x86_32_table[nr])(regs);
++		} else {
++			r->gpr[X64_RAX] = (u64)-ENOSYS;
++		}
++	}
++	syscall_exit_to_user_mode(regs);
++}
+diff --git a/arch/wasm/kernel/x86_32_table.h b/arch/wasm/kernel/x86_32_table.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/x86_32_table.h
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The int 0x80 syscalls of i386 tasks (x86_32.c): numbers from
++ * arch/x86/entry/syscalls/syscall_32.tbl. Only syscalls whose arguments
++ * mean the same with each 32-bit register zero-extended (the x86-64
++ * table's entry), and the wrappers in x86_32.c; the rest are -ENOSYS.
++ */
++#define X86_32_NR 440
++__SYSCALL(1, sys_exit)	/* exit */
++__SYSCALL(2, sys_fork)	/* fork */
++__SYSCALL(3, sys_read)	/* read */
++__SYSCALL(4, sys_write)	/* write */
++__SYSCALL(5, sys_x86_open)	/* open */
++__SYSCALL(6, sys_close)	/* close */
++__SYSCALL(9, sys_link)	/* link */
++__SYSCALL(10, sys_unlink)	/* unlink */
++__SYSCALL(12, sys_chdir)	/* chdir */
++__SYSCALL(15, sys_chmod)	/* chmod */
++__SYSCALL(19, sys_i386_lseek)	/* lseek */
++__SYSCALL(20, sys_getpid)	/* getpid */
++__SYSCALL(33, sys_access)	/* access */
++__SYSCALL(36, sys_sync)	/* sync */
++__SYSCALL(37, sys_kill)	/* kill */
++__SYSCALL(38, sys_rename)	/* rename */
++__SYSCALL(39, sys_mkdir)	/* mkdir */
++__SYSCALL(40, sys_rmdir)	/* rmdir */
++__SYSCALL(41, sys_dup)	/* dup */
++__SYSCALL(42, sys_pipe)	/* pipe */
++__SYSCALL(45, sys_brk)	/* brk */
++__SYSCALL(54, sys_i386_ioctl)	/* ioctl */
++__SYSCALL(55, sys_i386_fcntl)	/* fcntl */
++__SYSCALL(57, sys_setpgid)	/* setpgid */
++__SYSCALL(60, sys_umask)	/* umask */
++__SYSCALL(63, sys_dup2)	/* dup2 */
++__SYSCALL(64, sys_getppid)	/* getppid */
++__SYSCALL(65, sys_getpgrp)	/* getpgrp */
++__SYSCALL(66, sys_setsid)	/* setsid */
++__SYSCALL(83, sys_symlink)	/* symlink */
++__SYSCALL(85, sys_readlink)	/* readlink */
++__SYSCALL(91, sys_munmap)	/* munmap */
++__SYSCALL(94, sys_fchmod)	/* fchmod */
++__SYSCALL(114, sys_i386_wait4)	/* wait4 */
++__SYSCALL(118, sys_fsync)	/* fsync */
++__SYSCALL(122, sys_i386_uname)	/* uname */
++__SYSCALL(125, sys_mprotect)	/* mprotect */
++__SYSCALL(132, sys_getpgid)	/* getpgid */
++__SYSCALL(133, sys_fchdir)	/* fchdir */
++__SYSCALL(140, sys_i386_llseek)	/* _llseek */
++__SYSCALL(143, sys_flock)	/* flock */
++__SYSCALL(145, sys_i386_readv)	/* readv */
++__SYSCALL(146, sys_i386_writev)	/* writev */
++__SYSCALL(147, sys_getsid)	/* getsid */
++__SYSCALL(158, sys_sched_yield)	/* sched_yield */
++__SYSCALL(168, sys_poll)	/* poll */
++__SYSCALL(174, sys_i386_rt_sigaction)	/* rt_sigaction */
++__SYSCALL(175, sys_rt_sigprocmask)	/* rt_sigprocmask */
++__SYSCALL(183, sys_getcwd)	/* getcwd */
++__SYSCALL(190, sys_vfork)	/* vfork */
++__SYSCALL(192, sys_i386_mmap2)	/* mmap2 */
++__SYSCALL(199, sys_getuid)	/* getuid32 */
++__SYSCALL(200, sys_getgid)	/* getgid32 */
++__SYSCALL(201, sys_geteuid)	/* geteuid32 */
++__SYSCALL(202, sys_getegid)	/* getegid32 */
++__SYSCALL(207, sys_fchown)	/* fchown32 */
++__SYSCALL(219, sys_madvise)	/* madvise */
++__SYSCALL(220, sys_getdents64)	/* getdents64 */
++__SYSCALL(221, sys_i386_fcntl)	/* fcntl64 */
++__SYSCALL(224, sys_gettid)	/* gettid */
++__SYSCALL(238, sys_tkill)	/* tkill */
++__SYSCALL(242, sys_sched_getaffinity)	/* sched_getaffinity */
++__SYSCALL(243, sys_i386_set_thread_area)	/* set_thread_area */
++__SYSCALL(252, sys_exit_group)	/* exit_group */
++__SYSCALL(255, sys_x86_epoll_ctl)	/* epoll_ctl */
++__SYSCALL(258, sys_set_tid_address)	/* set_tid_address */
++__SYSCALL(270, sys_tgkill)	/* tgkill */
++__SYSCALL(295, sys_x86_openat)	/* openat */
++__SYSCALL(296, sys_mkdirat)	/* mkdirat */
++__SYSCALL(301, sys_unlinkat)	/* unlinkat */
++__SYSCALL(302, sys_renameat)	/* renameat */
++__SYSCALL(303, sys_linkat)	/* linkat */
++__SYSCALL(304, sys_symlinkat)	/* symlinkat */
++__SYSCALL(305, sys_readlinkat)	/* readlinkat */
++__SYSCALL(306, sys_fchmodat)	/* fchmodat */
++__SYSCALL(307, sys_faccessat)	/* faccessat */
++__SYSCALL(330, sys_dup3)	/* dup3 */
++__SYSCALL(331, sys_pipe2)	/* pipe2 */
++__SYSCALL(340, sys_prlimit64)	/* prlimit64 */
++__SYSCALL(355, sys_getrandom)	/* getrandom */
++__SYSCALL(383, sys_statx)	/* statx */
++__SYSCALL(403, sys_clock_gettime)	/* clock_gettime64 */
++__SYSCALL(406, sys_clock_getres)	/* clock_getres_time64 */
++__SYSCALL(407, sys_clock_nanosleep)	/* clock_nanosleep_time64 */
++__SYSCALL(422, sys_futex)	/* futex_time64 */
+diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
+--- a/arch/wasm/kernel/x86_signal.c
++++ b/arch/wasm/kernel/x86_signal.c
+@@ -258,7 +258,8 @@ static void x86_handle_signal(struct ksignal *ksig, struct pt_regs *regs)
+ 	int ret;
+ 
+ 	rseq_signal_deliver(ksig, regs);
+-	ret = setup_rt_frame_64(ksig, oldset, regs);
++	/* no ia32 signal frames: a handler in an i386 task (x86_32.c) becomes SIGSEGV */
++	ret = regs->x86.is_compat ? -EFAULT : setup_rt_frame_64(ksig, oldset, regs);
+ 
+ 	signal_setup_done(ret, ksig, test_thread_flag(TIF_SINGLESTEP));
+ }
+diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
+--- a/arch/wasm/kernel/x86_sys.c
++++ b/arch/wasm/kernel/x86_sys.c
+@@ -51,6 +51,11 @@ void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 	r->cs = __USER_CS;
+ 	r->ss = __USER_DS;
+ 	r->is_compat = 0;
++	/* an i386 program (x86_32.c): 32-bit code segment, flat DS/ES */
++	if (test_thread_flag(TIF_X86_32)) {
++		r->cs = __USER32_CS;
++		r->ds = r->es = __USER_DS;
++	}
+ 	kw_reload_segment_caches(r, 0x3f);
+ 	r->mxcsr = 0x1f80;
+ 	r->xcr0 = kw_xcr0_default;

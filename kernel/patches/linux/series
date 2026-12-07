@@ -47,3 +47,4 @@ wasm-run-riscv64-user-space-beside-arm64-and-x86-64.patch
 wasm-run-cached-ahead-of-time-translations-of-ELF-pr.patch
 wasm-kwaot-parenthesize-the-ELF-type-check-Wlogical-.patch
 wasm-park-leave-kwemu-s-decoded-ops-out-of-a-snapsho.patch
+wasm-run-static-i386-programs-on-kwemu-s-x86-front-e.patch
