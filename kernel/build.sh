@@ -421,6 +421,8 @@ lower_kernel() {
 	# the lowered module (about 4% smaller and as much faster on shell
 	# commands; -O3 was no faster).
 	"$wasm_opt" "$k/vmlinux" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
+	# The host instantiates on a new (zero) memory: no .bss fill (kernel/tools/zero-fill.mjs).
+	node "$root/kernel/tools/zero-fill.mjs" "$k/vmlinux32.wasm.tmp"
 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
 }
