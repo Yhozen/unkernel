@@ -159,6 +159,23 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.set(offset);
     segmentField(e, "seg_limit", segment - 1);
     e.set(limit);
+    // The common case, an ordinary present writable data segment (DS/SS/ES of a flat program: type 0x2/0x3,
+    // not expand-down): reads and writes are both allowed, so only the limit is left to check.
+    e.get(attr);
+    e.k64(0x8e00);
+    e.op(W.i64_and);
+    e.k64(0x8200);
+    e.op(W.i64_eq);
+    e.open(W.@"if", W.void_t);
+    e.get(offset);
+    e.k64(size - 1);
+    e.op(W.i64_add);
+    e.get(limit);
+    e.op(W.i64_gt_u);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.op(W.@"else");
     e.get(attr);
     e.k64(0x8000);
     e.op(W.i64_and);
@@ -206,6 +223,7 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
+    e.close();
     e.close();
 }
 
