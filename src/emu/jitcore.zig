@@ -1099,7 +1099,15 @@ pub fn Jit(comptime I: type) type {
         const Op = I.Op;
         const Use = I.Use;
         const x86_blocks = @hasDecl(I, "x86_blocks") and I.x86_blocks;
+        /// riscv64 blocks (src/rv64/jit.zig) sit in their own sets too
+        /// (kwemu.rv64_key, kwemu.Cpu.lookupIn): way 0 of pc's set is
+        /// blockSetFor's index ^ nsets / 2.
+        const rv64_blocks = @hasDecl(I, "rv64_blocks") and I.rv64_blocks;
         const isa_page: u64 = if (x86_blocks) page_x86 else 0;
+        inline fn blockSet(pc: u64) usize {
+            const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
+            return kwemu.blockSetFor(x86_blocks, pc) ^ (if (rv64_blocks) nsets / 2 else 0);
+        }
 
         pub const Emit = struct {
             buf: *[buf_size]u8,
@@ -1784,6 +1792,10 @@ pub fn Jit(comptime I: type) type {
                     e.k64(nsets / 2);
                     e.op(W.i64_xor);
                 }
+                if (rv64_blocks) {
+                    e.k64(nsets / 4);
+                    e.op(W.i64_xor);
+                }
                 e.k64(2 * bs);
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
@@ -2043,7 +2055,7 @@ pub fn Jit(comptime I: type) type {
             // A guest's block-table entry may have been evicted and reused by
             // the other front end. Check identity before interpreting its ops.
             return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and
-                kwemu.blockSetFor(x86_blocks, b.pc) == (@as(usize, blockIndex(cpu, b)) & ~@as(usize, 1)) and
+                blockSet(b.pc) == (@as(usize, blockIndex(cpu, b)) & ~@as(usize, 1)) and
                 I.supported(I.ops(cpu, b)[0]) and
                 (b.jx.st >= compiled or !selfLoop(cpu, b));
         }
@@ -2484,7 +2496,7 @@ pub fn Jit(comptime I: type) type {
         /// the current fill of its page (on b's page: also on b's host page), not
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
-            const set = kwemu.blockSetFor(x86_blocks, t);
+            const set = blockSet(t);
             for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {

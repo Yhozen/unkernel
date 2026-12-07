@@ -445,8 +445,10 @@ inline fn vaOf(comptime D: type, pc: u64) u64 {
 }
 
 /// An i386 block key (pc | 1 << 63) as its virtual address.
+/// A riscv64 block key (pc | rv64_key: bit 62 alone of the top two) too.
 inline fn keyVa(pc: u64) u64 {
-    return if ((pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+    if ((pc >> 32) == 0x8000_0000) return pc & 0xffff_ffff;
+    return if (pc >> 62 == 1) pc & ~rv64_key else pc;
 }
 
 pub const Cpu = extern struct {

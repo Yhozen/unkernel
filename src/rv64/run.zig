@@ -5,9 +5,11 @@
 //! the shared MMU (src/emu/kwemu.zig), the same struct kw_cpu, page tables
 //! and TLBs as the A64 and x86 front ends. Code runs as decoded blocks
 //! (exec.zig ops) from the shared block cache, keyed apart from A64 and x86
-//! blocks (kwemu.rv64_key); no JIT tier. Anything the ops do not cover runs
-//! through the reference interpreter (core.zig), as does a block that does
-//! not fit the remaining budget (single steps).
+//! blocks (kwemu.rv64_key). Hot blocks are compiled to wasm by jit.zig on
+//! the shared JIT core (src/emu/jitcore.zig), as A64 and x86 blocks are.
+//! Anything the ops do not cover runs through the reference interpreter
+//! (core.zig), as does a block that does not fit the remaining budget
+//! (single steps).
 
 const std = @import("std");
 const kcore = @import("../cpu/core.zig");
@@ -20,6 +22,8 @@ const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 const exec = @import("exec.zig");
 const Op = exec.Op;
+const jc = @import("../emu/jitcore.zig");
+const jit = @import("jit.zig");
 
 pub const Priv = extern struct {
     hart: core.Hart = .{},
@@ -216,10 +220,17 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     if (irq) |p| if (p.* != 0) return event(cpu, .interrupt, 0, 0, 0);
     if (regs.pc & 1 != 0) return event(cpu, .misaligned, 0, regs.pc, 0);
     const x: [*]u64 = @ptrCast(&regs.x); // x[32] aliases regs.pc, f[] follows (exec.Op)
+    // The pool entry of the compiled code that left last, for jit.C.noteExit.
+    var xs: u32 = 0;
+    var left_region = false;
     while (true) {
         if (left == 0) return event(cpu, .budget, 0, 0, 0);
         const b = cpu.lookupIn(Blocks, regs.pc | tag) catch
             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+        if (jc.enabled and left_region) {
+            left_region = false;
+            if (jit.C.noteExit(cpu, xs, b)) continue;
+        }
         if (b.ninsn > left) {
             // The budget ends inside this block: single-step.
             kwemu.count(cpu, "single_steps", 1);
@@ -246,14 +257,40 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
             continue;
         }
-        const blk = b;
+        var blk = b;
         kwemu.count(cpu, "blocks", 1);
         kwemu.count(cpu, "block_insns", blk.ninsn);
         left -= blk.ninsn;
+        var start_k: usize = 0;
+        if (jc.enabled) {
+            const go = jit.C.ready(cpu, blk);
+            if (go == .again) {
+                left += blk.ninsn;
+                continue;
+            }
+            if (go == .compiled) {
+                const jl = @min(left, jc.max_jl);
+                xs = jc.slotIndex(blk);
+                const ret = jc.enter(cpu, blk, x, jl);
+                left = left - jl + (ret >> 8);
+                blk = jc.lastBlock(cpu);
+                const code: u32 = @intCast(ret & 0xff);
+                if (code >= jc.code_done) {
+                    if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
+                    left_region = true;
+                    if (irq) |p| if (p.* != 0) return event(cpu, .interrupt, 0, 0, 0);
+                    continue;
+                }
+                // Handed back before op `code`: the interpreter finishes the pass.
+                jc.handedBack(cpu);
+                start_k = code;
+            }
+        }
         const first: [*]const Op = cpu.opArena(Op)[cpu.opIndex(blk.op)..];
         const bpc = blk.pc & ~tag;
+        var from = first + start_k;
         const r = while (true) {
-            const r = exec.runOps(first, x, cpu, blk.end_pc);
+            const r = exec.runOps(from, x, cpu, blk.end_pc);
             if (r.next == .side) {
                 // Side exit after k+1 instructions: refund the rest.
                 const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
@@ -264,7 +301,18 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             // could have invalidated it (a store into decoded code, FENCE.I)
             // ends the block with .stop instead of .done/.side.
             if (regs.pc != bpc or left < blk.ninsn) break r;
+            if (jc.enabled) {
+                // Compiled (this was a handed-back pass), or hot now: let the
+                // outer loop enter or compile it.
+                const st = blk.jx.st;
+                if (st >= jc.compiled) break r;
+                if (st != jc.never) {
+                    jc.loopDone(blk, blk.ninsn);
+                    if (blk.jx.st <= blk.ninsn) break r;
+                }
+            }
             left -= blk.ninsn;
+            from = first;
         };
         if (r.next == .done or r.next == .side) continue;
         // Left the block early: k instructions before r.op retired.
