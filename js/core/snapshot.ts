@@ -557,13 +557,15 @@ interface StreamedChunks {
 	dst?: Uint8Array; used?: Uint8Array;
 	done: boolean; error?: unknown;
 	wake?: () => void;
+	/** a BYOB read is pending: `bytes`' buffer is the stream's until it resolves (detached here) */
+	reading?: boolean;
 }
 const streamedChunks = new WeakMap<Uint8Array, StreamedChunks>();
 /** Memories streamSnapshotMemory filled: restoreSnapshotMemory then only clears what instantiation left. */
 const streamedInto = new WeakMap<Uint8Array, { dst: Uint8Array; used: Uint8Array }>();
 
 function pumpStreamed(s: StreamedChunks): void {
-	if (!s.dst || !s.used) return;
+	if (!s.dst || !s.used || s.reading) return;
 	for (; s.copied < s.whole; s.copied++) {
 		const c = s.idx[s.copied]!, at = s.at[s.copied]!;
 		s.dst.set(s.bytes.subarray(at, at + CHUNK), c * CHUNK);
@@ -578,26 +580,44 @@ function pumpStreamed(s: StreamedChunks): void {
  * arrives (streamSnapshotMemory, in boot()), so little is left to copy when the last byte is in. `total` is the
  * encoded size (Content-Length); without it the bytes are gathered first and the snapshot decoded as usual.
  */
-export async function decodeSnapshotStream(body: ReadableStream<Uint8Array>, total: number): Promise<{ snapshot: KernelSnapshot; bytes: Promise<Uint8Array> }> {
-	const reader = body.getReader();
+export async function decodeSnapshotStream(body: ReadableStream<Uint8Array>, total: number, opts: { byob?: boolean } = {}): Promise<{ snapshot: KernelSnapshot; bytes: Promise<Uint8Array> }> {
+	// byob (default): the stream reads straight into the snapshot's buffer (a byte stream, as a fetch body is),
+	// instead of handing over chunks of its own that are then copied (Chrome, 20.6 MiB from localhost: the
+	// download 135-150 instead of 154-182 ms, page load to prompt ~15-20 ms sooner)
+	let byob: ReadableStreamBYOBReader | undefined;
+	if ((opts.byob ?? true) && total > 0) try { byob = body.getReader({ mode: "byob" }); } catch { byob = undefined; }
+	const reader = byob ? undefined : body.getReader();
 	if (!(total > 0)) {
 		const parts: Uint8Array[] = [];
-		for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); }
+		for (;;) { const { done, value } = await reader!.read(); if (done) break; parts.push(value); }
 		const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
 		let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
 		return { snapshot: decodeSnapshot(all, { forRestore: true }), bytes: Promise.resolve(all) };
 	}
-	const bytes = new Uint8Array(total);
+	let bytes = new Uint8Array(total);
 	let got = 0;
+	let s: StreamedChunks | undefined;
 	const more = async (): Promise<boolean> => {
-		const { done, value } = await reader.read();
+		if (byob) {
+			// (each read transfers the buffer: the bytes are the same, the ArrayBuffer object is new)
+			if (s) s.reading = true;
+			const { done, value } = await byob.read(new Uint8Array(bytes.buffer, got, total - got));
+			if (s) s.reading = false;
+			if (done || !value) return false;
+			bytes = new Uint8Array(value.buffer);
+			dv = new DataView(bytes.buffer);
+			if (s) s.bytes = bytes;
+			got += value.byteLength;
+			return true;
+		}
+		const { done, value } = await reader!.read();
 		if (done) return false;
 		if (got + value.length > total) throw new Error("snapshot: longer than its Content-Length");
 		bytes.set(value, got);
 		got += value.length;
 		return true;
 	};
-	const dv = new DataView(bytes.buffer);
+	let dv = new DataView(bytes.buffer);
 	const need = async (n: number) => { while (got < n) if (!(await more())) throw new Error("snapshot: cut short"); };
 	await need(MAGIC.length + 4);
 	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
@@ -613,26 +633,26 @@ export async function decodeSnapshotStream(body: ReadableStream<Uint8Array>, tot
 	p += h.inputBytes;
 	if (p + h.chunks * (4 + CHUNK) !== total) throw new Error("snapshot: its size does not match its header");
 	const memory = newSnapshotMemory(h.memoryBytes);
-	const s: StreamedChunks = { bytes, at: new Uint32Array(h.chunks), idx: new Uint32Array(h.chunks), whole: 0, copied: 0, done: false };
-	for (let i = 0; i < h.chunks; i++) s.at[i] = p + i * (4 + CHUNK) + 4;
-	streamedChunks.set(memory, s);
+	const sc: StreamedChunks = s = { bytes, at: new Uint32Array(h.chunks), idx: new Uint32Array(h.chunks), whole: 0, copied: 0, done: false };
+	for (let i = 0; i < h.chunks; i++) sc.at[i] = p + i * (4 + CHUNK) + 4;
+	streamedChunks.set(memory, sc);
 	const rest = (async () => {
 		try {
 			for (;;) {
-				while (s.whole < h.chunks && got >= s.at[s.whole]! + CHUNK) { s.idx[s.whole] = dv.getUint32(s.at[s.whole]! - 4, true); s.whole++; }
-				pumpStreamed(s);
-				if (s.whole === h.chunks) break;
+				while (sc.whole < h.chunks && got >= sc.at[sc.whole]! + CHUNK) { sc.idx[sc.whole] = dv.getUint32(sc.at[sc.whole]! - 4, true); sc.whole++; }
+				pumpStreamed(sc);
+				if (sc.whole === h.chunks) break;
 				if (!(await more())) throw new Error("snapshot: cut short");
 			}
 			// the same as decodeSnapshot(bytes, { forRestore: true }) from here on (a restore that did not stream)
-			encodedChunks.set(memory, { bytes, at: s.at, idx: s.idx });
-			s.done = true;
+			encodedChunks.set(memory, { bytes, at: sc.at, idx: sc.idx });
+			sc.done = true;
 			return bytes;
 		} catch (e) {
-			s.error = e;
+			sc.error = e;
 			throw e;
 		} finally {
-			s.wake?.();
+			sc.wake?.();
 		}
 	})();
 	rest.catch(() => {});
