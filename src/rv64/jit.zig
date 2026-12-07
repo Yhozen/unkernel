@@ -8,7 +8,9 @@
 //! are handed back), integer loads and stores (data-TLB fast path inline,
 //! a miss hands the op back before it runs, as on A64), every branch kind
 //! (side exits, conditional terminators, followed and plain JAL, JALR,
-//! goto). Everything else (FP, generic, straddle) is handed back to the
+//! goto). Everything else (FP, MULH*, B/K, generic, straddle) becomes a
+//! call of exec.jitOp through the kernel's function table where the host
+//! offers it (jitcore.zig, cap_table), else it is handed back to the
 //! interpreter (run.zig), which finishes the pass.
 //!
 //! Block keys carry kwemu.rv64_key (bit 62) and so does every pc the
@@ -88,6 +90,18 @@ fn set(e: *Emit, r: u8) void {
 // ---- what is translated -----------------------------------------------------------
 
 pub fn supported(o: Op) bool {
+    return native(o) or (jc.table_ok and !branchKind(o.h));
+}
+
+fn branchKind(h: H) bool {
+    return switch (h) {
+        .beq_x, .bne_x, .blt_x, .bge_x, .bltu_x, .bgeu_x, .jal_c, .beq, .bne, .blt, .bge, .bltu, .bgeu, .jal, .jalr, .goto => true,
+        else => false,
+    };
+}
+
+/// Translated inline (else a call of exec.jitOp).
+fn native(o: Op) bool {
     return switch (o.h) {
         .addi, .addiw, .andi, .ori, .xori, .slti, .sltiu, .slli, .srli, .srai, .slliw, .srliw, .sraiw, .li, .nop => true,
         .add, .sub, .and_, .or_, .xor_, .sll, .srl, .sra, .slt, .sltu, .addw, .subw, .sllw, .srlw, .sraw => true,
@@ -418,8 +432,71 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
             e.k64(jc.code_done);
             e.set(l_code);
         },
-        else => e.handBack(k, pc),
+        else => callOp(e, o, k, pc, b),
     }
+}
+
+/// The first 8 bytes of an op (exec.zig, `word`).
+fn word(o: Op) u64 {
+    return @as(u64, @intFromEnum(o.h)) | (@as(u64, o.rd) << 8) | (@as(u64, o.rs1) << 16) | (@as(u64, o.rs2) << 24) | (@as(u64, o.raw) << 32);
+}
+
+/// An op without a translation: exec.jitOp runs it on the registers in
+/// memory (written back before the call, loaded again after it).
+fn callOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block) void {
+    if (!e.table) return e.handBack(k, pc);
+    const u = e.use.?.*;
+    epilogue(e, u);
+    e.get(jc.l_x);
+    e.get(jc.l_cpu);
+    e.k64(word(o));
+    e.k64(o.imm);
+    e.callTable(@intFromPtr(&exec.jitOp));
+    e.set(l_t);
+    prologue(e, u);
+    e.get(l_t);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    // 1: not executed
+    e.get(l_t);
+    e.k64(1);
+    e.op(W.i64_eq);
+    e.open(W.@"if", W.void_t);
+    e.handBack(k, pc);
+    e.close();
+    e.forgetChecks();
+    // 2: retired, the block ends after it
+    e.get(l_t);
+    e.k64(2);
+    e.op(W.i64_eq);
+    e.open(W.@"if", W.void_t);
+    const next = nextPc(o, pc);
+    if (e.rg) |rg| e.regionSide(rg, next, k, b) else {
+        e.exit(next, jc.code_side + k);
+        e.brExit();
+    }
+    e.close();
+    // 3: retired and jumped: leave with its pc
+    if (e.rg != null) {
+        const refund = b.ninsn - (k + 1);
+        if (refund > 0) {
+            e.get(jc.l_jl);
+            e.k64(refund);
+            e.op(W.i64_add);
+            e.set(jc.l_jl);
+        }
+    }
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 3, 32 * 8);
+    e.k64(tag);
+    e.op(W.i64_or);
+    e.set(l_npc);
+    e.k64(if (e.rg != null) jc.code_done_side else jc.code_side + k);
+    e.set(l_code);
+    e.brExit();
+    e.close();
 }
 
 // ---- the core's other hooks ----------------------------------------------------------

@@ -1125,6 +1125,43 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
     }
 }
 
+/// Run one op for compiled code (src/rv64/jit.zig, through the kernel's
+/// function table): an op the JIT does not translate, given by its first
+/// word `w` (h, rd, rs1, rs2, raw) and its imm, never a branch. Registers
+/// are in memory (`x`, regs.x). Returns 0: retired, go on; 1: not
+/// executed (a fault, a trap, a counter read): hand it back, the
+/// interpreter runs it again and raises what it raises; 2: retired, and
+/// the block must end after it (it stored into decoded code, FENCE.I);
+/// 3: retired and jumped (pc in x[32]).
+pub fn jitOp(x: u64, cpu: u64, w: u64, imm: u64) callconv(.c) u64 {
+    const cp: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+    const xs: [*]u64 = @ptrFromInt(@as(usize, @intCast(x)));
+    const o = [1]Op{.{
+        .h = @enumFromInt(@as(u8, @truncate(w))),
+        .rd = @truncate(w >> 8),
+        .rs1 = @truncate(w >> 16),
+        .rs2 = @truncate(w >> 24),
+        .raw = @truncate(w >> 32),
+        .imm = imm,
+    }};
+    @setEvalBranchQuota(5000);
+    const r = switch (o[0].h) {
+        inline else => |h| doOp(h, w, &o, xs, cp, 0),
+    };
+    return switch (r) {
+        .cont => 0,
+        .stop => blk: {
+            cp.finishSmc();
+            break :blk 2;
+        },
+        .jumped => blk: {
+            cp.finishSmc();
+            break :blk 3;
+        },
+        else => 1,
+    };
+}
+
 // ---- dispatchers ---------------------------------------------------------------------
 
 pub const Exit = struct { next: Next, op: [*]const Op };
