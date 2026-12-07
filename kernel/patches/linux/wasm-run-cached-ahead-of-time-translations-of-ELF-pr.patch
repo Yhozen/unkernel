@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gabriel Perez <gabriel@garox.org>
+Date: Mon, 7 Dec 2026 11:06:30 -0300
+Subject: [PATCH] wasm: run cached ahead-of-time translations of ELF programs
+ (kwaot)
+
+At execve of an x86-64, AArch64 or RISC-V 64 ELF with a translation in
+/var/cache/kwaot<real path>@<size>.wasm, run /usr/lib/kw/kwaot ELF MODULE
+ARGV0 [ARG...] instead, a user space helper that execs the module
+(binfmt_misc hands it to kwwasi). Programs without one, programs run by a
+name ending in -jit, and all programs with kwaot.enable=0 run on kwemu as
+before.
+---
+ arch/wasm/kernel/Makefile |   1 +
+ arch/wasm/kernel/kwaot.c  | 112 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 113 insertions(+)
+ create mode 100644 arch/wasm/kernel/kwaot.c
+
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -6,6 +6,7 @@ obj-y += cpu.o
+ obj-y += entry.o
+ obj-y += head.o
+ obj-y += irq.o
++obj-y += kwaot.o
+ obj-y += irqflags.o
+ obj-$(CONFIG_KW_PARK) += park.o
+ obj-y += process.o
+diff --git a/arch/wasm/kernel/kwaot.c b/arch/wasm/kernel/kwaot.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kwaot.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * kwaot: run an ELF program translated ahead of time to wasm when there is
++ * a translation of it in the guest's cache, instead of emulating it.
++ *
++ * At execve of an x86-64, AArch64 or RISC-V 64 ELF, look for
++ *
++ *   /var/cache/kwaot<real path of the ELF>@<its size>.wasm
++ *
++ * (the size keeps a stale translation from running when the file was
++ * replaced). When there is one, the program becomes
++ *
++ *   /usr/lib/kw/kwaot ELF MODULE ARGV0 [ARG...]
++ *
++ * a small helper that sets SW_EXE=ELF (pisco's runtime reads the program's
++ * segments from it) and execs MODULE with ARGV0 and the arguments, which
++ * binfmt_misc hands to kwwasi: the translated program runs on the host's
++ * wasm engine as this process. Without a translation (or with
++ * /sys/module/kwaot/parameters/enable = 0) the ELF loader runs it on kwemu
++ * as before. So does a program executed by a name ending in "-jit" (such
++ * as a /usr/bin/doom-x86_64-jit link to the ELF), for comparisons and for
++ * programs that need what the translations lack (mmap of /dev/fb0).
++ */
++#include <linux/binfmts.h>
++#include <linux/elf.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/moduleparam.h>
++#include <linux/namei.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#define KWAOT_DIR "/var/cache/kwaot"
++#define KWAOT_HELPER "/usr/lib/kw/kwaot"
++
++static bool enable = true;
++module_param(enable, bool, 0644);
++MODULE_PARM_DESC(enable, "run cached ahead-of-time translations of ELF programs (default: yes)");
++
++static int load_kwaot(struct linux_binprm *bprm)
++{
++	const struct elf64_hdr *eh = (const void *)bprm->buf;
++	struct file *file;
++	struct path p;
++	char *buf, *elf, *mod;
++	int ret = -ENOEXEC;
++
++	size_t n;
++
++	if (!READ_ONCE(enable) || bprm->interpreter)
++		return -ENOEXEC;
++	n = strlen(bprm->filename);
++	if (n >= 4 && !strcmp(bprm->filename + n - 4, "-jit"))
++		return -ENOEXEC;
++	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
++	    eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
++		return -ENOEXEC;
++	if (eh->e_machine != EM_X86_64 && eh->e_machine != EM_AARCH64 && eh->e_machine != EM_RISCV)
++		return -ENOEXEC;
++	buf = kmalloc(2 * PATH_MAX, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	elf = d_path(&bprm->file->f_path, buf, PATH_MAX);
++	if (IS_ERR(elf))
++		goto out;
++	mod = buf + PATH_MAX;
++	if (snprintf(mod, PATH_MAX, KWAOT_DIR "%s@%lld.wasm", elf,
++		     (long long)i_size_read(file_inode(bprm->file))) >= PATH_MAX)
++		goto out;
++	if (kern_path(mod, LOOKUP_FOLLOW, &p))
++		goto out;
++	path_put(&p);
++	/* argv[0] stays; in front of it (pushed in reverse): helper, ELF, module */
++	ret = copy_string_kernel(mod, bprm);
++	if (ret < 0)
++		goto out;
++	bprm->argc++;
++	ret = copy_string_kernel(elf, bprm);
++	if (ret < 0)
++		goto out;
++	bprm->argc++;
++	ret = copy_string_kernel(KWAOT_HELPER, bprm);
++	if (ret < 0)
++		goto out;
++	bprm->argc++;
++	ret = bprm_change_interp(KWAOT_HELPER, bprm);
++	if (ret < 0)
++		goto out;
++	file = open_exec(KWAOT_HELPER);
++	if (IS_ERR(file)) {
++		ret = PTR_ERR(file);
++		goto out;
++	}
++	bprm->interpreter = file;
++	ret = 0;
++out:
++	kfree(buf);
++	return ret;
++}
++
++static struct linux_binfmt kwaot_format = {
++	.module = THIS_MODULE,
++	.load_binary = load_kwaot,
++};
++
++static int __init kwaot_init(void)
++{
++	insert_binfmt(&kwaot_format); /* ahead of the ELF loader */
++	return 0;
++}
++core_initcall(kwaot_init);

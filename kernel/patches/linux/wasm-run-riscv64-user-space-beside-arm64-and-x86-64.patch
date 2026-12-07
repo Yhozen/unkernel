@@ -131,7 +131,7 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 --- a/arch/wasm/include/asm/kw_emu.h
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -347,6 +347,25 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
+@@ -348,6 +348,25 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
  uint64_t kw_x64_isa_supported(void);
  uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
  
@@ -338,7 +338,7 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
 diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
 --- a/arch/wasm/include/asm/thread_info.h
 +++ b/arch/wasm/include/asm/thread_info.h
-@@ -52,5 +52,8 @@ struct thread_info {
+@@ -55,5 +55,8 @@ void arch_setup_new_exec(void);
  /* CONFIG_WASM_X86: the task runs x86-64 code (set at exec, asm/elf.h) */
  #define TIF_X86			19
  #define _TIF_X86		(1 << TIF_X86)
@@ -409,7 +409,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
-@@ -27,6 +27,7 @@
+@@ -29,6 +29,7 @@
  #include <asm/park.h>
  #include <asm/wasm.h>
  #include <asm/x86.h>
@@ -417,7 +417,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  
  #ifdef CONFIG_SMP
  /*
-@@ -440,6 +441,16 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -442,6 +443,16 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  			x86_copy_thread(childregs, args);
  			goto user_done;
  		}
@@ -434,7 +434,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #endif
  		childregs->user.x[0] = 0; /* child returns 0 */
  		if (args->stack)
-@@ -488,6 +499,16 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+@@ -517,6 +528,16 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  		x86_start_thread(regs, pc, sp);
  		return;
  	}
@@ -451,7 +451,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	regs->isa = PT_ISA_ARM64;
  #endif
  	memset(&regs->user, 0, sizeof(regs->user));
-@@ -506,6 +527,12 @@ void show_regs(struct pt_regs *regs)
+@@ -535,6 +556,12 @@ void show_regs(struct pt_regs *regs)
  		x86_show_regs(regs);
  		return;
  	}

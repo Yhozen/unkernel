@@ -44,3 +44,4 @@ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
 wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-add-kw_defconfig.patch
 wasm-run-riscv64-user-space-beside-arm64-and-x86-64.patch
+wasm-run-cached-ahead-of-time-translations-of-ELF-pr.patch
