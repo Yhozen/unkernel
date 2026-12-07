@@ -418,6 +418,16 @@ export function receivedSnapshot(s: KernelSnapshot): KernelSnapshot {
  * `dst` gets the snapshot's used chunks, as a snapshot memory of its own.
  */
 export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedEnd = dst.byteLength): void {
+	const streamed = streamedInto.get(src);
+	if (streamed && streamed.dst === dst) {
+		// streamSnapshotMemory copied the chunks in as they arrived: only clear what instantiation wrote elsewhere
+		streamedInto.delete(src);
+		const used = streamed.used;
+		for (let off = 0, c = 0; off < Math.min(dstUsedEnd, dst.byteLength); off += CHUNK, c++)
+			if (!used[c] && !isZeroChunk(dst, off)) dst.fill(0, off, off + CHUNK);
+		usedChunks.set(dst, used);
+		return;
+	}
 	const enc = encodedChunks.get(src);
 	if (enc && dst.byteLength === src.byteLength && dst.byteOffset % 4 === 0) {
 		// decoded for a restore: each chunk straight from the encoded snapshot, and every other chunk of what
@@ -534,4 +544,130 @@ export function decodeSnapshot(bytes: Uint8Array, opts: { forRestore?: boolean }
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
 	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+}
+
+/**
+ * Snapshot memories whose chunks are still arriving (decodeSnapshotStream): the bytes as they come, and where the
+ * machine's memory is once boot() has one (streamSnapshotMemory), so each chunk goes there as soon as it is in.
+ */
+interface StreamedChunks {
+	bytes: Uint8Array; at: Uint32Array; idx: Uint32Array;
+	/** chunks whole in `bytes` so far, and how many of them are in `dst` */
+	whole: number; copied: number;
+	dst?: Uint8Array; used?: Uint8Array;
+	done: boolean; error?: unknown;
+	wake?: () => void;
+}
+const streamedChunks = new WeakMap<Uint8Array, StreamedChunks>();
+/** Memories streamSnapshotMemory filled: restoreSnapshotMemory then only clears what instantiation left. */
+const streamedInto = new WeakMap<Uint8Array, { dst: Uint8Array; used: Uint8Array }>();
+
+function pumpStreamed(s: StreamedChunks): void {
+	if (!s.dst || !s.used) return;
+	for (; s.copied < s.whole; s.copied++) {
+		const c = s.idx[s.copied]!, at = s.at[s.copied]!;
+		s.dst.set(s.bytes.subarray(at, at + CHUNK), c * CHUNK);
+		s.used[c] = 1;
+	}
+}
+
+/**
+ * Decode a snapshot while it downloads: resolves as soon as its header is in, with a KernelSnapshot that
+ * createKernel({ restore }) takes at once (it allocates and instantiates the machine meanwhile), and the whole
+ * encoded snapshot when the download ends. Each memory chunk is copied into the new machine's memory as it
+ * arrives (streamSnapshotMemory, in boot()), so little is left to copy when the last byte is in. `total` is the
+ * encoded size (Content-Length); without it the bytes are gathered first and the snapshot decoded as usual.
+ */
+export async function decodeSnapshotStream(body: ReadableStream<Uint8Array>, total: number): Promise<{ snapshot: KernelSnapshot; bytes: Promise<Uint8Array> }> {
+	const reader = body.getReader();
+	if (!(total > 0)) {
+		const parts: Uint8Array[] = [];
+		for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); }
+		const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+		let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+		return { snapshot: decodeSnapshot(all, { forRestore: true }), bytes: Promise.resolve(all) };
+	}
+	const bytes = new Uint8Array(total);
+	let got = 0;
+	const more = async (): Promise<boolean> => {
+		const { done, value } = await reader.read();
+		if (done) return false;
+		if (got + value.length > total) throw new Error("snapshot: longer than its Content-Length");
+		bytes.set(value, got);
+		got += value.length;
+		return true;
+	};
+	const dv = new DataView(bytes.buffer);
+	const need = async (n: number) => { while (got < n) if (!(await more())) throw new Error("snapshot: cut short"); };
+	await need(MAGIC.length + 4);
+	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const hlen = dv.getUint32(MAGIC.length, true);
+	let p = MAGIC.length + 4;
+	await need(p + hlen);
+	const h = JSON.parse(decoder.decode(bytes.subarray(p, p + hlen)));
+	p += hlen;
+	if (h.version !== 1) throw new Error(`unsupported snapshot version ${h.version}`);
+	if (h.memoryBytes % CHUNK) throw new Error("snapshot: memory not whole 64 KiB chunks");
+	await need(p + h.inputBytes);
+	const input = bytes.slice(p, p + h.inputBytes);
+	p += h.inputBytes;
+	if (p + h.chunks * (4 + CHUNK) !== total) throw new Error("snapshot: its size does not match its header");
+	const memory = newSnapshotMemory(h.memoryBytes);
+	const s: StreamedChunks = { bytes, at: new Uint32Array(h.chunks), idx: new Uint32Array(h.chunks), whole: 0, copied: 0, done: false };
+	for (let i = 0; i < h.chunks; i++) s.at[i] = p + i * (4 + CHUNK) + 4;
+	streamedChunks.set(memory, s);
+	const rest = (async () => {
+		try {
+			for (;;) {
+				while (s.whole < h.chunks && got >= s.at[s.whole]! + CHUNK) { s.idx[s.whole] = dv.getUint32(s.at[s.whole]! - 4, true); s.whole++; }
+				pumpStreamed(s);
+				if (s.whole === h.chunks) break;
+				if (!(await more())) throw new Error("snapshot: cut short");
+			}
+			// the same as decodeSnapshot(bytes, { forRestore: true }) from here on (a restore that did not stream)
+			encodedChunks.set(memory, { bytes, at: s.at, idx: s.idx });
+			s.done = true;
+			return bytes;
+		} catch (e) {
+			s.error = e;
+			throw e;
+		} finally {
+			s.wake?.();
+		}
+	})();
+	rest.catch(() => {});
+	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
+	const snapshot: KernelSnapshot = { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
+		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+	return { snapshot, bytes: rest };
+}
+
+/** Whether a snapshot's memory is still arriving (decodeSnapshotStream). */
+export function snapshotStreaming(src: Uint8Array): boolean { const s = streamedChunks.get(src); return !!s && !s.done; }
+
+/** Wait until a streamed snapshot is whole (then it is like a decodeSnapshot(..., { forRestore: true }) one). */
+export async function snapshotStreamDone(src: Uint8Array): Promise<void> {
+	const s = streamedChunks.get(src);
+	while (s && !s.done) {
+		if (s.error) throw s.error;
+		await new Promise<void>((r) => { s.wake = r; setTimeout(r, 5); });
+	}
+	if (s?.error) throw s.error;
+}
+
+/**
+ * boot(), for a snapshot from decodeSnapshotStream, once the instance's memory is there (after instantiation,
+ * whose data segments the chunks overwrite): copy every chunk in so far into `dst`, then the others as they
+ * arrive; resolves when all are in. restoreSnapshotMemory then only clears what instantiation left elsewhere.
+ * Does nothing for any other snapshot.
+ */
+export async function streamSnapshotMemory(src: Uint8Array, dst: Uint8Array): Promise<void> {
+	const s = streamedChunks.get(src);
+	if (!s || s.dst || dst.byteLength !== src.byteLength) return;
+	s.dst = dst;
+	s.used = new Uint8Array(src.byteLength / CHUNK);
+	pumpStreamed(s);
+	await snapshotStreamDone(src);
+	pumpStreamed(s);
+	streamedInto.set(src, { dst, used: s.used });
 }

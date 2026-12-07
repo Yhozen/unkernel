@@ -36,7 +36,7 @@ import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildDisks, buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDistro, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
-import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions, snapshotStreamDone, snapshotStreaming } from "./snapshot.ts";
 import { checkWorkerOptions, createKernelInWorker, type WorkerKernel } from "./worker-host.ts";
 import type { WorkerEndpoint } from "./worker-protocol.ts";
 import type { KernelTransport } from "./worker-shared.ts";
@@ -1251,6 +1251,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const cameraStore = vaPrep && vaPrep.opts.camera !== false && typeof opts.camera === "object" && opts.camera.read ? new CameraFrameStore() : undefined;
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
+		// a snapshot still downloading (decodeSnapshotStream) goes to the worker whole
+		if (opts.restore && snapshotStreaming(opts.restore.memory)) await snapshotStreamDone(opts.restore.memory);
 		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
 		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
