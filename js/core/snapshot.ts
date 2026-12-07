@@ -418,6 +418,21 @@ export function receivedSnapshot(s: KernelSnapshot): KernelSnapshot {
  * `dst` gets the snapshot's used chunks, as a snapshot memory of its own.
  */
 export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedEnd = dst.byteLength): void {
+	const enc = encodedChunks.get(src);
+	if (enc && dst.byteLength === src.byteLength && dst.byteOffset % 4 === 0) {
+		// decoded for a restore: each chunk straight from the encoded snapshot, and every other chunk of what
+		// instantiation may have written (below dstUsedEnd) cleared
+		const used = new Uint8Array(src.byteLength / CHUNK);
+		for (let i = 0; i < enc.idx.length; i++) {
+			const c = enc.idx[i]!;
+			dst.set(enc.bytes.subarray(enc.at[i]!, enc.at[i]! + CHUNK), c * CHUNK);
+			used[c] = 1;
+		}
+		for (let off = 0, c = 0; off < Math.min(dstUsedEnd, dst.byteLength); off += CHUNK, c++)
+			if (!used[c] && !isZeroChunk(dst, off)) dst.fill(0, off, off + CHUNK);
+		usedChunks.set(dst, used);
+		return;
+	}
 	if (dst.byteLength !== src.byteLength || src.byteLength % CHUNK || src.byteOffset % 4 || dst.byteOffset % 4) {
 		dst.set(src);
 		return;
@@ -481,7 +496,18 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	return out;
 }
 
-export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
+/**
+ * Snapshot memories decoded for a restore only (decodeSnapshot's `forRestore`): where each chunk's bytes are in
+ * the encoded snapshot. restoreSnapshotMemory copies them from there straight into the instance's memory.
+ */
+const encodedChunks = new WeakMap<Uint8Array, { bytes: Uint8Array; at: Uint32Array; idx: Uint32Array }>();
+
+/**
+ * Decode an encoded snapshot. With `forRestore`, the chunks are not copied into `memory` (left zero, the right
+ * size): the snapshot is then only good for KernelConfig.restore, whose restoreSnapshotMemory copies each chunk
+ * once, from the encoded bytes into the new machine's memory, instead of twice.
+ */
+export function decodeSnapshot(bytes: Uint8Array, opts: { forRestore?: boolean } = {}): KernelSnapshot {
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
 	let p = MAGIC.length;
@@ -494,13 +520,17 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	p += h.inputBytes;
 	const memory = newSnapshotMemory(h.memoryBytes);
 	const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
+	const lazy = !!opts.forRestore && h.memoryBytes % CHUNK === 0;
+	const at = lazy ? new Uint32Array(h.chunks) : undefined, idx = lazy ? new Uint32Array(h.chunks) : undefined;
 	for (let i = 0; i < h.chunks; i++) {
 		const c = dv.getUint32(p, true);
-		memory.set(bytes.subarray(p + 4, p + 4 + CHUNK), c * CHUNK);
+		if (lazy) { at![i] = p + 4; idx![i] = c; }
+		else memory.set(bytes.subarray(p + 4, p + 4 + CHUNK), c * CHUNK);
 		used[c] = 1;
 		p += 4 + CHUNK;
 	}
-	usedChunks.set(memory, used);
+	if (lazy) encodedChunks.set(memory, { bytes, at: at!, idx: idx! });
+	else usedChunks.set(memory, used);
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
 	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
