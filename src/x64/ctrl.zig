@@ -386,7 +386,8 @@ pub fn execGrp5(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 return alu.execLockIncDec(s, insn, next_rip, sz, sub == 1);
             }
             const old_cf = s.r.rflags & c.CF;
-            const v = try alu.readRm(s, insn, next_rip, sz);
+            // (an RMW: a page fault on the read reports a write, as for the ALU forms and the CPU)
+            const v = try alu.readRmForWrite(s, insn, next_rip, sz);
             const res = if (sub == 0) alu.addWithCarry(s.r, v, 1, 0, sz) else alu.subWithBorrow(s.r, v, 1, 0, sz);
             s.r.rflags = (s.r.rflags & ~c.CF) | old_cf;
             try alu.writeRm(s, insn, next_rip, sz, res);

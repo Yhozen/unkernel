@@ -43,7 +43,8 @@ pub fn readRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
     };
 }
 
-fn readRmForWrite(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
+/// A read-modify-write operand's read: a page fault reports a write (as the CPU's error code does).
+pub fn readRmForWrite(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
     return readRm(s, insn, next_rip, size) catch |err| return c.rmwReadError(s, err);
 }
 

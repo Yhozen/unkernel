@@ -1236,6 +1236,33 @@ pub fn runOps(
                     }
                 }
             },
+            .imul_m => {
+                const op = o[0];
+                const value = readScalar(s, calcEa(s, op), op.sz) catch |err| return accessError(s, err, o, cap);
+                execImul(r, op.d, r.gpr[op.d], value, op.sz);
+            },
+            .inc_dec_m => {
+                const op = o[0];
+                var mem_op = op;
+                mem_op.aux &= 0x3f;
+                const va = calcEa(s, mem_op);
+                const lhs = readScalar(s, va, op.sz) catch |err| return accessError(s, c.rmwReadError(s, err), o, cap);
+                const old_flags = r.rflags;
+                const res = if (op.aux & 0x40 != 0)
+                    alu.subWithBorrow(r, lhs, 1, 0, op.sz)
+                else
+                    alu.addWithCarry(r, lhs, 1, 0, op.sz);
+                r.rflags = (r.rflags & ~c.CF) | (old_flags & c.CF);
+                writeScalar(s, va, op.sz, res) catch |err| {
+                    r.rflags = old_flags;
+                    return accessError(s, err, o, cap);
+                };
+                if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + op.off + op.len);
+                    pass = .side;
+                    break :sw;
+                }
+            },
             .test_rr => {
                 logicFlagsSized(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
                 dirty = false;

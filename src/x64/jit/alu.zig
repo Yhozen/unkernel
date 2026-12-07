@@ -1185,7 +1185,44 @@ fn emitRotate(e: *Emit, dst: u8, right: bool, size: u8, immediate: ?u64) void {
     if (immediate == null) e.close();
 }
 
-fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size: u8) void {
+/// INC/DEC of a loaded value (32/64-bit) into `value`, keeping CF, with
+/// the same lazy flags as inc_dec_r.
+pub fn emitIncDecValue(e: *Emit, value: u32, is_dec: bool, size: u8) void {
+    if (!e.x.alu.cf_kept and e.x.alu.kind != .exact) {
+        pushCf(e);
+        e.op(W.i64_ext_u);
+        e.set(lt0);
+        e.get(cm.l_rflags);
+        e.k64(~@as(u64, state.CF));
+        e.op(W.i64_and);
+        e.get(lt0);
+        e.op(W.i64_or);
+        e.set(cm.l_rflags);
+    }
+    const is_32 = size == 32;
+    e.get(value);
+    e.set(l_lhs);
+    e.k64(1);
+    e.set(l_rhs);
+    e.get(l_lhs);
+    e.k64(1);
+    e.op(if (is_dec) W.i64_sub else W.i64_add);
+    if (is_32) {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+    }
+    e.tee(l_res);
+    e.set(value);
+    e.x.alu.kind = if (is_32) (if (is_dec) .sub32 else .add32) else (if (is_dec) .sub64 else .add64);
+    e.x.alu.cf_kept = true;
+}
+
+/// IMUL r, m: the operand already loaded (at its width) into `value`.
+pub fn emitImulValue(e: *Emit, dst_reg: u8, value: u32, size: u8) void {
+    emitImulSigned(e, dst_reg, dst_reg, null, 0, size, value);
+}
+
+fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size: u8, b_local: ?u32) void {
     exactNow(e);
     if (size == 32) {
         e.get(cm.localGpr(a_reg));
@@ -1195,7 +1232,7 @@ fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size
             const iv32: i32 = @truncate(@as(i64, @bitCast(iv)));
             e.k64(@bitCast(@as(i64, iv32)));
         } else {
-            e.get(cm.localGpr(b_reg));
+            e.get(b_local orelse cm.localGpr(b_reg));
             e.op(W.i32_wrap);
             e.op(W.i64_ext_s);
         }
@@ -1225,7 +1262,7 @@ fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size
 
     e.get(cm.localGpr(a_reg));
     e.set(lt0);
-    if (b_imm) |iv| e.k64(iv) else e.get(cm.localGpr(b_reg));
+    if (b_imm) |iv| e.k64(iv) else e.get(b_local orelse cm.localGpr(b_reg));
     e.set(lt1);
 
     e.get(lt0);
@@ -1385,8 +1422,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .shift_ri => emitShiftCnt(e, o.d, o.aux, o.sz, o.imm),
         .shift_rc => emitShiftCnt(e, o.d, o.aux, o.sz, null),
-        .imul_rr => emitImulSigned(e, o.d, o.d, null, o.e, o.sz),
-        .imul_ri => emitImulSigned(e, o.d, o.e, o.imm, 0, o.sz),
+        .imul_rr => emitImulSigned(e, o.d, o.d, null, o.e, o.sz, null),
+        .imul_ri => emitImulSigned(e, o.d, o.e, o.imm, 0, o.sz, null),
         .neg_not_r => {
             if (o.aux == 0) {
                 e.get(cm.localGpr(o.d));

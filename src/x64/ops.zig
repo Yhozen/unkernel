@@ -50,6 +50,12 @@ pub const H = enum(u8) {
     alu_mem,
     store_i,
     helper,
+    /// IMUL r, m (0F AF with a memory operand), 32/64-bit: d the register,
+    /// e/aux/imm the memory operand as for alu_m.
+    imul_m,
+    /// INC/DEC m (FF /0, /1), 32/64-bit: e/aux bits 0-5/imm the memory
+    /// operand as for alu_m, aux bit 6 DEC. CF is kept, as for inc_dec_r.
+    inc_dec_m,
 };
 
 pub const BitKind = enum(u8) {
@@ -674,7 +680,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 }
             } else if (!insn.p_66 or !insn.is_compat) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
-                if (sub == 2 or sub == 4) {
+                if (sub <= 1 and (insn.op_size == 32 or insn.op_size == 64)) {
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = .inc_dec_m, .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg | (@as(u8, sub) << 6), .off = off, .imm = me.disp },
+                        .ends = false,
+                    };
+                } else if (sub == 2 or sub == 4) {
                     if (encodeMem(insn, next_raw, false)) |me| return .{
                         .op = .{ .h = if (sub == 2) .call_m else .jmp_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = true,
@@ -794,6 +805,11 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0xaf => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 return .{
                     .op = .{ .h = .imul_rr, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .off = off },
+                    .ends = false,
+                };
+            } else if (insn.op_size == 32 or insn.op_size == 64) {
+                if (encodeMem(insn, next_raw, false)) |me| return .{
+                    .op = .{ .h = .imul_m, .d = insn.regField(), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                     .ends = false,
                 };
             },

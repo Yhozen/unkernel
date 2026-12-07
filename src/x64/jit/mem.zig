@@ -27,6 +27,8 @@ pub const kinds = [_]H{
     .store_v,
     .alu_m,
     .alu_mem,
+    .imul_m,
+    .inc_dec_m,
 };
 
 pub const Ext = struct {};
@@ -35,7 +37,7 @@ const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem => true,
+        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem, .imul_m, .inc_dec_m => true,
         .load_v, .store_v => true,
         else => false,
     };
@@ -95,6 +97,13 @@ pub fn usage(o: Op) Use {
             .flags_read = true,
             .flags_write = true,
         }),
+        .imul_m => memAddrUse(o).with(.{
+            .read = cm.gprCodeBit(o.d),
+            .write = cm.gprCodeBit(o.d),
+            .flags_read = true,
+            .flags_write = true,
+        }),
+        .inc_dec_m => memAddrUse(o).with(.{ .flags_read = true, .flags_write = true }),
         else => unreachable,
     };
 }
@@ -385,6 +394,31 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     else => W.i64_store,
                 }, 0, 0);
             }
+        },
+        .imul_m => {
+            const size: u64 = o.sz >> 3;
+            loadScalar(e, o, at, size);
+            e.set(cm.l_u);
+            jit.alu.emitImulValue(e, o.d, cm.l_u, o.sz);
+        },
+        .inc_dec_m => {
+            const size: u64 = o.sz >> 3;
+            var address = o;
+            address.aux &= 0x3f;
+            const value = cm.l_u;
+            const pointer = cm.l_u + 1;
+            // As alu_mem: the read, then the write checks, before any flag changes.
+            loadScalar(e, address, at, size);
+            e.set(value);
+            segmentCheck(e, at, memorySegment(address), size, true);
+            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size);
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.set(pointer);
+            jit.alu.emitIncDecValue(e, value, o.aux & 0x40 != 0, o.sz);
+            e.get(pointer);
+            e.addr();
+            e.get(value);
+            e.mem(if (size == 4) W.i64_store32 else W.i64_store, 0, 0);
         },
         .store_r => {
             const wlog: u2 = @truncate(o.aux >> 6);
