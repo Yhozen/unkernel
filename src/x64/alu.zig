@@ -722,6 +722,8 @@ fn mulSigned64(a: u64, b: u64) struct { hi: u64, lo: u64 } {
 
 fn divmod128(hi_in: u64, lo_in: u64, den: u64) ?struct { q: u64, r: u64 } {
     if (den == 0 or hi_in >= den) return null;
+    // (a dividend of 64 bits, the common case: no long division)
+    if (hi_in == 0) return .{ .q = lo_in / den, .r = lo_in % den };
     var rem = hi_in;
     var lo = lo_in;
     var q: u64 = 0;
@@ -815,6 +817,14 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             const res = subWithBorrow(s.r, 0, val, 0, size);
             try writeRm(s, insn, next_rip, size, res);
         },
+        4...7 => return mulDiv(s, sub, size, val),
+    }
+    return .next;
+}
+
+/// MUL, IMUL, DIV and IDIV of rAX (rDX:rAX) by val (F6/F7 /4 to /7).
+pub fn mulDiv(s: c.St, sub: u3, size: u8, val: u64) c.Exit {
+    switch (sub) {
         4 => {
             const a = c.getGpr(s.r, c.RAX, size, false);
             if (size == 8) {
@@ -930,6 +940,7 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 s.r.gpr[c.RDX] = dm.r;
             }
         },
+        else => unreachable,
     }
     return .next;
 }

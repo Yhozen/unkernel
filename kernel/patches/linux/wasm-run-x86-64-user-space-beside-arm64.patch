@@ -275,7 +275,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -228,6 +239,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -229,6 +240,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -686,7 +686,7 @@ diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_
  #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
  #define THREAD_MASK		(~(THREAD_SIZE - 1))
  
-@@ -44,5 +49,8 @@ struct thread_info {
+@@ -47,5 +52,8 @@ void arch_setup_new_exec(void);
  /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
  #define TIF_SINGLESTEP		18
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
@@ -1048,7 +1048,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
-@@ -26,6 +26,7 @@
+@@ -28,6 +28,7 @@
  #include <asm/kwcpu.h>
  #include <asm/park.h>
  #include <asm/wasm.h>
@@ -1056,7 +1056,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  
  #ifdef CONFIG_SMP
  /*
-@@ -434,12 +435,21 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -436,12 +437,21 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  		p->thread.fn_arg = args->fn_arg;
  	} else {
  		*childregs = *current_pt_regs();
@@ -1078,7 +1078,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
  	}
-@@ -472,6 +482,14 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -501,6 +511,14 @@ void arch_setup_new_exec(void)
   */
  void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  {
@@ -1093,7 +1093,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	memset(&regs->user, 0, sizeof(regs->user));
  	regs->user.pc = pc;
  	regs->user.sp = sp;
-@@ -483,6 +501,12 @@ void show_regs(struct pt_regs *regs)
+@@ -512,6 +530,12 @@ void show_regs(struct pt_regs *regs)
  	int i;
  
  	show_regs_print_info(KERN_DEFAULT);

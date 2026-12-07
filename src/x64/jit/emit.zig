@@ -101,7 +101,7 @@ const owner: [@typeInfo(H).@"enum".fields.len]Family = blk: {
         }
     }
     for (@typeInfo(H).@"enum".fields, 0..) |f, i| {
-        if (!seen[i] and !std.mem.eql(u8, f.name, "generic") and !std.mem.eql(u8, f.name, "step_cross") and !std.mem.eql(u8, f.name, "trap_ill")) {
+        if (!seen[i] and !std.mem.eql(u8, f.name, "generic") and !std.mem.eql(u8, f.name, "step_cross") and !std.mem.eql(u8, f.name, "trap_ill") and !std.mem.eql(u8, f.name, "helper")) {
             @compileError("op kind without a JIT family: " ++ f.name);
         }
     }
@@ -114,7 +114,8 @@ pub fn supported(o: Op) bool {
         .mem => mem.supported(o),
         .branch => branch.supported(o),
         .vec => vec.supported(o),
-        .none => o.h == .generic and jc.table_ok,
+        // (a helper op is called as a generic one: jitGeneric runs it)
+        .none => (o.h == .generic or o.h == .helper) and jc.table_ok,
     };
 }
 
@@ -164,7 +165,7 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     if (!e.x.stale) spill(e, u);
     const c_cpu = e.cpu();
     const b_idx: u64 = (@intFromPtr(at.b) - @intFromPtr(&c_cpu.priv.blocks)) / @sizeOf(Block);
-    const meta: u64 = (b_idx & 0x7fff) | (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27);
+    const meta: u64 = (b_idx & 0xf_ffff) | (@as(u64, raw_off) << 20) | (@as(u64, o.len & 0x1f) << 32) | (@as(u64, at.k) << 40);
     const pc_va = branch.stripKey(at.pc);
 
     e.get(jc.l_x);
@@ -509,7 +510,7 @@ pub fn poll(e: *Emit) void {
 test "x64 jit: every op kind has one family" {
     inline for (@typeInfo(H).@"enum".fields) |f| {
         const h: H = @enumFromInt(f.value);
-        const is_none = std.mem.eql(u8, f.name, "generic") or std.mem.eql(u8, f.name, "step_cross") or std.mem.eql(u8, f.name, "trap_ill");
+        const is_none = std.mem.eql(u8, f.name, "generic") or std.mem.eql(u8, f.name, "step_cross") or std.mem.eql(u8, f.name, "trap_ill") or std.mem.eql(u8, f.name, "helper");
         try std.testing.expect((family(h) == .none) == is_none);
     }
 }

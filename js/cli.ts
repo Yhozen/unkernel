@@ -44,7 +44,7 @@ const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
-       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME]
+       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
@@ -84,6 +84,11 @@ The distro images' console and the SDK's sessions run as the user "user" (uid
 1000, home /home/user), who has sudo without a password; --user NAME makes the
 console NAME's (root: --user root), appending kw.user=NAME to the command line.
 The base shell is root's.
+
+Guest address-space layout randomisation (ASLR) is off: the bundled initramfs
+sets kernel.randomize_va_space to 0, so a program gets the same addresses in
+every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
+command line.
 
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
@@ -670,7 +675,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),

@@ -29,6 +29,8 @@ import type { SoundSnapshot } from "./sound.ts";
 import type { TtySessionSnapshot } from "./tty.ts";
 import type { VirtioTransportSnapshot } from "./virtio.ts";
 import type { VsockSnapshot } from "./vsock.ts";
+import { hasSimd } from "./simd.ts";
+import { isZeroBytes } from "./zero-scan.ts";
 
 /**
  * The host side of each device the machine had. A key is present when the
@@ -381,11 +383,15 @@ const MAGIC = "KWSNAP1\n";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// Int32 words: about 4x faster than BigUint64 (no BigInt per word).
-function isZero(u8: Uint8Array, off: number): boolean {
-	const w = new Int32Array(u8.buffer, u8.byteOffset + off, CHUNK / 4);
-	for (let i = 0; i < w.length; i += 8) if (w[i]! | w[i + 1]! | w[i + 2]! | w[i + 3]! | w[i + 4]! | w[i + 5]! | w[i + 6]! | w[i + 7]!) return false;
+function isZeroChunk(mem: Uint8Array, off: number): boolean {
+	const words = new Int32Array(mem.buffer, mem.byteOffset + off, CHUNK / 4);
+	for (let i = 0; i < words.length; i += 8)
+		if (words[i]! | words[i + 1]! | words[i + 2]! | words[i + 3]! | words[i + 4]! | words[i + 5]! | words[i + 6]! | words[i + 7]!) return false;
 	return true;
+}
+
+function isZeroUnindexedChunk(mem: Uint8Array, off: number): boolean {
+	return isZeroBytes(mem, off, CHUNK);
 }
 
 /**
@@ -417,6 +423,8 @@ export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedE
 		return;
 	}
 	const known = usedOf(src);
+	// With a chunk map, scan just the marked pages and keep the cheap JS exit.
+	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	const used = new Uint8Array(src.byteLength / CHUNK);
 	let runStart = -1;
 	const flush = (end: number) => {
@@ -430,7 +438,7 @@ export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedE
 			continue;
 		}
 		flush(off);
-		if (off < dstUsedEnd && !isZero(dst, off)) dst.fill(0, off, off + CHUNK);
+		if (off < dstUsedEnd && !isZeroChunk(dst, off)) dst.fill(0, off, off + CHUNK);
 	}
 	flush(src.byteLength);
 	usedChunks.set(dst, used);
@@ -447,6 +455,7 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	if (mem.byteLength % CHUNK || mem.byteOffset % 4) throw new Error("snapshot memory must be whole 64 KiB pages");
 	const chunks: number[] = [];
 	const known = usedOf(mem);
+	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	for (let off = 0, c = 0; off < mem.byteLength; off += CHUNK, c++) if ((!known || known[c]) && !isZero(mem, off)) chunks.push(c);
 	const header = encoder.encode(JSON.stringify({
 		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,

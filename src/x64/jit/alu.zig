@@ -174,6 +174,24 @@ pub fn usage(o: Op) Use {
                     .write = cm.gprCodeBit(o.d),
                 },
                 .rorx => .{ .read = cm.gprCodeBit(o.e), .write = cm.gprCodeBit(o.d) },
+                // (a zero source keeps the destination: it is read too)
+                .bsf, .bsr => .{
+                    .read = cm.gprCodeBit(o.e) | cm.gprCodeBit(o.d),
+                    .write = cm.gprCodeBit(o.d),
+                    .flags_read = true,
+                    .flags_write = true,
+                },
+                .bzhi => .{
+                    .read = cm.xbit(o.e >> 4) | cm.xbit(o.e & 0xf),
+                    .write = cm.gprCodeBit(o.d),
+                    .flags_read = true,
+                    .flags_write = true,
+                },
+                .bt => .{
+                    .read = cm.xbit(o.e >> 4) | cm.xbit(o.e & 0xf),
+                    .flags_read = true,
+                    .flags_write = true,
+                },
             };
         },
         else => unreachable,
@@ -1612,6 +1630,110 @@ fn emitBit(e: *Emit, o: Op) void {
                 e.op(W.i64_rotr);
             }
             e.set(cm.localGpr(o.d));
+        },
+        .bsf, .bsr => {
+            exactNow(e);
+            e.get(cm.localGpr(o.e));
+            if (is_32) {
+                e.k64(0xffff_ffff);
+                e.op(W.i64_and);
+            }
+            e.tee(lt0);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t);
+            e.get(cm.l_rflags);
+            e.k64(state.ZF);
+            e.op(W.i64_or);
+            e.set(cm.l_rflags);
+            if (is_32) {
+                e.get(cm.localGpr(o.d));
+                e.k64(0xffff_ffff);
+                e.op(W.i64_and);
+                e.set(cm.localGpr(o.d));
+            }
+            e.op(W.@"else");
+            e.get(cm.l_rflags);
+            e.k64(~state.ZF);
+            e.op(W.i64_and);
+            e.set(cm.l_rflags);
+            if (bk == .bsf) {
+                e.get(lt0);
+                e.op(W.i64_ctz);
+            } else {
+                // (63 - clz of the zero-extended source: the same at 32 bits)
+                e.k64(63);
+                e.get(lt0);
+                e.op(W.i64_clz);
+                e.op(W.i64_sub);
+            }
+            e.set(cm.localGpr(o.d));
+            e.close();
+        },
+        .bzhi => {
+            exactNow(e);
+            e.get(cm.localGpr(s1_reg));
+            e.k64(0xff);
+            e.op(W.i64_and);
+            e.set(lt1);
+            e.get(cm.localGpr(s2_reg));
+            if (is_32) {
+                e.k64(0xffff_ffff);
+                e.op(W.i64_and);
+            }
+            e.tee(lt0);
+            // (an index of the width or more keeps the source; below it the shift does not wrap)
+            e.k64(1);
+            e.get(lt1);
+            e.op(W.i64_shl);
+            e.k64(1);
+            e.op(W.i64_sub);
+            e.get(lt0);
+            e.op(W.i64_and);
+            e.get(lt1);
+            e.k64(o.sz);
+            e.op(W.i64_ge_u);
+            e.op(W.select);
+            e.tee(lt0);
+            e.set(cm.localGpr(o.d));
+
+            e.get(cm.l_rflags);
+            e.k64(~(state.CF | state.OF | state.ZF | state.SF));
+            e.op(W.i64_and);
+            e.get(lt1);
+            e.k64(o.sz);
+            e.op(W.i64_ge_u);
+            e.op(W.i64_ext_u);
+            e.op(W.i64_or);
+            e.get(lt0);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(6);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+            e.get(lt0);
+            e.k64(if (is_32) 24 else 56);
+            e.op(W.i64_shr_u);
+            e.k64(0x80);
+            e.op(W.i64_and);
+            e.op(W.i64_or);
+            e.set(cm.l_rflags);
+        },
+        .bt => {
+            exactNow(e);
+            e.get(cm.l_rflags);
+            e.k64(~state.CF);
+            e.op(W.i64_and);
+            e.get(cm.localGpr(s2_reg));
+            e.get(cm.localGpr(s1_reg));
+            if (is_32) {
+                e.k64(31);
+                e.op(W.i64_and);
+            }
+            e.op(W.i64_shr_u);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_or);
+            e.set(cm.l_rflags);
         },
         .blsi, .blsmsk, .blsr => {
             exactNow(e);

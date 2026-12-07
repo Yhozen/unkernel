@@ -235,6 +235,126 @@ static void wider_audit(void){
     printf("integer-wide: total=%llu shifts=%llu\n",(unsigned long long)wide_count,(unsigned long long)shift_count);
 }
 
+// Bit scans, BT and BZHI between registers, with the flags they define
+// (BSF/BSR: ZF; BT: CF; BZHI: CF, ZF, SF, OF). A 32-bit scan of zero
+// leaves its destination undefined above bit 31: only the low half counts.
+#define BITOP(name,insn,mod,mask) \
+static struct result name(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return (struct result){a,flags & mask}; \
+}
+#define BITOP3(name,insn,mod,mask) \
+static struct result name(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "0,%" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return (struct result){a,flags & mask}; \
+}
+BITOP(bsfl,"bsfl","k",0x40) BITOP(bsrl,"bsrl","k",0x40) BITOP(btl,"btl","k",0x1) BITOP3(bzhil,"bzhil","k",0x8c1)
+#ifdef __x86_64__
+BITOP(bsfq,"bsfq","q",0x40) BITOP(bsrq,"bsrq","q",0x40) BITOP(btq,"btq","q",0x1) BITOP3(bzhiq,"bzhiq","q",0x8c1)
+#endif
+static const struct {const char *name;wide_op fn;unsigned bits;} bit_cases[]={
+    {"bsfl",bsfl,32},{"bsrl",bsrl,32},{"btl",btl,32},{"bzhil",bzhil,32},
+#ifdef __x86_64__
+    {"bsfq",bsfq,64},{"bsrq",bsrq,64},{"btq",btq,64},{"bzhiq",bzhiq,64},
+#endif
+};
+static void bit_audit(void){
+    const uint64_t values[]={0,1,2,3,31,32,33,63,64,65,0x7f,0x80,0xff,0x100,0x8000,0x10000,
+        0x7fffffff,0x80000000,0xffffffff,UINT64_C(0x100000000),UINT64_C(0x8000000000000000),UINT64_MAX,UINT64_C(0x5555555555555555)};
+    const unsigned n=sizeof(values)/sizeof(values[0]);
+    uint64_t total=0;
+    for(unsigned i=0;i<sizeof(bit_cases)/sizeof(bit_cases[0]);i++){
+        uint64_t hash=UINT64_C(0xcbf29ce484222325),random=UINT64_C(0x2718281828459045);
+        for(unsigned j=0;j<2048;j++)for(unsigned f=0;f<2;f++){
+            uint64_t a,b;
+            if(j<n*n){a=values[j/n];b=values[j%n];}
+            else{random=random*UINT64_C(6364136223846793005)+1;a=random;random=random*UINT64_C(6364136223846793005)+1;b=random>>(random & 63);}
+            struct result r=bit_cases[i].fn((uintptr_t)a,(uintptr_t)b,f?0xad7:0x202);
+            if(bit_cases[i].bits==32)r.value&=0xffffffff;
+            hash=mix(mix(hash,r.value),r.flags);total++;
+        }
+        printf("integer-bit: %s cases=4096 digest=%016llx\n",bit_cases[i].name,(unsigned long long)hash);
+    }
+    printf("integer-bit: total=%llu\n",(unsigned long long)total);
+}
+
+#ifdef __x86_64__
+// Instructions the decoded tier runs as helper ops (opexec.execHelper), with
+// register and memory operands: the registers, memory and defined flags after.
+static union {uint64_t q[8];uint8_t b[64];} helper_mem __attribute__((aligned(32)));
+struct helper_result {uint64_t rax,rdx,mem,flags;};
+typedef struct helper_result (*helper_op)(uint64_t,uint64_t,uint64_t,uint64_t);
+#define HELPER(name,insn,mask,...) \
+static struct helper_result name(uint64_t a,uint64_t d,uint64_t b,uint64_t initial){ \
+    uint64_t flags;helper_mem.q[0]=b;helper_mem.q[1]=b^d;helper_mem.q[2]=~b;helper_mem.q[3]=d*3;helper_mem.q[4]=a; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn "; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags),"+d"(d) : "r"(initial),"c"(b),"S"(&helper_mem) : "cc","memory","r8" __VA_ARGS__); \
+    return (struct helper_result){a,d,helper_mem.q[0],flags & mask}; \
+}
+HELPER(mull_r,"mull %%ecx",0x801) HELPER(mulq_r,"mulq %%rcx",0x801) HELPER(mull_m,"mull (%%rsi)",0x801) HELPER(mulq_m,"mulq (%%rsi)",0x801)
+HELPER(imull_r,"imull %%ecx",0x801) HELPER(imulq_m,"imulq (%%rsi)",0x801)
+HELPER(divl_r,"divl %%ecx",0) HELPER(divq_r,"divq %%rcx",0) HELPER(divl_m,"divl (%%rsi)",0) HELPER(divq_m,"divq (%%rsi)",0)
+HELPER(idivl_m,"idivl (%%rsi)",0) HELPER(idivq_r,"idivq %%rcx",0)
+HELPER(cmpxchgl,"cmpxchgl %%edx,(%%rsi)",0x8d5) HELPER(cmpxchgq,"cmpxchgq %%rdx,(%%rsi)",0x8d5)
+HELPER(lock_cmpxchgl,"lock cmpxchgl %%edx,(%%rsi)",0x8d5) HELPER(lock_cmpxchgq,"lock cmpxchgq %%rdx,(%%rsi)",0x8d5)
+HELPER(xchgl,"xchgl %%eax,(%%rsi)",0x8d5) HELPER(xchgq,"xchgq %%rax,8(%%rsi)",0x8d5)
+HELPER(push_i,"pushq $-100; pushq $0x12345678; popq %%rax; popq %%rdx",0x8d5)
+HELPER(push_m,"pushq 8(%%rsi); popq %%rax",0x8d5)
+HELPER(movbel,"movbel (%%rsi),%%eax",0x8d5) HELPER(movbeq,"movbeq 4(%%rsi),%%rax",0x8d5)
+HELPER(setcc_m,"setb (%%rsi); setz 1(%%rsi); setl 2(%%rsi); setbe 3(%%rsi); setnp 4(%%rsi); setns 5(%%rsi); setg 6(%%rsi); setno 7(%%rsi)",0x8d5)
+#define VLOAD "vmovq %%rax,%%xmm1; vpinsrq $1,%%rdx,%%xmm1,%%xmm1; vinserti128 $1,%%xmm1,%%ymm1,%%ymm1; "
+#define VSTORE "; vmovq %%xmm0,%%rax; vpextrq $1,%%xmm0,%%rdx; vextracti128 $1,%%ymm0,%%xmm0; vmovq %%xmm0,%%r8; xorq %%r8,%%rax; vpextrq $1,%%xmm0,%%r8; xorq %%r8,%%rdx; vzeroupper"
+HELPER(vpcmpeqb_x,VLOAD "vpcmpeqb (%%rsi),%%xmm1,%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(vpcmpeqb_y,VLOAD "vpcmpeqb (%%rsi),%%ymm1,%%ymm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(vpminub_y,VLOAD "vpminub 1(%%rsi),%%ymm1,%%ymm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(vpsubusb_x,VLOAD "vpsubusb (%%rsi),%%xmm1,%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(pcmpeqb_m,VLOAD "vmovdqa %%xmm1,%%xmm0; pcmpeqb (%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(pminub_m,VLOAD "vmovdqa %%xmm1,%%xmm0; pminub 16(%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(movhps_m,VLOAD "vmovdqa %%ymm1,%%ymm0; movhps 4(%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(movlps_m,VLOAD "vmovdqa %%ymm1,%%ymm0; movlps 2(%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(movhpd_m,VLOAD "vmovdqa %%ymm1,%%ymm0; movhpd 8(%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+HELPER(movlpd_m,VLOAD "vmovdqa %%ymm1,%%ymm0; movlpd (%%rsi),%%xmm0" VSTORE,0,,"xmm0","xmm1")
+static const struct {const char *name;helper_op fn;unsigned kind;} helper_cases[]={
+    {"mull/r",mull_r,0},{"mulq/r",mulq_r,0},{"mull/m",mull_m,0},{"mulq/m",mulq_m,0},{"imull/r",imull_r,0},{"imulq/m",imulq_m,0},
+    {"divl/r",divl_r,1},{"divq/r",divq_r,2},{"divl/m",divl_m,1},{"divq/m",divq_m,2},{"idivl/m",idivl_m,3},{"idivq/r",idivq_r,4},
+    {"cmpxchgl",cmpxchgl,5},{"cmpxchgq",cmpxchgq,5},{"lock-cmpxchgl",lock_cmpxchgl,5},{"lock-cmpxchgq",lock_cmpxchgq,5},
+    {"xchgl",xchgl,0},{"xchgq",xchgq,0},{"push-imm",push_i,0},{"push-mem",push_m,0},{"movbel",movbel,0},{"movbeq",movbeq,0},{"setcc-mem",setcc_m,0},
+    {"vpcmpeqb/x",vpcmpeqb_x,6},{"vpcmpeqb/y",vpcmpeqb_y,6},{"vpminub/y",vpminub_y,0},{"vpsubusb/x",vpsubusb_x,0},
+    {"pcmpeqb/m",pcmpeqb_m,6},{"pminub/m",pminub_m,0},{"movhps",movhps_m,0},{"movlps",movlps_m,0},{"movhpd",movhpd_m,0},{"movlpd",movlpd_m,0},
+};
+static void helper_audit(void){
+    const uint64_t values[]={0,1,2,0x7f,0x80,0xff,0xffff,0x7fffffff,0x80000000,0xffffffff,UINT64_C(0x100000000),
+        UINT64_C(0x7fffffffffffffff),UINT64_C(0x8000000000000000),UINT64_MAX,UINT64_C(0x5555555555555555),UINT64_C(0x0123456789abcdef)};
+    const unsigned n=sizeof(values)/sizeof(values[0]);
+    uint64_t total=0;
+    for(unsigned i=0;i<sizeof(helper_cases)/sizeof(helper_cases[0]);i++){
+        uint64_t hash=UINT64_C(0xcbf29ce484222325),random=UINT64_C(0x1415926535897932);
+        const unsigned kind=helper_cases[i].kind;
+        for(unsigned j=0;j<2048;j++)for(unsigned f=0;f<2;f++){
+            uint64_t a,b,d;
+            random=random*UINT64_C(6364136223846793005)+1;d=random;
+            if(j<n*n){a=values[j/n];b=values[j%n];}
+            else{random=random*UINT64_C(6364136223846793005)+1;a=random;random=random*UINT64_C(6364136223846793005)+1;b=random>>(random & 63);}
+            // (no #DE: a quotient that fits, a divisor that is not zero)
+            if(kind==1){b=(uint32_t)b|1;d=(uint32_t)d%(uint32_t)b;}
+            if(kind==2){b|=1;d%=b;}
+            if(kind==3){b=((uint32_t)b&0x7ffffffe)|2;a=(uint32_t)a;d=(a>>31)?0xffffffff:0;}
+            if(kind==4){b=(b&INT64_MAX)|2;d=((int64_t)a<0)?UINT64_MAX:0;}
+            if(kind==5&&(j&1))b=a;
+            if(kind==6&&(j&1)){d=a;b=a^(d&0xff00ff0000ff00ff);}
+            const struct helper_result r=helper_cases[i].fn(a,d,b,f?0xad7:0x202);
+            hash=mix(mix(mix(mix(hash,r.rax),r.rdx),r.mem),r.flags);total++;
+        }
+        printf("integer-helper: %s cases=4096 digest=%016llx\n",helper_cases[i].name,(unsigned long long)hash);
+    }
+    printf("integer-helper: total=%llu\n",(unsigned long long)total);
+}
+#endif
+
 int main(void){
     for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
         uint64_t hash=UINT64_C(0xcbf29ce484222325);
@@ -247,5 +367,9 @@ int main(void){
     printf("integer-byte: total=%llu\n",(unsigned long long)count);
     wider_audit();
     move_audit();
+    bit_audit();
+#ifdef __x86_64__
+    helper_audit();
+#endif
     return 0;
 }

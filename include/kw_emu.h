@@ -148,9 +148,10 @@ struct kw_event {
 
 /*
  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
- * the decoded-block cache and its op arena, JIT bookkeeping.
+ * the decoded-block cache and its op arena, JIT bookkeeping. It comes out of
+ * guest RAM on every CPU.
  */
-#define KW_CPU_SIZE (9 * 1024 * 1024)
+#define KW_CPU_SIZE (16 * 1024 * 1024)
 
 /*
  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes

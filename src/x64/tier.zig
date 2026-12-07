@@ -39,23 +39,13 @@ pub const Blocks = struct {
         const at = cpu.opIndex(b.op);
         const o = arena[at..][0..b.ninsn];
         const raw: [*]const u8 = @ptrCast(arena + at + b.n);
-        if (o[0].h == .step_cross) {
-            const first_off = o[0].off;
-            const avail = @as(usize, 4096) - @as(usize, first_off);
-            for (0..avail) |k| {
-                if (Cpu.hostRead(u8, page + first_off + k) != raw[k]) return false;
-            }
-            return true;
-        }
-        var raw_cursor: usize = 0;
-        for (o) |op| {
-            const off: usize = op.off;
-            for (0..op.len) |k| {
-                if (Cpu.hostRead(u8, page + off + k) != raw[raw_cursor + k]) return false;
-            }
-            raw_cursor += op.len;
-        }
-        return true;
+        const first: usize = o[0].off;
+        if (o[0].h == .step_cross) return sameBytes(page + first, raw, 4096 - first);
+        // The instructions follow each other in the page (`decode`), and
+        // their bytes are kept in that order after the ops.
+        var len: usize = 0;
+        for (o) |op| len += op.len;
+        return sameBytes(page + first, raw, len);
     }
 
     pub fn decode(cpu: *Cpu, b: *Block, key: u64, host: u64) void {
@@ -166,6 +156,19 @@ pub const Blocks = struct {
         };
     }
 };
+
+/// Whether the `len` guest bytes at host address `host` are `raw`'s, eight
+/// at a time.
+fn sameBytes(host: u64, raw: [*]const u8, len: usize) bool {
+    var k: usize = 0;
+    while (k + 8 <= len) : (k += 8) {
+        if (Cpu.hostRead(u64, host + k) != std.mem.readInt(u64, raw[k..][0..8], .little)) return false;
+    }
+    while (k < len) : (k += 1) {
+        if (Cpu.hostRead(u8, host + k) != raw[k]) return false;
+    }
+    return true;
+}
 
 fn crossInsn(cpu: *Cpu, at: usize) *d.Insn {
     return @ptrCast(@alignCast(cpu.opArena(Op) + at + 2));

@@ -979,7 +979,7 @@ as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;
-8 or 16 add little, and each CPU adds to boot time and takes 9 MiB of
+8 or 16 add little, and each CPU adds to boot time and takes 16 MiB of
 guest memory). `node test/profile.ts` measures your host, and the page's
 `/profile.html` a browser.
 
@@ -1018,6 +1018,12 @@ guest memory, and `/tmp`, `/run` and `/dev/shm` are memory too, with or
 without one: each is a tmpfs capped at half the guest's memory, and they
 share it. For more scratch space, raise `memoryMiB`, or attach a data disk
 and write outside `/tmp`.
+
+Guest address-space layout randomisation (ASLR) is off by default: the
+bundled initramfs sets `kernel.randomize_va_space` to 0, so a program gets
+the same addresses in every run, which kwemu runs faster (it reuses code
+compiled by earlier processes) and more evenly.
+`aslr: true` (the CLI's `--aslr`) turns it on.
 
 The SDK has some limits, on top of the kernel's [known
 limits](#-known-limits). There is no guest agent beyond terminal sessions, so

@@ -806,7 +806,10 @@ test "x64 jit: saturating arithmetic retains MMX and memory fallbacks and fault 
         const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
         // LOCK before VEX is rejected while decoding the prefixes; legacy
         // LOCK reaches the common encoding check in the generic executor.
-        const handler: O.H = if (tc.locked and tc.vex) .trap_ill else .generic;
+        // A long-mode memory source the decoder accepts is a helper op
+        // (ops.vecMemEnc).
+        const helper = tc.memory and !compat and !tc.locked and tc.missing == null;
+        const handler: O.H = if (tc.locked and tc.vex) .trap_ill else if (helper) .helper else .generic;
         try t.expectEqual(handler, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
         const actual = ms[0].run(100);
         try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));
@@ -4451,8 +4454,8 @@ test "x64 jit: deferred flags cross preserving members before every consumer" {
         if (jc.enabled) {
             const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0])];
             for (blocks) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             }
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
         }
@@ -4555,12 +4558,16 @@ test "x64 jit: deferred flags remain precise on memory, FP, stack and IRQ exits"
         if (jc.enabled) {
             try t.expect(jitStats(&ms[0]).compiles != 0);
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
-            const members = ms[0].cpu.priv.jit.members[jc.slotIndex(irq_blocks[0])];
             for (irq_blocks) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                if (std.mem.indexOfScalar(u16, &members, index) == null)
+                // With chaining, a block that gets hot beside a region of
+                // several live members compiles on its own
+                // (jitcore.findRegion): its region is its own slot's.
+                try t.expect(emit_mod.C.ready(ms[0].cpu, block) == .compiled);
+                const members = ms[0].cpu.priv.jit.members[jc.slotIndex(if (ms[0].cpu.priv.jit.chain) block else irq_blocks[0])];
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                if (std.mem.indexOfScalar(u32, &members, index) == null)
                     std.debug.print("deferred IRQ region missing pc={x}, compat={}, producer={any}, members={any}\n", .{ block.pc, compat, producer, members });
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             }
         }
     };
@@ -4627,8 +4634,8 @@ test "x64 jit: mixed deferred kinds share a helper and survive member self branc
         if (jc.enabled) {
             const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0].?)];
             for (blocks) |maybe_block| if (maybe_block) |block| {
-                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
-                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+                const index: u32 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u32, &members, index) != null);
             };
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
         }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Unit tests for the CowDisk overlay logic (core/block.ts) with a fake store,
-// the kwsparse format, FileDisk, Kernel.requestSync() and the disk side of
+// the kwsparse format and its zero-block scan, FileDisk, Kernel.requestSync() and the disk side of
 // machine snapshots (write generations, sealing, snapshotDiskMismatch), and
 // HttpBase's read-ahead against a local Range server.
 //
@@ -14,9 +14,10 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
-import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
-import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
+import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
+import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
+import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 
 const B = 4096;
@@ -343,6 +344,37 @@ test("export: the disk content as kwsparse", async () => {
 	assert.deepEqual(img.block(0), fill(1));
 	assert.deepEqual(img.block(1), fill(3));
 	assert.equal(store.blocks.size, 2, "export does not save");
+});
+
+test("zero blocks: aligned and unaligned views only examine their own bytes", () => {
+	for (const [length, offset] of [[31, 1], [512, 4], [4096, 4], [65536, 4]] as const) {
+		const buffer = new SharedArrayBuffer(length + offset + 4);
+		const b = new Uint8Array(buffer, offset, length);
+		new Uint8Array(buffer)[offset + length] = 0xff;
+		assert.equal(isZeroBlock(b), true);
+		for (const index of [0, Math.floor(length / 2), length - 1]) {
+			b[index] = 0x80;
+			assert.equal(isZeroBlock(b), false);
+			b[index] = 0;
+		}
+		assert.equal(isZeroBlock(b), true);
+	}
+});
+
+test("zero blocks: a span outside the view is refused", () => {
+	const b = new Uint8Array(new ArrayBuffer(8192), 0, 4096);
+	assert.equal(isZeroBytes(b, 0, 4096), true);
+	for (const [offset, length] of [[0, 4100], [4, 4096], [-4, 4096], [0, -4], [0.5, 64]])
+		assert.throws(() => isZeroBytes(b, offset!, length!), RangeError);
+});
+
+test("restoreSnapshotMemory copies nonzero chunks and clears stale destination bytes", () => {
+	const chunk = 65536;
+	const src = new Uint8Array(new ArrayBuffer(3 * chunk + 4), 4);
+	const dst = new Uint8Array(src.length).fill(7);
+	src[2 * chunk - 1] = 0x80;
+	restoreSnapshotMemory(dst, src);
+	assert.deepEqual(dst, src);
 });
 
 test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => {

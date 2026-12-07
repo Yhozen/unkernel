@@ -22,6 +22,8 @@
 //!       import shared, with the largest maximum of its type); bit 4: the
 //!       host also offers the kernel's function table as env.table, which a
 //!       module may import to call kwemu functions (`Emit.callTable`).
+//!       Bits 5..10: SIMD, fused multiply-add, cheap tail calls, module
+//!       format v2, chaining, signed and unsigned wide multiply.
 //!       Called by kw_cpu_init (and kw_host_reset).
 //!   kw_host_jit_compile(ptr, len, slot: u32, flags: u32) -> i32
 //!       Compile the `len` bytes at `ptr` (a module importing env.memory,
@@ -82,9 +84,15 @@ pub const max_jl: u64 = (1 << 55) - 1;
 /// left (code_done), a region's side exit left (code_done_side, the region
 /// already refunded the rest of its member), or a budget, interrupt or
 /// member check stopped the code at a block's start (code_done_stop).
+/// code_syscall is done too, but `run` does not go on: the block's last
+/// instruction was a system call (A64 SVC), which retired with it, pc is
+/// past it, and `run` returns the ISA's syscall event. Compiled code
+/// chains only the done codes below it (`chainOut`); statistics count it
+/// as a direct terminator.
 pub const code_done = 64;
 pub const code_done_side = code_done + 1;
 pub const code_done_stop = code_done + 2;
+pub const code_syscall = code_done + 3;
 pub const code_side = 128;
 
 pub const cap_available: u32 = 1;
@@ -122,6 +130,8 @@ pub const cap_v2: u32 = 256;
 /// module that leaves towards a compiled block enters that block's module
 /// itself, as `run` would (needs cap_tail and cap_table).
 pub const cap_chain: u32 = 512;
+/// The engine compiles both WebAssembly wide multiply instructions.
+pub const cap_wide_mul: u32 = 1024;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
@@ -236,7 +246,7 @@ pub const State = if (enabled) extern struct {
     /// Per pool entry: block index + 1 of each region member (0: none).
     /// A member that was re-decoded since is dead: its `st` no longer
     /// names this entry, and the region's code never enters it again.
-    members: [npool][max_members]u16,
+    members: [npool][max_members]u32,
     /// Per pool entry: the low 16 bits of each member's `op` when it was
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
@@ -248,6 +258,9 @@ pub const State = if (enabled) extern struct {
     /// AES tables the compiled AES ops read cpu-relative (`AesTab`;
     /// A64's AESE/AESD/AESMC/AESIMC).
     aes: AesTab,
+    /// CRC tables the compiled CRC32/CRC32C ops read cpu-relative
+    /// (`CrcTab`; A64's CRC32B/H/W/X, CRC32CB/CH/CW/CX).
+    crc: CrcTab,
     buf: [buf_size]u8,
 } else extern struct {};
 
@@ -265,6 +278,15 @@ pub const AesTab = extern struct {
     is: [256]u8,
     mc: [256]u32,
 };
+
+/// Slicing-by-8 tables for the compiled CRC ops, filled by `init`: t[p][k][b]
+/// is the reflected CRC, without inversion, of byte b followed by k zero
+/// bytes, for p = 0 CRC-32 (reflected polynomial 0xEDB88320) and p = 1
+/// CRC-32C (0x82F63B78).
+pub const CrcTab = extern struct {
+    t: [2][8][256]u32,
+};
+pub const crc_polys = [2]u32{ 0xEDB8_8320, 0x82F6_3B78 };
 
 // ---- slots -----------------------------------------------------------------------
 
@@ -343,7 +365,7 @@ pub fn forgetHost(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     // Volatile stores: no memset import in the wasm object.
     const owner: *volatile [npool]u32 = &st.owner;
-    const members: *volatile [npool][max_members]u16 = &st.members;
+    const members: *volatile [npool][max_members]u32 = &st.members;
     for (0..npool) |i| {
         owner[i] = 0;
         for (0..max_members) |j| members[i][j] = 0;
@@ -374,6 +396,18 @@ pub fn init(cpu: *Cpu) void {
         t.s[i] = A.sbox[i];
         t.is[i] = A.inv_sbox[i];
         t.mc[i] = A.mixColumn(@intCast(i));
+    }
+    const ct: *volatile CrcTab = &st.crc;
+    for (crc_polys, 0..) |poly, p| {
+        for (0..256) |b| {
+            var x: u32 = @intCast(b);
+            for (0..8) |_| x = (x >> 1) ^ (poly & (0 -% (x & 1)));
+            ct.t[p][0][b] = x;
+        }
+        for (1..8) |k| for (0..256) |b| {
+            const v = ct.t[p][k - 1][b];
+            ct.t[p][k][b] = ct.t[p][0][v & 0xff] ^ (v >> 8);
+        };
     }
 }
 
@@ -469,7 +503,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
+    const me: u32 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
@@ -906,12 +940,13 @@ pub const Error = error{ Unsupported, Overflow };
 // on host addresses, generations or the pool entry: a revalidated member
 // keeps its code. Regions are formed when a block gets hot (`compile`):
 // that block, the members of an open region of its page that has room
-// (which is then replaced, so a page tends to have one module), the blocks
-// of its page that have counted a quarter of the threshold (`pageWarm`:
-// otherwise each of them, when hot, compiles the region again), then
-// blocks reachable from those through branch and call-return targets
-// (`I.targets`) that are already decoded, valid under their page's current
-// fill and not compiled elsewhere, on any page, in breadth-first order.
+// (replaced; with chaining, only regions with one live home or stale
+// code in that block's slot), the blocks of its page that have counted a
+// quarter of the threshold (`pageWarm`: otherwise each of them, when hot,
+// compiles the region again), then blocks reachable from those through
+// branch and call-return targets (`I.targets`) that are already decoded,
+// valid under their page's current fill and not compiled elsewhere, on any
+// page, in breadth-first order.
 // They grow later along hot exits (`noteHot`): a block compiled in another
 // region (a self-loop's own module included), on any page, that `run`
 // often enters right after the region left joins it as a guest. A member that is re-decoded only loses its own
@@ -964,7 +999,8 @@ inline fn memberSt(i: usize, m: usize) u32 {
 }
 
 /// Pool entry of an open region of b's page with room for another member
-/// whose live (home) members on that page are on b's host page.
+/// whose live (home) members on that page are on b's host page; with
+/// chaining, one with a single live member or stale code in b's slot.
 fn findRegion(comptime x86: bool, cpu: *Cpu, b: *const Block, limit: usize) ?usize {
     const st = &cpu.priv.jit;
     const page = (b.pc >> 12) | (if (x86) page_x86 else 0);
@@ -973,14 +1009,24 @@ fn findRegion(comptime x86: bool, cpu: *Cpu, b: *const Block, limit: usize) ?usi
         var n: usize = 0;
         var live: usize = 0;
         var same = true;
+        var stale = false;
         for (st.members[i]) |m| {
             if (m == 0) continue;
             n += 1;
             const o = &cpu.priv.blocks[m - 1];
+            // b is not compiled: a member in its slot is stale code
+            stale = stale or o == b;
             if (slotOf(o) != i + 1) continue;
             live += 1;
             if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
         }
+        // Chaining can enter an existing multi-block module while the
+        // newly hot block compiles separately. Avoid recompiling those
+        // live members unless the edges become hot enough to grow later,
+        // or the region holds stale code in b's slot (its members'
+        // transfers to b would fail the op check and leave to `run`,
+        // unchained, until an exit grow).
+        if (st.chain and live > 1 and !stale) continue;
         if (same and live > 0 and n < limit) return i;
     }
     return null;
@@ -1066,6 +1112,7 @@ pub fn Jit(comptime I: type) type {
             table: bool = false,
             /// The engine compiles SIMD (cap_simd).
             simd: bool = false,
+            wide_mul: bool = false,
             /// The module's register usage (what its prologue loads), from
             /// before the prologue on.
             use: ?*const Use = null,
@@ -1091,6 +1138,19 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
+
+            fn init(st: *State, region: ?*Region) Emit {
+                return .{
+                    .buf = &st.buf,
+                    .mem32 = st.caps & cap_mem32 != 0,
+                    .shared = st.caps & cap_shared != 0,
+                    .table = st.caps & cap_table != 0,
+                    .simd = st.caps & cap_simd != 0,
+                    .wide_mul = st.caps & cap_wide_mul != 0,
+                    .rg = region,
+                    .chain = st.chain,
+                };
+            }
 
             pub fn op(e: *Emit, b: u8) void {
                 if (e.pos < buf_size) {
@@ -1491,9 +1551,10 @@ pub fn Jit(comptime I: type) type {
 
             /// At a function's single exit (registers stored, x[32] = l_npc,
             /// cpu.jit.cur named), with cap_chain: if the exit is completed
-            /// (normal or side, never a checked-entry stop) and
-            /// l_npc's block is compiled, enter it here instead of returning to
-            /// `run`, exactly as `run` would: its lookup fast path (pc and a
+            /// (normal or side; never a checked-entry stop, nor code_syscall)
+            /// and l_npc's block is compiled, enter it here instead of
+            /// returning to `run`, exactly as `run` would: its lookup fast
+            /// path (pc and a
             /// generation of the exec-TLB set of its page), compiled, the
             /// budget covers it, `I.poll` (interrupts, the code epoch) says
             /// nothing stops it; then charge it, mark it referenced (the
@@ -1521,6 +1582,8 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                 }
                 const lt = l_tg; // a region local of the core, free at the exit
+                // code_done or code_done_side: not code_done_stop, nor
+                // code_syscall (`run` raises the event)
                 e.get(I.l_code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
@@ -2080,10 +2143,8 @@ pub fn Jit(comptime I: type) type {
             const full = u == all.len;
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
 
-            const caps = cpu.priv.jit.caps;
-            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0, .self_loop = self_loop };
-            e.rg = rg;
-            e.chain = cpu.priv.jit.chain;
+            var e = Emit.init(&cpu.priv.jit, rg);
+            e.self_loop = self_loop;
             // b's per-member state (a region's members set their own).
             I.beginMember(&e, all[0..u]);
             // A region's prologue and epilogue cover the union over its members:
@@ -2238,12 +2299,9 @@ pub fn Jit(comptime I: type) type {
             }
             if (nc == 1) return null;
 
-            const caps = cpu.priv.jit.caps;
-            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0 };
-            e.rg = rg;
+            var e = Emit.init(&cpu.priv.jit, rg);
             e.v2 = true;
-            e.tail = caps & cap_tail != 0;
-            e.chain = cpu.priv.jit.chain;
+            e.tail = cpu.priv.jit.caps & cap_tail != 0;
             var region_use: Use = .{};
             regionUse(cpu, rg, &region_use);
             const nh = I.helperCount(&e, region_use);

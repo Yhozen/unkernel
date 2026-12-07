@@ -175,8 +175,8 @@ must check `has(s, .pmull)` itself).
   over the 16 state bytes, InvSubBytes the same between two affine maps,
   MixColumns on packed bytes, carry-less multiply `core.bitmanip.clmul`/
   `clmulh`, CRC32 folds each bit in with a mask (no table). The JIT's AES
-  reads core.aes's data-indexed tables: compiled AES is not constant-time
-  on the host.
+  reads core.aes's data-indexed tables and its CRC32 slicing tables:
+  compiled AES and CRC32 are not constant-time on the host.
 - **SHA-512** (ARMv8.2): SHA512H, SHA512H2, SHA512SU1 (`11001110 011 Rm 1
   0 00 opcode Rn Rd`, opcode 00..10) and SHA512SU0 (`11001110 11000000
   100000 Rn Rd`), the Arm ARM's pseudocode on two 64-bit halves. The rest
