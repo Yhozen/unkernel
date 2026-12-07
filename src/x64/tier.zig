@@ -18,7 +18,7 @@ const Regs = c.Regs;
 pub const max_block = 64;
 const page_mask: u64 = 0xfff;
 const key_compat_bit: u64 = 1 << 63;
-const cross_slots: usize = (@sizeOf(d.Insn) + @sizeOf(Op) - 1) / @sizeOf(Op);
+pub const cross_slots: usize = (@sizeOf(d.Insn) + @sizeOf(Op) - 1) / @sizeOf(Op);
 
 pub const Blocks = struct {
     /// x86 blocks have their own sets in the block cache (kwemu.blockSetFor).
@@ -40,12 +40,14 @@ pub const Blocks = struct {
         const o = arena[at..][0..b.ninsn];
         const raw: [*]const u8 = @ptrCast(arena + at + b.n);
         const first: usize = o[0].off;
-        if (o[0].h == .step_cross) return sameBytes(page + first, raw, 4096 - first);
+        // (a block that ends with a crossing instruction holds every byte from its first to the page's end)
+        if (o[b.ninsn - 1].h == .step_cross) return sameBytes(page + first, raw, 4096 - first);
         // The instructions follow each other in the page (`decode`), and
         // their bytes are kept in that order after the ops.
         var len: usize = 0;
         for (o) |op| len += op.len;
-        return sameBytes(page + first, raw, len);
+        // (the bytes of a last instruction that cross into the next page are checked as it runs)
+        return sameBytes(page + first, raw, @min(len, 4096 - first));
     }
 
     pub fn decode(cpu: *Cpu, b: *Block, key: u64, host: u64) void {
@@ -70,18 +72,28 @@ pub const Blocks = struct {
             const off = cur & page_mask;
             var reader: d.PageReader = .{ .page = page, .off = off };
             const insn = d.decode(&reader, is_compat) catch |e| switch (e) {
-                error.CrossPage => {
-                    if (n == 0) {
-                        const avail = 4096 - off;
+                error.CrossPage => cross: {
+                    // Long mode: the instruction decoded from both pages as
+                    // they are mapped now, compiled like any other; its bytes
+                    // on the next page are checked each time it runs
+                    // (opexec.crossBytesOk), both pages, as stepCross checks its copy.
+                    if (!is_compat) if (decodeCrossing(cpu, page, off, vpage)) |ci| break :cross ci;
+                    // The instruction that crosses into the next page ends
+                    // the block as a step_cross op (a block of its own when
+                    // it is the first): its first fragment is kept with the
+                    // block's bytes, the whole instruction is checked through
+                    // the current mappings each time it runs (stepCross).
+                    const avail = 4096 - off;
+                    const slots = n + 1 + (raw_len + avail + 15) / 16 + cross_slots;
+                    if (n == 0 or slots <= Blocks.max_slots) {
                         for (0..avail) |k| {
-                            raw_buf[k] = Cpu.hostRead(u8, page + off + k);
+                            raw_buf[raw_len + k] = Cpu.hostRead(u8, page + off + k);
                         }
-                        raw_len = @intCast(avail);
+                        raw_len += @intCast(avail);
                         mask |= @as(u64, 1) << @intCast(off >> 6);
-                        o[0] = .{ .h = .step_cross, .off = @intCast(off), .len = 0 };
-                        n = 1;
+                        o[n] = .{ .h = .step_cross, .off = @intCast(off), .len = 0 };
+                        n += 1;
                         end = true;
-                        break;
                     }
                     break;
                 },
@@ -108,7 +120,7 @@ pub const Blocks = struct {
             for (0..insn.len) |k| {
                 raw_buf[raw_len + k] = insn.raw[k];
             }
-            const end_off = off + insn.len - 1;
+            const end_off = @min(off + insn.len - 1, page_mask);
             mask |= chunkBits(off, end_off);
             raw_len += insn.len;
             cur = if (is_compat) (cur +% insn.len) & 0xffff_ffff else (cur +% insn.len);
@@ -138,11 +150,15 @@ pub const Blocks = struct {
         for (0..n_words) |k| {
             dst_words[k] = std.mem.readInt(u32, raw_buf[k * 4 ..][0..4], .little);
         }
-        const crossing = o[0].h == .step_cross;
-        // A crossing wrapper owns one op and one raw-fragment slot. Its
-        // decoded instruction is private nursery data, never a second
-        // dependency of the block's generation or compiled code.
-        if (crossing) crossInsn(cpu, start).len = 0;
+        const crossing = o[ninsn - 1].h == .step_cross;
+        // A crossing wrapper's decoded instruction follows the block's raw
+        // bytes (its op's imm: where, from the block's first op). It is
+        // private nursery data, never a second dependency of the block's
+        // generation or compiled code.
+        if (crossing) {
+            o[ninsn - 1].imm = n + raw_slots;
+            crossInsn(cpu, start, o[ninsn - 1]).len = 0;
+        }
         cpu.priv.ops_used += n + raw_slots + if (crossing) cross_slots else 0;
         b.* = .{
             .pc = key,
@@ -157,6 +173,23 @@ pub const Blocks = struct {
     }
 };
 
+/// A long-mode instruction at `off` of the page that continues on the next
+/// one, decoded from the first page's host bytes and the next page as it is
+/// mapped for execution now; null when that page cannot be fetched (the
+/// instruction is then stepped: step_cross).
+fn decodeCrossing(cpu: *Cpu, page: u64, off: u64, vpage: u64) ?d.Insn {
+    const next_va = vpage +% 4096;
+    if (!c.canonical(next_va)) return null;
+    const host2 = cpu.execHostOf(next_va) catch return null;
+    const avail: usize = @intCast(4096 - off);
+    var buf: [15]u8 = undefined;
+    for (0..15) |k| buf[k] = if (k < avail) Cpu.hostRead(u8, page + off + k) else Cpu.hostRead(u8, host2 + k - avail);
+    var rr: opexec.RawReader = .{ .ptr = &buf, .len = 15 };
+    const insn = d.decode(&rr, false) catch return null;
+    if (insn.len <= avail) return null;
+    return insn;
+}
+
 /// Whether the `len` guest bytes at host address `host` are `raw`'s, eight
 /// at a time.
 fn sameBytes(host: u64, raw: [*]const u8, len: usize) bool {
@@ -170,15 +203,15 @@ fn sameBytes(host: u64, raw: [*]const u8, len: usize) bool {
     return true;
 }
 
-fn crossInsn(cpu: *Cpu, at: usize) *d.Insn {
-    return @ptrCast(@alignCast(cpu.opArena(Op) + at + 2));
+pub fn crossInsn(cpu: *Cpu, at: usize, o: Op) *d.Insn {
+    return @ptrCast(@alignCast(cpu.opArena(Op) + at + @as(usize, @intCast(o.imm))));
 }
 
 /// Validate bytes through current executable mappings on every use. In
 /// particular, the second page need not be marked as decoded code. Read
 /// the first fragment before translating the second page: changed prefixes
 /// can shorten the instruction or fault without fetching that page at all.
-fn crossMatches(s: c.St, pc: u64, insn: *const d.Insn) c.Error!bool {
+pub fn crossMatches(s: c.St, pc: u64, insn: *const d.Insn) c.Error!bool {
     const first = @min(@as(usize, insn.len), 4096 - @as(usize, @intCast(pc & page_mask)));
     const host = try s.m.execHostOf(pc);
     for (0..first) |k| {
@@ -347,7 +380,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 opexec.countCrossStep(cpu, pc_va, regs.is_compat != 0);
             }
             const e = (if (first_op[0].h == .step_cross)
-                stepCross(s, crossInsn(cpu, cpu.opIndex(blk.op)))
+                stepCross(s, crossInsn(cpu, cpu.opIndex(blk.op), first_op[0]))
             else
                 d.step(s)) catch |err| {
                 cpu.finishSmc();
@@ -457,7 +490,43 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         left += blk.ninsn - k;
         cpu.finishSmc();
         switch (res.next) {
-            .done, .side, .cross => unreachable,
+            .done, .side => unreachable,
+            // a block's last instruction crosses into the next page and is stepped (step_cross), or its bytes there changed
+            .cross => {
+                const cross_va = pcAt(cpu, blk, k);
+                regs.rip = cross_va;
+                kwemu.count(cpu, "single_steps", 1);
+                if (kwemu.stats_on) {
+                    cpu.priv.stats.op_hist[@intFromEnum(ops.H.step_cross)] += 1;
+                    opexec.countCrossStep(cpu, cross_va, regs.is_compat != 0);
+                }
+                // (step_cross: its cached copy; an instruction compiled whole whose bytes on the next page changed: decoded again)
+                const e = (if (first_op[k].h == .step_cross)
+                    stepCross(s, crossInsn(cpu, cpu.opIndex(blk.op), first_op[k]))
+                else
+                    d.step(s)) catch |err| {
+                    cpu.finishSmc();
+                    if (err != error.PageFault) {
+                        _ = c.accessTrap(s, err);
+                        return trapEvent(cpu, regs);
+                    }
+                    return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+                };
+                cpu.finishSmc();
+                switch (e) {
+                    .next => left -= 1,
+                    .jump => {
+                        left -= 1;
+                        if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .reference, cross_va);
+                    },
+                    .trap => {
+                        if (c.retiredTrap(h)) left -= 1;
+                        return trapEvent(cpu, regs);
+                    },
+                }
+                _ = epochCheck(cpu);
+                continue;
+            },
             .fault => {
                 regs.rip = pcAt(cpu, blk, k);
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);

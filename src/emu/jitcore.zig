@@ -1921,7 +1921,7 @@ pub fn Jit(comptime I: type) type {
             // compiled if b is one.
             for (rg.idx[0..rg.n]) |x| {
                 const m = &cpu.priv.blocks[x];
-                cpu.tenure(m, I.slots(m));
+                cpu.tenure(m, if (@hasDecl(I, "slotsOf")) I.slotsOf(cpu, m) else I.slots(m));
             }
             if (b.op == kwemu.op_gone) return;
             var kept: usize = 0;

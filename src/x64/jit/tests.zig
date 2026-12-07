@@ -2680,6 +2680,54 @@ test "x64 jit: cross-page region forms in 64-bit and 32-bit modes" {
     }
 }
 
+test "x64 jit: a block ending in a crossing instruction runs it compiled, and follows changes to its second page" {
+    for ([_]bool{ false, true }) |compat| for ([_]u64{ 1, 2, 5, 6, 7, 8, 9, 13, 50, 1000, 20000 }) |budget| for (0..3) |change| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10ff0, &.{
+                0x01, 0xc8, // add eax, ecx
+                0x83, 0xc1, 0x03, // add ecx, 3
+                0x31, 0xd0, // xor eax, edx
+                0x8d, 0x14, 0x0a, // lea edx, [rdx + rcx]
+                0x83, 0xc2, 0x07, // add edx, 7
+                0x90, // nop
+                0x0f, 0xaf, 0xca, // imul ecx, edx (0x10ffe-0x11000: crosses)
+                0xff, 0xcb, // dec ebx
+                0x0f, 0x85, 0xe7, 0xff, 0xff, 0xff, // jnz 0x10ff0
+                0xeb, 0xfe, // jmp $
+            });
+            m.regs.rip = 0x10ff0;
+            m.regs.gpr[state.RBX] = 600;
+            m.regs.gpr[state.RCX] = 3;
+            m.regs.gpr[state.RDX] = 5;
+            if (jc.enabled) m.cpu.priv.jit.grow_threshold = 1;
+        }
+        var ev_t = ms[0].run(budget);
+        var ev_r = ms[1].runRef(budget);
+        try expectEqMachines(&ms[0], &ms[1], ev_t, ev_r);
+        // the second page's byte changes (imul ecx, eax), through a guest store or directly, or not at all
+        for (&ms) |*m| {
+            const page = m.mapPage(0x11000, PTE_R | PTE_W | PTE_X);
+            switch (change) {
+                0 => {},
+                1 => try m.cpu.store(u8, 0x11000, 0xc8),
+                2 => page[0] = 0xc8,
+                else => unreachable,
+            }
+            m.regs.rip = 0x10ff0;
+            m.regs.gpr[state.RBX] = 600;
+        }
+        ev_t = ms[0].run(20000);
+        ev_r = ms[1].runRef(20000);
+        try expectEqMachines(&ms[0], &ms[1], ev_t, ev_r);
+        if (jc.enabled and budget == 20000 and change == 0) {
+            const st = jitStats(&ms[0]);
+            try t.expectEqual(@as(u64, 0), st.fails);
+        }
+    };
+}
+
 test "x64 jit: flush during compile looks block up again" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator, false);

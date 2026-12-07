@@ -115,7 +115,7 @@ pub fn supported(o: Op) bool {
         .branch => branch.supported(o),
         .vec => vec.supported(o),
         // (a helper op is called as a generic one: jitGeneric runs it)
-        .none => (o.h == .generic or o.h == .helper) and jc.table_ok,
+        .none => (o.h == .generic or o.h == .helper or o.h == .step_cross) and jc.table_ok,
     };
 }
 
@@ -136,6 +136,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
 
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
+    if (@as(u32, o.off) + o.len > 4096) crossGuard(e, o, at);
     const is_simd_op = o.h == .load_v or o.h == .store_v or o.h == .vec_op;
     const fam = family(o.h);
     if (fam == .none or (is_simd_op and !e.simd)) {
@@ -158,6 +159,34 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .vec => vec.emit(e, o, at),
         .none => unreachable,
     }
+}
+
+/// An instruction that continues on the next page (a block's last, long
+/// mode, tier.decodeCrossing): before it, its bytes on both pages, as mapped
+/// for execution now, must still be the ones it was decoded from; else it is
+/// handed back (and decoded again by tier.run).
+fn crossGuard(e: *Emit, o: Op, at: At) void {
+    if (!e.table) return e.handBack(at.k, at.pc);
+    const c_cpu = e.cpu();
+    const arena = c_cpu.opArena(Op);
+    const at_op = c_cpu.opIndex(at.b.op);
+    const raw: [*]const u8 = @ptrCast(arena + at_op + at.b.n);
+    const avail: u64 = 4096 - @as(u64, o.off);
+    const bytes = raw + (o.off - arena[at_op].off);
+    var lo: u64 = 0;
+    var hi: u64 = avail << 60 | @as(u64, o.len) << 56;
+    for (0..o.len) |i| {
+        if (i < 8) lo |= @as(u64, bytes[i]) << @intCast(8 * i) else hi |= @as(u64, bytes[i]) << @intCast(8 * (i - 8));
+    }
+    e.get(jc.l_cpu);
+    e.k64((branch.stripKey(at.pc) & ~@as(u64, 0xfff)) +% 4096);
+    e.k64(lo);
+    e.k64(hi);
+    e.callTable(@intFromPtr(&opexec.jitCrossOk));
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
 }
 
 fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
@@ -273,6 +302,15 @@ pub fn slots(b: *const Block) u32 {
     const span: u32 = @intCast((b.end_pc -% pc) & 0xfff);
     const raw_slots: u32 = if (span == 0) 1 else (span + 15) / 16;
     return @as(u32, b.n) + raw_slots;
+}
+
+/// A block's slots in the op arena, with what a block ending in a crossing
+/// instruction keeps beyond its raw bytes: that instruction's decoded copy
+/// (tier.crossInsn), at the offset its op's imm holds.
+pub fn slotsOf(cpu: *Cpu, b: *const Block) u32 {
+    const last = ops(cpu, b)[b.ninsn - 1];
+    if (last.h == .step_cross) return @intCast(last.imm + tier.cross_slots);
+    return slots(b);
 }
 
 pub inline fn nextPc(o: Op, pc: u64) u64 {

@@ -107,7 +107,7 @@ inline fn accessError(s: c.St, err: c.Error, op: [*]const Op, left: u64) Result 
     return .{ .next = .fault, .op = op, .left = left };
 }
 
-const RawReader = struct {
+pub const RawReader = struct {
     ptr: [*]const u8,
     pos: usize = 0,
     len: usize,
@@ -1155,6 +1155,12 @@ pub fn runOps(
         }
         dirty = true;
         if (kwemu.stats_on) cpu.priv.stats.op_hist[@intFromEnum(o[0].h)] += 1;
+        // an instruction that continues on the next page: its bytes there as they were decoded, else tier.run decodes it again
+        if (@as(u32, o[0].off) + o[0].len > 4096) {
+            @branchHint(.unlikely);
+            if (!crossBytesOk(cpu, vpage + o[0].off, raw_base + (o[0].off - first_op[0].off), o[0].len))
+                return .{ .next = .cross, .op = o, .left = cap };
+        }
         var pass: enum(u8) { on, done, side } = .on;
         sw: switch (o[0].h) {
             .nop => {
@@ -1866,6 +1872,10 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
         }
         return 0;
     }
+    // (a block's last instruction crossing into the next page: its decoded
+    // copy, checked against both pages through the current mappings; any
+    // doubt, fault or trap goes back to the interpreter, which steps it)
+    if (op.h == .step_cross) return jitCross(r, cpu, b, op, pc_va);
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
@@ -1911,4 +1921,77 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
             return 1;
         },
     }
+}
+
+fn jitCross(r: *Regs, cpu: *Cpu, b: *const kwemu.Block, op: Op, pc_va: u64) u64 {
+    const cached = tier.crossInsn(cpu, cpu.opIndex(b.op), op);
+    if (cached.len == 0) return 1;
+    const insn = cached.*;
+    const far_or_trap = switch (insn.map) {
+        .one => insn.op == 0x9a or insn.op == 0xea or insn.op == 0xca or insn.op == 0xcb or insn.op == 0xcf or
+            insn.op == 0xcc or insn.op == 0xcd or insn.op == 0xce or insn.op == 0xf4 or
+            (insn.op == 0xff and ((insn.modrm >> 3) & 7 == 3 or (insn.modrm >> 3) & 7 == 5)),
+        .of => insn.op == 0x05 or insn.op == 0x0b or insn.op == 0x34 or insn.op == 0xb9 or insn.op == 0xff,
+        else => false,
+    };
+    if (far_or_trap) return 1;
+    const s: c.St = .{ .r = r, .h = &cpu.priv.hart, .m = cpu };
+    const pc = c.maskVa(r, pc_va);
+    r.rip = pc;
+    c.beginInstruction(s);
+    _ = c.checkAccessVa(s, pc) catch return 1;
+    const same = tier.crossMatches(s, pc, cached) catch return 1;
+    if (!same) return 1;
+    if (kwemu.stats_on) {
+        cpu.priv.stats.op_hist[@intFromEnum(ops.H.step_cross)] += 1;
+        countCrossStep(cpu, pc, r.is_compat != 0);
+    }
+    const next = c.maskVa(r, pc +% insn.len);
+    const ex = d.execInsn(s, insn, next) catch {
+        cpu.finishSmc();
+        return 1;
+    };
+    switch (ex) {
+        .next => {
+            r.rip = next;
+            cpu.finishSmc();
+            return 3;
+        },
+        .jump => {
+            cpu.finishSmc();
+            return 3;
+        },
+        .trap => {
+            cpu.finishSmc();
+            return 1;
+        },
+    }
+}
+
+/// Whether the `len` bytes of an instruction at `pc` that continues on the
+/// next page are still `raw`'s, read through both pages' executable
+/// mappings now (as stepCross checks its cached copy).
+pub fn crossBytesOk(cpu: *Cpu, pc: u64, raw: [*]const u8, len: usize) bool {
+    const avail: usize = 4096 - @as(usize, @intCast(pc & 0xfff));
+    const h1 = cpu.execHostOf(pc) catch return false;
+    const h2 = cpu.execHostOf((pc & ~@as(u64, 0xfff)) +% 4096) catch return false;
+    for (0..len) |k| {
+        const got = if (k < avail) Cpu.hostRead(u8, h1 + k) else Cpu.hostRead(u8, h2 + k - avail);
+        if (got != raw[k]) return false;
+    }
+    return true;
+}
+
+/// crossBytesOk from compiled code: the instruction's bytes in lo (0-7) and
+/// hi (8-14), hi's top byte the bytes on the first page << 4 | the length;
+/// `next` the next page's address. 1 when they match.
+pub fn jitCrossOk(cpu_ptr: u64, next: u64, lo: u64, hi: u64) callconv(.c) u64 {
+    const cpu: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu_ptr)));
+    const avail: u64 = (hi >> 60) & 0xf;
+    const len: usize = @intCast((hi >> 56) & 0xf);
+    var raw: [15]u8 = undefined;
+    for (0..len) |k| raw[k] = if (k < 8) @truncate(lo >> @intCast(8 * k)) else @truncate(hi >> @intCast(8 * (k - 8)));
+    const ok = crossBytesOk(cpu, next -% avail, &raw, len);
+    
+    return @intFromBool(ok);
 }
