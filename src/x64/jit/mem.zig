@@ -29,6 +29,7 @@ pub const kinds = [_]H{
     .alu_mem,
     .imul_m,
     .inc_dec_m,
+    .push_v,
 };
 
 pub const Ext = struct {};
@@ -37,7 +38,7 @@ const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem, .imul_m, .inc_dec_m => true,
+        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem, .imul_m, .inc_dec_m, .push_v => true,
         .load_v, .store_v => true,
         else => false,
     };
@@ -104,6 +105,7 @@ pub fn usage(o: Op) Use {
             .flags_write = true,
         }),
         .inc_dec_m => memAddrUse(o).with(.{ .flags_read = true, .flags_write = true }),
+        .push_v => memAddrUse(o).with(.{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true }),
         else => unreachable,
     };
 }
@@ -459,6 +461,22 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.get(cm.localGpr(o.d));
             if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
             advanceStack(e, -@as(i64, @intCast(step)));
+        },
+        .push_v => {
+            if (o.aux & 0x80 != 0) {
+                var address = o;
+                address.aux &= 0x3f;
+                // the operand is read before the stack is written (a fault on either leaves ESP as it was)
+                loadScalar(e, address, at, 4);
+                e.set(cm.l_u);
+            }
+            emitStackVa(e, -4);
+            segmentCheck(e, at, 3, 4, true);
+            alignmentCheck(e, at, 4);
+            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, 4);
+            if (o.aux & 0x80 != 0) e.get(cm.l_u) else e.k64(o.imm & 0xffff_ffff);
+            e.mem(W.i64_store32, 0, 0);
+            advanceStack(e, -4);
         },
         .pop_r => {
             const step: u64 = o.sz >> 3;

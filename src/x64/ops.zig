@@ -56,6 +56,9 @@ pub const H = enum(u8) {
     /// INC/DEC m (FF /0, /1), 32/64-bit: e/aux bits 0-5/imm the memory
     /// operand as for alu_m, aux bit 6 DEC. CF is kept, as for inc_dec_r.
     inc_dec_m,
+    /// PUSH imm and PUSH m in compatibility mode (32-bit): aux bit 7 a memory operand (e/aux bits 0-5/imm as for
+    /// alu_m), else the value in imm (e and aux 16: no registers).
+    push_v,
 };
 
 pub const BitKind = enum(u8) {
@@ -529,6 +532,20 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 if (encodeMem(insn, next_raw, false)) |me|
                     return aluMemEnc(insn, me, size, 4, if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else insn.regField(), null, true, off);
             },
+            // MOV AL/EAX, moffs and MOV moffs, AL/EAX (i386 code's absolute loads and stores of globals): the
+            // load_u / store_r of the ModRM form `[disp32]` (base 17 with an absolute disp in compatibility mode)
+            0xa0...0xa3 => if (insn.is_compat and insn.addr_size == 32 and insn.seg == 0 and !insn.p_lock) {
+                const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
+                const wbits: u8 = switch (size) {
+                    8 => 0,
+                    16 => 1,
+                    else => 2,
+                };
+                return .{
+                    .op = .{ .h = if (insn.op >= 0xa2) .store_r else .load_u, .d = 0, .e = 0x80 | 17, .sz = size, .len = insn.len, .aux = (wbits << 6) | 16, .off = off, .imm = insn.imm & 0xffff_ffff },
+                    .ends = false,
+                };
+            },
             0x88...0x8b => {
                 const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
                 const store = insn.op & 2 == 0;
@@ -569,6 +586,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 var dec = helperEnc(insn, .push_i, 0, 0, 64, 0, off);
                 dec.op.imm |= @as(u32, @truncate(v));
                 return dec;
+            } else if (insn.is_compat and !insn.p_66) {
+                const v = if (insn.op == 0x6a) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
+                return .{ .op = .{ .h = .push_v, .e = 16, .sz = 32, .len = insn.len, .aux = 16, .off = off, .imm = v & 0xffff_ffff }, .ends = false };
             },
             0x8d => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 if (encodeMem(insn, next_raw, true)) |me| {
@@ -689,6 +709,11 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     if (encodeMem(insn, next_raw, false)) |me| return .{
                         .op = .{ .h = if (sub == 2) .call_m else .jmp_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = true,
+                    };
+                } else if (sub == 6 and insn.is_compat and !insn.p_66) {
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = .push_v, .e = me.e, .sz = 32, .len = insn.len, .aux = 0x80 | me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
                     };
                 } else if (sub == 6 and (insn.rexW() or !insn.p_66)) {
                     if (helperMemEnc(insn, .push_m, 0, 64, 0, off)) |dec| return dec;

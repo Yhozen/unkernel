@@ -1263,6 +1263,23 @@ pub fn runOps(
                     break :sw;
                 }
             },
+            .push_v => {
+                const op = o[0];
+                var value: u64 = op.imm;
+                if (op.aux & 0x80 != 0) {
+                    var mem_op = op;
+                    mem_op.aux &= 0x3f;
+                    value = readScalar(s, calcEa(s, mem_op), 32) catch |err| return accessError(s, err, o, cap);
+                }
+                const new_sp = c.maskVa(r, r.gpr[c.RSP] -% 4);
+                c.writeMem(s, u32, c.segmentAddress(s, 3, new_sp), @truncate(value)) catch |err| return accessError(s, err, o, cap);
+                r.gpr[c.RSP] = new_sp & 0xffff_ffff;
+                if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + op.off + op.len);
+                    pass = .side;
+                    break :sw;
+                }
+            },
             .test_rr => {
                 logicFlagsSized(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
                 dirty = false;
