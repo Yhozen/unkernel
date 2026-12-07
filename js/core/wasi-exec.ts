@@ -60,7 +60,7 @@
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_LEN, CH_MAX, CH_REP, CH_REQ, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, H_CPU, hostClockNs, OP_DATA, OP_END,
-	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, PISCO_HOST_MODULE, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
@@ -594,6 +594,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	let threads = false, memoryImport = false;
 	for (const imp of WebAssembly.Module.imports(module)) {
 		if (WASI_MODULES.includes(imp.module)) continue;
+		if (imp.module === PISCO_HOST_MODULE && imp.kind === "function") continue; // a pisco-lifted program (wasi-program.ts)
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
 		else {

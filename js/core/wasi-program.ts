@@ -101,6 +101,8 @@ const R_ALLOCATE = 44;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
+/** @internal The import module of programs lifted by pisco (Program#piscoHost). */
+export const PISCO_HOST_MODULE = "host";
 /**
  * @internal wasi-threads: a module imports this function and a shared
  * memory (WASI_MEMORY), and exports `wasi_thread_start(tid, start_arg)`.
@@ -864,6 +866,76 @@ class Program {
 		return min > 0 && min !== Infinity ? then(this.#sleep(min), finish) : finish();
 	}
 
+	/**
+	 * The `host` imports of a program lifted by pisco (github.com/Yhozen/pisco,
+	 * its linux-x64 runtime: an x86-64 Linux ELF translated ahead of time to
+	 * wasm). The runtime does its terminal and clock I/O through WASI; `host`
+	 * gives it the program's own ELF segments and files (read_file, stat,
+	 * exec: here from the guest's file system, through kwwasi, with "c:"
+	 * dropped from SW_EXE-style names), its log and faults (on the program's
+	 * stderr) and exit. It has no processes or pipes of its own here: fork,
+	 * exec and pipes fail (ENOSYS). The shared channel only (blocking calls);
+	 * on the message path the file calls find nothing.
+	 */
+	#piscoHost(): Record<string, (...a: any[]) => unknown> {
+		const te = new TextEncoder(), td = new TextDecoder();
+		const sync = (op: number, req: Enc, tail?: Uint8Array[]): Reply | undefined => this.#ch ? this.#call(op, req, tail) as Reply : undefined;
+		const path = (p: number, n: number) => td.decode(this.#bytes(p, n)).replace(/^c:/i, "");
+		const statOf = (name: string) => {
+			const r = sync(R_STATAT, new Enc().u32(3).u32(0).bytes(te.encode(name)));
+			return r && !r.err ? decodeStat(r.data) : undefined;
+		};
+		const say = (msg: string) => {
+			if (!sync(R_WRITE, new Enc().u32(2), [te.encode(`pisco: ${msg}\n`)])) this.#port.post({ t: "log", msg: `pisco: ${msg}` });
+		};
+		const S_IFMT = 0o170000, S_IFDIR = 0o040000;
+		return {
+			read_file: (p: number, n: number, off: bigint, len: bigint, dst: bigint) => {
+				const o = sync(R_OPENAT, new Enc().u32(3).u32(0).bytes(te.encode(path(p, n))));
+				if (!o || o.err) return 0;
+				const fd = this.#u32(o);
+				let got = 0, at = off, d = Number(dst), want = Number(len);
+				while (want > 0) {
+					const r = sync(R_PREAD, new Enc().u32(fd).u32(Math.min(want, MAX_IO)).u64(at))!;
+					if (r.err || !r.data.length) break;
+					this.#u8.set(r.data, d);
+					got += r.data.length; d += r.data.length; at += BigInt(r.data.length); want -= r.data.length;
+				}
+				sync(R_CLOSE, new Enc().u32(fd));
+				return got;
+			},
+			stat: (p: number, n: number) => {
+				const st = statOf(path(p, n));
+				return !st ? -1n : (st.mode & S_IFMT) === S_IFDIR ? -2n : st.size;
+			},
+			exec: (p: number, n: number) => {
+				const st = statOf(path(p, n));
+				return !st || (st.mode & S_IFMT) === S_IFDIR ? -1 : st.mode & 0o100 ? 1 : 0;
+			},
+			link: () => -1,
+			list: () => 0,
+			log: (p: number, n: number) => say(td.decode(this.#bytes(p, n))),
+			fault: (kind: number, addr: bigint) => {
+				say(`fault ${kind} at 0x${BigInt.asUintN(64, BigInt(addr)).toString(16)}`);
+				throw new ProcExit(120);
+			},
+			now_us: () => Number(hostClockNs()) / 1000,
+			exit: (code: number) => {
+				throw new ProcExit(code);
+			},
+			proc_pid: () => 1,
+			proc_ppid: () => 0,
+			proc_fork: () => -38, // ENOSYS (pisco wants Linux errnos)
+			proc_exec: () => -38,
+			proc_wait: () => -10, // ECHILD
+			pipe_new: () => -38,
+			pipe_ref: () => {},
+			pipe_read: () => -38,
+			pipe_write: () => -32, // EPIPE
+			pipe_poll: () => 1,
+		};
+	}
+
 	/** The import object for `module`: the functions it imports from wasi_snapshot_preview1 and wasi_unstable (WASI0). */
 	imports(module: WebAssembly.Module): WebAssembly.Imports {
 		const self = this;
@@ -1042,6 +1114,7 @@ class Program {
 			},
 		};
 		const out: Record<string, Record<string, unknown>> = {};
+		let pisco: Record<string, (...a: any[]) => unknown> | undefined;
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
 				(out[imp.module] ??= {})[imp.name] = this.memory;
@@ -1054,6 +1127,13 @@ class Program {
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
 					return r.err ? -r.err : this.#u32(r) | 0;
 				};
+				continue;
+			}
+			if (imp.module === PISCO_HOST_MODULE && imp.kind === "function") {
+				pisco ??= this.#piscoHost();
+				const f = pisco[imp.name];
+				if (!f) this.#port.post({ t: "log", msg: `[wasi] pisco host.${imp.name} is not provided` });
+				(out[imp.module] ??= {})[imp.name] = f ?? (() => -E.NOSYS);
 				continue;
 			}
 			if (!WASI_MODULES.includes(imp.module) || imp.kind !== "function") continue;
