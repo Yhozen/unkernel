@@ -241,6 +241,13 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
 void kw_host_reset(struct kw_cpu *cpu);
 
 /*
+ * The bytes of @cpu that kw_host_reset() makes dead (its decoded ops: every
+ * block is dropped), as out[0] = address, out[1] = length (0: none). A
+ * snapshot leaves their pages out (park.c), as a restore resets first.
+ */
+void kw_dead_on_reset(struct kw_cpu *cpu, uint64_t out[2]);
+
+/*
  * x86 user mode (x86-64 and i386 user mode on the same struct kw_cpu, the
  * same page tables and the same block cache; src/x64). kw_x64_isa_supported()
  * is 0 in a build without it, and the kernel then runs no x86 task.

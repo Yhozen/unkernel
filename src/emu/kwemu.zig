@@ -1376,6 +1376,17 @@ pub fn clearReservation(cpu: *Cpu) void {
     cpu.priv.hart.resv = core.no_resv;
 }
 
+/// kw_dead_on_reset: the bytes of `cpu` that kw_host_reset makes dead, as
+/// [address, length]: the op arena. hostReset drops every block (resetCache:
+/// no block keeps an op, the nursery and the tenured ring start empty), so
+/// no op is read again before it is written. A snapshot may leave these
+/// pages out (they restore as zero), since a restore runs kw_host_reset
+/// before anything else.
+pub fn deadOnReset(cpu: *Cpu, out: *[2]u64) void {
+    out[0] = @intFromPtr(&cpu.priv.ops);
+    out[1] = @sizeOf(@TypeOf(cpu.priv.ops));
+}
+
 /// kw_host_reset: the memory now belongs to a new module instance, whose
 /// table holds the stubs again. Forget compiled code without freeing it,
 /// ask the new host for its JIT, then drop every decoded block.

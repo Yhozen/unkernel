@@ -140,6 +140,7 @@ pub fn exportAbi() void {
     @export(&kw_isa_supported, .{ .name = "kw_isa_supported" });
     @export(&kw_set_isa, .{ .name = "kw_set_isa" });
     @export(&kw_host_reset, .{ .name = "kw_host_reset" });
+    @export(&kw_dead_on_reset, .{ .name = "kw_dead_on_reset" });
     // Not part of the ABI: the reference loop for differential tests (the
     // harness's --lockstep and --ref), where the last interrupt or budget
     // stop was seen (the kernel's profiler), and the counters of a -Dkwemu-stats
@@ -197,6 +198,9 @@ fn kw_isa_supported() callconv(.c) u64 {
 }
 fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
     return setIsa(cpu, isa);
+}
+fn kw_dead_on_reset(cpu: *Cpu, out: *[2]u64) callconv(.c) void {
+    kwemu.deadOnReset(cpu, out);
 }
 fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
     kwemu.hostReset(cpu);

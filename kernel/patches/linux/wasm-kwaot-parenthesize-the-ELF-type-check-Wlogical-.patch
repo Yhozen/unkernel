@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gabriel Perez <gabriel@garox.org>
+Date: Mon, 7 Dec 2026 11:49:03 -0300
+Subject: [PATCH] wasm: kwaot: parenthesize the ELF type check
+ (-Wlogical-op-parentheses)
+
+---
+ arch/wasm/kernel/kwaot.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/wasm/kernel/kwaot.c b/arch/wasm/kernel/kwaot.c
+--- a/arch/wasm/kernel/kwaot.c
++++ b/arch/wasm/kernel/kwaot.c
+@@ -54,7 +54,7 @@ static int load_kwaot(struct linux_binprm *bprm)
+ 	if (n >= 4 && !strcmp(bprm->filename + n - 4, "-jit"))
+ 		return -ENOEXEC;
+ 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+-	    eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
++	    (eh->e_type != ET_EXEC && eh->e_type != ET_DYN))
+ 		return -ENOEXEC;
+ 	if (eh->e_machine != EM_X86_64 && eh->e_machine != EM_AARCH64 && eh->e_machine != EM_RISCV)
+ 		return -ENOEXEC;
