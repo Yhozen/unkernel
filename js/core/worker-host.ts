@@ -1317,6 +1317,8 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
+			zram: opts.zram,
+			zswap: opts.zswap,
 			jit: opts.jit,
 			aslr: opts.aslr,
 			cpus: opts.cpus,

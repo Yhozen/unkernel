@@ -10,9 +10,12 @@
 // wasm_driver_block_reap() and WASM_IRQ_BLOCK is raised. The host only
 // touches kernel memory while the kernel is suspended (any JSPI import), and
 // the request's pages stay pinned until the kernel reaps it. On an SMP
-// kernel every request comes through CPU 0 (kwblk hands other CPUs'
-// requests to it), so this runs in CPU 0's thread while the other CPUs
-// may run on, as beside a DMA engine.
+// kernel requests come through CPU 0 (kwblk hands other CPUs' requests to
+// it), so this runs in CPU 0's thread while the other CPUs may run on, as
+// beside a DMA engine; except reads of a disk whose directRead() says how
+// any thread of the process can read it (a read-only file on Node): the
+// disk gets F_ANY_CPU, and another CPU's host reads it itself
+// (DirectBlocks, in core/cpu.ts), with no hop through CPU 0.
 //
 // Backends (all share one interface, BlockDevice):
 //   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
@@ -54,6 +57,10 @@ export const IRQ_BLOCK = 3;
 
 const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
+/** Reads may be submitted on any CPU (BlockDevice.directRead; kwblk.c, KWBLK_F_ANY_CPU). */
+export const F_ANY_CPU = 16;
+/** A CPU other than 0 cannot serve the request here: kwblk hands it to CPU 0 (KWBLK_SUBMIT_DEFER). */
+export const SUBMIT_DEFER = 2;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
 /** The most disks the kernel takes (KWBLK_MAX_DEVS): /dev/wda to /dev/wdp. */
 export const MAX_DEVS = 16;
@@ -98,6 +105,15 @@ export interface BlockDevice {
 	/** A save in flight, if any (CowDisk): requestSync() waits for it when the kernel is not running. */
 	readonly saving?: Promise<void> | null;
 	/**
+	 * How another thread of this process can read the disk synchronously
+	 * (structured-cloneable), or undefined. Only for content that nothing
+	 * changes while the kernel runs. On an SMP kernel the other CPUs' hosts
+	 * then read it themselves, if their platform can open it
+	 * (CpuHooks.openDirectRead; Node: a read-only FileDisk's descriptor).
+	 * Those reads bypass read().
+	 */
+	directRead?(): DirectReadSpec | undefined;
+	/**
 	 * Snapshot support: which disk this is and its write generation now.
 	 * Throws if the disk cannot be part of a snapshot (its writes live only
 	 * in this process's memory). A disk without it cannot be in a snapshot.
@@ -124,7 +140,11 @@ export interface DiskSnapshotState {
 	stamp?: string;
 }
 
-/** Block I/O counters of one kernel (Kernel.block.stats). */
+/**
+ * Block I/O counters of one kernel: stats().block, BlockHost.allStats().
+ * BlockHost.stats alone counts only what CPU 0's host served (its direct is
+ * always 0).
+ */
 export interface BlockStats {
 	reads: number;
 	writes: number;
@@ -133,6 +153,73 @@ export interface BlockStats {
 	async: number;
 	bytesRead: number;
 	bytesWritten: number;
+	/** Of the reads, those another CPU's host served itself (F_ANY_CPU). */
+	direct: number;
+}
+
+/** BlockDevice.directRead(): how another thread opens the disk (Node: "fd", a file descriptor of this process). */
+export type DirectReadSpec = { kind: "fd"; fd: number };
+
+/** A disk another CPU's host may read itself (CpuInit.blocks). */
+export interface DirectDisk {
+	dev: number;
+	size: number;
+	spec: DirectReadSpec;
+}
+
+/** Fill `views` from byte offset `off`, synchronously. */
+export type DirectReader = (off: number, views: Uint8Array[]) => void;
+
+/** Words of a CPU's direct-read counters (DirectBlocks.counters): reads, bytes. */
+export const DIRECT_COUNTER_WORDS = 2;
+
+/**
+ * wasm_driver_block_submit on a CPU other than 0: reads of the disks in
+ * CpuInit.blocks that this platform can open, synchronously; anything else
+ * is SUBMIT_DEFER, which kwblk hands to CPU 0. Counts into `counters`
+ * (a SharedArrayBuffer that CPU 0's BlockHost sums).
+ */
+export class DirectBlocks {
+	readers = new Map<number, { size: number; read: DirectReader }>();
+	counters?: Float64Array;
+
+	constructor(disks: DirectDisk[] = [], open?: (spec: DirectReadSpec) => DirectReader | undefined, counters?: Float64Array) {
+		this.counters = counters;
+		if (!open) return;
+		for (const d of disks) {
+			const read = open(d.spec);
+			if (read) this.readers.set(d.dev, { size: d.size, read });
+		}
+	}
+
+	submit(dv: DataView, u8: Uint8Array, reqPtr: bigint, log: (msg: string) => void): number {
+		const p = Number(reqPtr);
+		const dev = dv.getUint32(p, true);
+		const r = this.readers.get(dev);
+		if (!r || dv.getUint32(p + 4, true) !== OP_READ) return SUBMIT_DEFER;
+		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
+		const bytes = Number(dv.getBigUint64(p + 16, true));
+		if (off + bytes > r.size) return -EIO;
+		const nseg = dv.getUint32(p + 24, true);
+		const views: Uint8Array[] = [];
+		for (let i = 0; i < nseg; i++) {
+			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
+			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
+			views.push(u8.subarray(a, a + l));
+		}
+		// Counted before the read, as BlockHost counts its own: failed reads too.
+		if (this.counters) {
+			this.counters[0]!++;
+			this.counters[1]! += bytes;
+		}
+		try {
+			r.read(off, views);
+		} catch (e) {
+			log(`[host] block: wd${String.fromCharCode(97 + dev)} read @${off}+${bytes}: ${(e as Error)?.message ?? e}`);
+			return -EIO;
+		}
+		return 0;
+	}
 }
 
 /** Copy a contiguous buffer into a list of memory views (scatter). */
@@ -165,6 +252,8 @@ export class BlockHost {
 	done: bigint[];
 	inflight: number;
 	stats: BlockStats;
+	/** The other CPUs' direct-read counters (DirectBlocks), in the order they started. */
+	directCounters: Float64Array[] = [];
 
 	/**
 	 * @param kernel  the Kernel (needs dv(), u8(), irqAddr, wake(), log)
@@ -175,7 +264,28 @@ export class BlockHost {
 		this.disks = disks.slice(0, MAX_DEVS);
 		this.done = [];
 		this.inflight = 0;
-		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0 };
+		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0, direct: 0 };
+	}
+
+	/** The disks other CPUs may read themselves (CpuInit.blocks). */
+	directDisks(): DirectDisk[] {
+		const out: DirectDisk[] = [];
+		this.disks.forEach((d, dev) => {
+			const spec = d.directRead?.();
+			if (spec) out.push({ dev, size: d.size, spec });
+		});
+		return out;
+	}
+
+	/** stats with the other CPUs' direct reads added. */
+	allStats(): BlockStats {
+		const s = { ...this.stats };
+		for (const c of this.directCounters) {
+			s.direct += c[0]!;
+			s.reads += c[0]!;
+			s.bytesRead += c[1]!;
+		}
+		return s;
 	}
 
 	imports(): Record<string, unknown> {
@@ -188,6 +298,7 @@ export class BlockHost {
 				const p = Number(info);
 				let flags = d.flags ?? 0;
 				if (d.readOnly) flags |= F_RO;
+				if (d.directRead?.()) flags |= F_ANY_CPU;
 				dv.setBigUint64(p, BigInt(d.size), true);
 				dv.setUint32(p + 8, flags, true);
 				dv.setUint32(p + 12, d.blockSize ?? 512, true);

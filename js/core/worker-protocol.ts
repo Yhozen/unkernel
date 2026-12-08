@@ -45,6 +45,9 @@ export interface WorkerBootSpec {
 	memoryMiB: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
+	/** CreateKernelOptions.zram and zswap. */
+	zram?: boolean | number;
+	zswap?: boolean | number;
 	jit?: boolean;
 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
 	aslr?: boolean;

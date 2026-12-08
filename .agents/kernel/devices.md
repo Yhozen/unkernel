@@ -49,7 +49,9 @@ suspends, so it is fine in blk-mq's atomic dispatch context (no
 (return <= 0 = status) or returns 1, later writes the status into the PDU
 and raises IRQ 3; the handler drains `wasm_driver_block_reap()`. Read,
 write, flush (volatile write cache), discard and write-zeroes (if the
-backend has them).
+backend has them). On an SMP kernel other CPUs' requests go through CPU 0,
+except reads of a `KWBLK_F_ANY_CPU` disk, which the submitting CPU's host
+serves (smp.md, Devices).
 
 **Sync (IRQ 4)**: the handler queues a work item that runs `ksys_sync()`
 (writeback of every file system, journal commits, device flushes);

@@ -13,8 +13,8 @@ checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
 `cpus:`, `uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
 `cpus:` (more than one CPU present, no `nosmp` or `maxcpus=`) sleeps until
 every present CPU is in the affinity mask: the kernel brings the other CPUs
-up only once CPU 0 idles (smp.md), so as rdinit kwtest would otherwise run
-every SMP check on one CPU.
+up only once CPU 0 idles or a second after init starts (smp.md), so as
+rdinit kwtest would otherwise run its first SMP checks on one CPU.
 
 Built by `guest/base/build.sh` with `zig cc -target aarch64-linux-musl -mcpu=generic
 -static -O2 -s`. It needs kwemu's scalar FP and AdvSIMD arithmetic (Zig's
@@ -43,7 +43,8 @@ What it covers beyond syscalls:
   that is not: AES-128 (FIPS-197 C.1, key expanded by AESE), PMULL/PMULL2
   .1Q and GHASH (GCM test case 2), SHA-1 and SHA-256 (FIPS 180), CRC-32 and
   CRC-32C by B, H, W and X, SHA-512 driven as OpenSSL's ARMv8.2 code does,
-  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX, the
+  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX,
+  SDOT and UDOT (vector and by element) against a C model, the
   ID_AA64ISAR0_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
   STADD, SWP, CAS, CASP) on B, H, W and X.
 - `fp:` each FPCR.RMode for FDIV, FSQRT, FRINTI and SCVTF; each FPSR flag

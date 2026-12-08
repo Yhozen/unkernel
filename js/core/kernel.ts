@@ -32,7 +32,7 @@
 // (console-ring.ts), read by the owner in worker mode with the shared
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
-import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { BlockHost, DIRECT_COUNTER_WORDS, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
@@ -464,7 +464,7 @@ export class Kernel {
 	 * The other CPUs' threads before the kernel starts them (startCpu()):
 	 * instantiated, each waiting on its CpuInit.go.
 	 */
-	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; go: Int32Array }>();
+	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; go: Int32Array }>();
 	/** Standby threads dropped after they failed: their later messages are ignored. */
 	abandoned = new WeakSet<CpuEndpoint>();
 	/** With more than one CPU: the console ring every CPU writes (console-ring.ts). */
@@ -697,14 +697,16 @@ export class Kernel {
 		if (!started) return -ENOSYS;
 		this.secondaries.push(started.ep);
 		this.jitMirrors.push(started.jitMirror);
+		this.block.directCounters.push(started.blockCounters);
 		return 0;
 	}
 
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
-	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array } | undefined {
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
 		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
+		const blockCounters = new Float64Array(new SharedArrayBuffer(DIRECT_COUNTER_WORDS * 8));
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
@@ -716,6 +718,7 @@ export class Kernel {
 				resume: this.restored,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
+				blocks: this.block.directDisks(), blockCounters,
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -739,7 +742,7 @@ export class Kernel {
 				if (!dropped(msg)) this.fatal(msg);
 			},
 		});
-		return { ep, jitMirror };
+		return { ep, jitMirror, blockCounters };
 	}
 
 	/**

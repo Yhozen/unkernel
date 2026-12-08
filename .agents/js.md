@@ -849,7 +849,9 @@ parts that are easy to get wrong.
   memory never grows): a new `DataView` per `clock_time_get` made
   `clock_gettime` on CPU 1 cost 500 ns against CPU 0's 365
   (2026-11-16; 358 with the shared view). Its
-  `proc_exit` posts the exit; any device import is a kernel bug on that
+  `proc_exit` posts the exit; kwblk's submit serves reads of the disks in
+  `CpuInit.blocks` (Disks: other CPUs' reads) and answers the rest with
+  `SUBMIT_DEFER`; any other device import is a kernel bug on that
   CPU and ends the session ("fatal", naming it). After an exit, a trap or
   a fatal error it also sets the stop IPI (bit 26) in CPU 0's word
   (`CpuInit.irqWord0`) and notifies it: CPU 0's host takes the message
@@ -933,7 +935,9 @@ parts that are easy to get wrong.
   (CPU 0's `Kernel` and `runCpu()` both answer it): the host forgets
   that resumer, whose stack never runs again (kernel/smp.md).
 - Devices stay with CPU 0's `Kernel`: the kernel calls every device
-  import there (kernel/smp.md, Devices), and the host reads and writes
+  import there (kernel/smp.md, Devices), except kwblk's reads of an
+  `F_ANY_CPU` disk, which another CPU's `runCpu()` serves itself
+  (`DirectBlocks`), and the host reads and writes
   their memory (block data, pixels, shm pages, PCM) while other CPUs run.
   Every IRQ bit goes through `Kernel.setIrqBits` (`BlockHost.raise()`
   too): a plain read-modify-write of `wasm_host_irqs` would drop an IPI
@@ -2120,6 +2124,23 @@ parts that are easy to get wrong.
   time, a second apart between nodes). Only the size then tells a
   changed image, so it is safe with a URL that names one build (a
   content hash in the file name).
+- Other CPUs' reads (SMP): a disk whose `directRead()` gives a spec
+  (a read-only `FileDisk`: `{ kind: "fd", fd }`, worker threads share the
+  process's descriptors; `DistroDisk` passes its inner disk's on) gets
+  `F_ANY_CPU` in `wasm_driver_block_info`. `spawnCpuThread()` hands those
+  disks to each CPU (`CpuInit.blocks`), whose host opens them through
+  `CpuHooks.openDirectRead` (Node: `cpu-entry.ts` and
+  `js/node/fd-read.ts`; browsers give none) and serves their reads with
+  `DirectBlocks` on its own thread; anything else, and a disk it cannot
+  open, is `SUBMIT_DEFER`, which kwblk sends to CPU 0 (kernel/smp.md,
+  Devices). Each CPU counts its reads in `CpuInit.blockCounters`;
+  `stats().block` adds them (`direct`, also in `reads` and `bytesRead`;
+  `BlockHost.stats` alone has only CPU 0's). Those reads bypass `read()`,
+  so a `FileDisk` subclass that overrides `read()` gets no spec unless
+  it overrides `directRead()` too.
+  `test/api.test.ts` ("SMP: a read-only file disk is read by the reading
+  CPU's host") checks the data from both CPUs, `direct`, and a writable
+  disk beside it, inline and in worker mode.
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request

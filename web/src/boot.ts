@@ -29,7 +29,7 @@ import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, swapCmdline, vkAdapterBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -1845,6 +1845,8 @@ export function start(): void {
 		// and give its shells the session (wland --boot and kw-wayland.sh in the base's kw layer).
 		// This load's own kwshm, like kw.gl=1: a resume keeps the saved kernel's command line.
 		if (cfg.shm) cfg.cmdline += " kw.wayland=1";
+		// Swap: zram, or a file on the data disk behind zswap (the base's /init); a resume keeps the saved command line.
+		if (cfg.swap) cfg.cmdline += swapCmdline(cfg.swap, cfg.memMiB, cfg.dataSizeGiB);
 		if (distroOpening) {
 			try {
 				const { d, ms } = await distroOpening;

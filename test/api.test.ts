@@ -12,6 +12,7 @@
 //   UNKERNEL_TEST_WISP=wss://... ...                  # also a Wisp server on the internet (sent Origin: http://localhost)
 //   UNKERNEL_TEST_KERNEL=path ...                      # another bundle instead of the bundled kernel
 //   UNKERNEL_TEST_DISTRO_DIR=dir ...                   # where alpine.erofs is (default vendor/build/distro)
+//   UNKERNEL_MKFS_EROFS=path ...                       # mkfs.erofs for the erofs test (default vendor/toolchain/erofs-utils/bin/mkfs.erofs)
 //   UNKERNEL_TEST_CPUS=n ...                           # CPUs for an SMP kernel under test (the bundle's SMP kernel for n > 1)
 //   UNKERNEL_TEST_CONCURRENCY=n ...                    # tests at once (default: the number of cores; 1 = in order)
 //
@@ -64,6 +65,8 @@ const distroDir = path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? fileURLTo
 const alpine = (kernelBytes.includes("cannot find valid erofs superblock") ? ["erofs", "ext4"] : ["ext4", "erofs"])
 	.map((f) => path.join(distroDir, `alpine.${f}`)).find((f) => existsSync(f));
 const noAlpine = !alpine && `no ${path.join(distroDir, "alpine.erofs")} (kernel/build.sh distro alpine)`;
+/** mkfs.erofs for the erofs compression test: the pinned build the distro images use (guest/tools/erofs-utils.sh). */
+const mkfsErofs = process.env.UNKERNEL_MKFS_EROFS ?? fileURLToPath(new URL("../vendor/toolchain/erofs-utils/bin/mkfs.erofs", import.meta.url));
 const kernelModule = await WebAssembly.compile(kernelBytes);
 const kernelImports = WebAssembly.Module.imports(kernelModule);
 /** 9p adds no import; its client's version string is in the kernel only with NET_9P (kw_defconfig). */
@@ -1137,6 +1140,36 @@ console.log(stdout.trim());
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	// lz4 decompresses a cluster into its output pages as one buffer, which erofs maps with vm_map_ram(); the flat
+	// vmalloc (kernel.md, Memory model) cannot map scattered pages, so erofs bounces them through a contiguous buffer.
+	test("erofs: lz4 and lz4hc images, also with big physical clusters, read back what mkfs.erofs packed",
+		{ skip: !existsSync(mkfsErofs) && `no ${mkfsErofs} (guest/tools/erofs-utils.sh)` }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-erofs-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const src = path.join(dir, "src");
+		mkdirSync(src);
+		// Text that lz4 shrinks several times (a cluster's output spans several pages), and bytes half of which it cannot.
+		const text = Array.from({ length: 20000 }, (_, i) => `line ${i}: the quick brown fox ${(i * 7919) % 1000}\n`).join("");
+		const mixed = new Uint8Array(1 << 20);
+		for (let i = 0, x = 1; i < mixed.length; i++) x = (x * 1103515245 + 12345) >>> 0, mixed[i] = i & 64 ? x >>> 24 : (i >> 9) & 0xff;
+		writeFileSync(path.join(src, "text.txt"), text);
+		writeFileSync(path.join(src, "mixed.bin"), mixed);
+		const want = [text, mixed].map((b) => createHash("md5").update(b).digest("hex"));
+		const images = [["lz4"], ["lz4hc"], ["lz4hc", "-C65536"], ["lz4", "-C131072", "-Efragments"]];
+		for (const [i, opts] of images.entries())
+			await promisify(execFile)(mkfsErofs, [`-z${opts[0]}`, ...opts.slice(1), path.join(dir, `${i}.erofs`), src]);
+		const disks = images.map((_, i) => new FileDisk(path.join(dir, `${i}.erofs`), { readOnly: true }));
+		const vm = await boot(t, { log: () => {}, disks });
+		t.after(() => { for (const d of disks) d.close(); }); // after boot()'s, which stops the kernel
+		for (const [i, opts] of images.entries()) {
+			const r = await vm.exec("sh", ["-c", `mkdir -p /mnt/e${i} && mount -t erofs -o ro /dev/wd${"abcd"[i]} /mnt/e${i} && cd /mnt/e${i} && md5sum text.txt mixed.bin`],
+				{ timeout: 120000 });
+			assert.equal(r.exitCode, 0, `-z${opts.join(" ")}: ${r.stderr}`);
+			assert.deepEqual(r.stdout.trim().split("\n").map((l) => l.split(/\s+/)[0]), want, `-z${opts.join(" ")}`);
+		}
+		assert.doesNotMatch((await vm.exec("dmesg")).stdout, /erofs.*(failed|error)|vmap/);
 	});
 
 	test("jit option: kwemu's JIT tier compiles hot guest code when on (the default) and nothing when off", async (t) => {
@@ -3741,7 +3774,7 @@ console.log(stdout.trim());
 			for (let i = 0; ; i++) {
 				const seen = await onCpus(s);
 				if (seen.length >= cpus) return;
-				if (i > 100) assert.fail(`${label}: the counters ran on CPUs ${seen.join(",")} only, of ${cpus}`);
+				if (i > 100) assert.fail(`${label}: the counters ran on CPUs ${seen.join(",")} only, of ${cpus} (online: ${(await s("cat /sys/devices/system/cpu/online")).trim()})`);
 				await new Promise((r) => setTimeout(r, 100));
 			}
 		};
@@ -3750,8 +3783,13 @@ console.log(stdout.trim());
 		const advanced = async (s: (cmd: string) => Promise<string>, label: string) => {
 			const c0 = await counters(s);
 			assert.equal(c0.length, cpus + 2, `${label}: ${c0}`);
-			await new Promise((r) => setTimeout(r, 500));
-			const c1 = await counters(s);
+			// A counter writes its file every 50 rounds (the pipe's every 200 lines): beside a loaded host one may
+			// take longer than half a second.
+			let c1 = c0;
+			for (let i = 0; i < 20 && !c1.every((v, j) => v > c0[j]!); i++) {
+				await new Promise((r) => setTimeout(r, 500));
+				c1 = await counters(s);
+			}
 			assert.ok(c1.every((v, i) => v > c0[i]!), `${label}: every counter advances (${c0} -> ${c1})`);
 		};
 		await advanced(sh, "before");
@@ -3795,10 +3833,12 @@ console.log(stdout.trim());
 		// kwtest's SMP checks in the restored machine (they need idle CPUs: the counters end), then across a
 		// snapshot of it (threads on several CPUs: exclusives, futexes, moves; 5 s on 4 CPUs), restored again.
 		// Where the threads ran and whether a woken or exec'd task moved race with the host's load (testing.md),
-		// so those checks may fail under a busy test run, but only as placement misses: no failed call (err 0),
+		// so those checks may fail under a busy test run, but only as placement misses (one CPU held none of the spread
+		// threads at the midpoint; across the snapshot they may not run in their 2 s at all): no failed call (err 0),
 		// every exec'd child exited with its CPU (abnormal 0), nothing read wrong (bad 0). Every count and every
 		// other check must hold.
 		const smpOk = (out: string) => out.split("\n").filter((l) => l.startsWith("FAIL")).every((l) =>
+			new RegExp(`^FAIL move: spread: ${2 * cpus} threads started on CPU 0 ran on CPUs (0x)?[0-9a-f]+, [0-9/]+ per CPU after 1\\.2 s, \\d+ CPU changes in \\d+ fphot rounds \\(0 bad\\)$`).test(l) ||
 			/^FAIL move: a thread woken in read\(\) on a CPU a busy thread keeps: .*\(\d+ away, 0 bad, err 0\)/.test(l) ||
 			/^FAIL move: exec beside a busy thread on CPU 0: \d+ of \d+ new images started on another CPU \([0-9+]+; err 0, abnormal 0, bad 0\)$/.test(l) ||
 			/^FAIL smp: .* atomic add (\d+), cas (\d+), mutex (\d+) \(want \1, \2, \3\)$/.test(l));
@@ -3957,6 +3997,68 @@ test("SMP: the kernel's memory is allocated once, shared, at a boot and at a res
 	} finally {
 		WebAssembly.Memory = Memory;
 	}
+});
+
+describe("SMP: a read-only file disk is read by the reading CPU's host (F_ANY_CPU)", { skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, () => {
+	for (const { worker, name } of MODES) test(`${name}: reads on every CPU are right and counted as direct; a writable disk still goes through CPU 0`, async (t) => {
+		const kernel = await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		const dir = mkdtempSync(path.join(tmpdir(), "kw-anycpu-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const MiB = 2 ** 20, JOBS = 4, PART = 2 * MiB;
+		const data = Buffer.alloc(JOBS * PART);
+		for (let i = 0; i < data.length; i += 32) createHash("sha256").update(`${i}`).digest().copy(data, i);
+		const ro = path.join(dir, "ro.img"), rw = path.join(dir, "rw.img");
+		writeFileSync(ro, data);
+		writeFileSync(rw, Buffer.alloc(data.length));
+		const md5 = (b: Buffer) => createHash("md5").update(b).digest("hex");
+		const files = worker ? [] : [new FileDisk(ro, { readOnly: true }), new FileDisk(rw)];
+		const closeFiles = () => { for (const d of files.splice(0)) d.close(); };
+		if (!worker) {
+			assert.ok(files[0]!.directRead(), "the read-only image is read off CPU 0");
+			assert.equal(files[1]!.directRead(), undefined, "the writable one goes through CPU 0");
+		}
+		const disks = worker ? [{ kind: "file" as const, path: ro, readOnly: true }, { kind: "file" as const, path: rw }] : files;
+		let vm: Instance;
+		try {
+			vm = await boot(t, { kernel, cpus: 2, worker, disks, log: () => {} });
+		} catch (e) {
+			closeFiles();
+			throw e;
+		}
+		// After boot()'s vm.stop(): other CPUs read through the same descriptors until then.
+		t.after(closeFiles);
+		const sh = async (cmd: string) => {
+			const r = await vm.exec("sh", ["-c", cmd], { timeout: 120000 });
+			assert.equal(r.exitCode, 0, `${cmd}: ${r.stderr}`);
+			return r.stdout;
+		};
+		assert.equal((await sh("nproc")).trim(), "2");
+		// A worker's stats are at most 500 ms old.
+		const blockStats = async () => { if (worker) await new Promise((r) => setTimeout(r, 600)); return vm.stats().block; };
+		// Each job reads its own part (no page cache shared between them), in parallel:
+		// fork places them on both CPUs. Repeat until one of these rounds read on CPU 1
+		// (boot's own reads of wda may have already).
+		const blocks = PART / 65536;
+		const want = Array.from({ length: JOBS }, (_, j) => md5(data.subarray(j * PART, (j + 1) * PART))).join("\n");
+		const s0 = await blockStats();
+		let s = s0, rounds = 0;
+		do {
+			const out = await sh(`echo 3 > /proc/sys/vm/drop_caches; for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda bs=64k skip=$((j*${blocks})) count=${blocks} 2>/dev/null | md5sum > /tmp/r$j) & done; wait; for j in $(seq 0 ${JOBS - 1}); do cut -d' ' -f1 /tmp/r$j; done`);
+			assert.equal(out.trim(), want);
+			rounds++;
+			s = await blockStats();
+		} while (s.direct === s0.direct && rounds < 10);
+		assert.ok(s.direct > s0.direct, `no read was served off CPU 0: ${JSON.stringify(s)}`);
+		// Every round read all of wda from the disk, on either CPU: bytesRead includes the direct reads.
+		assert.ok(s.bytesRead - s0.bytesRead >= rounds * data.length, JSON.stringify({ rounds, s0, s }));
+		// Writes (and the writable disk's reads) still go through CPU 0; copy in parallel, read back.
+		await sh(`for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda of=/dev/wdb bs=64k skip=$((j*${blocks})) seek=$((j*${blocks})) count=${blocks} conv=notrunc 2>/dev/null) & done; wait; sync`);
+		assert.equal((await sh("echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/wdb bs=64k 2>/dev/null | md5sum")).split(" ")[0], md5(data));
+		assert.ok((await blockStats()).writes > 0);
+		await vm.stop();
+		closeFiles();
+		assert.equal(md5(readFileSync(rw)), md5(data));
+	});
 });
 
 // Not with the others: it changes globalThis.crossOriginIsolated, which every worker-mode boot reads.

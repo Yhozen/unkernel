@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
-pub const abi_version: u32 = 7;
+pub const abi_version: u32 = 8;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {

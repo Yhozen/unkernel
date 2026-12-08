@@ -454,17 +454,17 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 + * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
   * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
   * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-  * extensions, LSE atomics, SHA-512 and SHA-3 are optional features
-@@ -80,7 +86,7 @@
+  * extensions, LSE atomics, SHA-512, SHA-3, JSCVT and the dot product are
+@@ -81,7 +87,7 @@
  extern "C" {
  #endif
  
--#define KW_ABI_VERSION 5
-+#define KW_ABI_VERSION 7
+-#define KW_ABI_VERSION 6
++#define KW_ABI_VERSION 8
  
  /*
   * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
-@@ -117,6 +123,11 @@ enum kw_event_kind {
+@@ -118,6 +124,11 @@ enum kw_event_kind {
  				  not naturally aligned (ev.addr = the
  				  address); pc at the instruction */
  	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
@@ -476,7 +476,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -229,6 +240,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -231,6 +242,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -1517,7 +1517,7 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 --- a/arch/wasm/kernel/cpu.c
 +++ b/arch/wasm/kernel/cpu.c
-@@ -172,6 +172,11 @@ static int c_show(struct seq_file *m, void *v)
+@@ -174,6 +174,11 @@ static int c_show(struct seq_file *m, void *v)
  {
  	unsigned long cpu_id = (unsigned long)v - 1;
  

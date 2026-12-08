@@ -101,6 +101,27 @@ export interface CreateKernelOptions {
 	memoryMiB?: number;
 	/** Smaller sizes to try in order if memoryMiB cannot be allocated. Default none on Node; DEFAULT_MEMORY_FALLBACK_MIB on the web. */
 	memoryFallbackMiB?: number[];
+	/**
+	 * Swap on zram, a compressed RAM disk (/dev/zram0, lz4), which the base
+	 * initramfs sets up at boot: true = a swap of half the memory, a number
+	 * = that many MiB. It takes memory only for the pages swapped out, at
+	 * about half their size, so the guest fits more than memoryMiB at some
+	 * cost in speed. Adds `kw.zram=` (50% or the MiB) to the command line;
+	 * ignored with `restore`. Not with `zswap`. Default false.
+	 */
+	zram?: boolean | number;
+	/**
+	 * Swap on a file on the data disk (`/data/swapfile`, the ext4 disk
+	 * labelled kwdata among `disks`) behind zswap, which keeps swapped pages
+	 * compressed in memory (lz4, up to a fifth of it) and writes only those
+	 * it evicts to the file: true = a file the size of the memory, a number =
+	 * that many MiB. The base initramfs makes the file (again when the size
+	 * changes) and swaps on it; without a data disk the guest says so and
+	 * has no swap. Adds `zswap.enabled=1 kw.swapfile=` (100% or the MiB) to
+	 * the command line; ignored with `restore`. Not with `zram` (zswap would
+	 * compress what zram compresses again). Default false.
+	 */
+	zswap?: boolean | number;
 	/** Memory type; default: detected from the module. */
 	memory64?: boolean;
 	/**
@@ -709,6 +730,14 @@ export function attachBluetoothController(host: Bluetooth, controller: NonNullab
 	host.attach(controller).catch((e) => log(`[bluetooth] ${(e as Error)?.message ?? e}`));
 }
 
+/** The command line's swap arguments for CreateKernelOptions.zram and zswap, or "" for none. */
+function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
+	const size = (v: boolean | number | undefined, all: string) => (v === true ? all : typeof v === "number" && v >= 1 ? String(Math.floor(v)) : "");
+	const zram = size(opts.zram, "50%"), zswap = size(opts.zswap, "100%");
+	if (zram && zswap) throw new BootError("boot", "zram and zswap: choose one (zswap would compress what zram compresses again)");
+	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
+}
+
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
@@ -1079,7 +1108,7 @@ export class KernelInstance implements KernelHandle {
 			cpus: k.cpus,
 			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
-			block: { ...k.block.stats },
+			block: k.block.allStats(),
 			jit: k.jitStatsAll(),
 			jitCpus: k.cpus > 1 ? k.jitStatsPerCpu() : undefined,
 			kwemu: k.jit.kwemuStats(),
@@ -1196,6 +1225,7 @@ export function createKernelOn(platform: Platform, opts?: CreateKernelOptions & 
 export async function createKernelOn(platform: Platform, opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
+	swapArgs(opts); // zram and zswap together reject before anything is built
 	const restoring = opts.restore;
 	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
 	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
@@ -1274,7 +1304,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
 	}
 	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
-		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init"))
+		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
 		+ (opts.aslr ? " kw.aslr=1" : "");
 
 	let tailscale: TailscaleClient | undefined;

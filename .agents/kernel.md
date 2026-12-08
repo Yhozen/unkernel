@@ -46,14 +46,14 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
   LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
-  with it, percpu-km with it, BPF arena maps left out with it, the
-  `folio_ref_add()` skip, `drop_caches()` for callers in the kernel, and
-  erofs without vmap for it), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
-  device filters only), 9p `metatimeout`, the kthread park points, the
-  cgroup freezer's trap left for a park cycle, the random vmfork reseed,
-  the sched, cpuset fork, kthread, workqueue and csd hooks for tasks that
-  stay on their CPU, the `cond_resched()` poll, the switch for
-  NET_DEVMEM, the
+  with it, percpu-km with it, BPF arena maps left out with it, erofs's
+  lz4 through a bounce buffer with it, the `folio_ref_add()` skip,
+  `drop_caches()` for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2)
+  for cgroup device filters only), 9p `metatimeout`, the kthread park
+  points, the cgroup freezer's trap left for a park cycle, the random
+  vmfork reseed, the sched, cpuset fork, kthread, workqueue and csd hooks
+  for tasks that stay on their CPU, the `cond_resched()` poll, the switch
+  for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the packed epoll events and the strict seccomp syscalls of
   x86-64 tasks, the switches for
@@ -117,7 +117,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 7. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 8. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -198,7 +198,8 @@ a patch re-export.
   guest ISA (`_PAGE_PROT_NONE` = G, arch/riscv's swap format), in 4 levels
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
-  of scattered pages returns NULL (nothing in this config hits that).
+  of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
+  with VMALLOC_FLAT; nothing else in this config hits it).
   There is no `VMAP_STACK` and no production stack guard; per-cpu memory is
   `percpu-km`. `CONFIG_WASM_X86` selects `THREAD_SIZE_ORDER = 3` at build
   time, so every kernel task in that image has a 32 KiB shadow stack (not
@@ -376,7 +377,8 @@ A second build of the same tree (`kw_smp.config`, `kernel/build.sh smp`):
 one module instance per CPU in its own host thread on one shared memory.
 **A task moves to another CPU only where its JSPI stack can be dropped**:
 a user task on its way to user mode, a kthread at a restart point. Device
-imports answer on CPU 0 only. Details: [kernel/smp.md](kernel/smp.md).
+imports answer on CPU 0 only, except kwblk's reads of a disk the host
+marks `KWBLK_F_ANY_CPU`. Details: [kernel/smp.md](kernel/smp.md).
 
 ## arm64 user ABI
 
@@ -416,19 +418,22 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit 17), SHA512 (bit
-  21). The `/proc/cpuinfo` `Features` line lists the same names in HWCAP
-  order, with arm64's other fields for kwemu's MIDR_EL1 (implementer 0x00,
-  architecture 8, variant 0x0, part 0x000, revision 0) and BogoMIPS from
-  `loops_per_jiffy` (2000.00). User space picks code paths from these
-  (OpenSSL reads AT_HWCAP), so nothing beyond what kwemu runs is listed: no
-  SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or BTI.
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit
+  17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also
+  names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  the same names in HWCAP order, with arm64's other fields for kwemu's
+  MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
+  revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
+  picks code paths from these (OpenSSL reads AT_HWCAP), so nothing beyond
+  what kwemu runs is listed: no SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or
+  BTI.
 - `kw.isa=` masks features for A/B measurements and bisecting: a comma
   list applied left to right; `armv8` turns every optional feature off,
-  `-aes` one off, `+aes` (or `aes`) one back on; the names are the Features
-  line's (`lse` also names `atomics`). kwemu keeps SHA512 only with SHA2,
-  so `-sha2` turns both off. A masked feature raises SIGILL like an
-  unimplemented instruction. Every feature kwemu implements starts on.
+  `-aes` one off, `+aes` (or `aes`) one back on; the names are the
+  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`).
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off. A masked
+  feature raises SIGILL like an unimplemented instruction. Every feature
+  kwemu implements starts on.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above
@@ -457,7 +462,7 @@ MTE, PAC, BTI, GCS or POE.
   of 1, a stepped SVC reported at its exit); no hardware breakpoints or
   watchpoints. The kernel's writes into user code (POKETEXT,
   `/proc/PID/mem`) flush the page (`flush_icache_user_page`, tlb.c). No
-  modules, swap or kallsyms (config.md).
+  modules or kallsyms, and swap only on zram (config.md).
   A wasm trap in the kernel ends the session.
 
 ## x86 user ABIs (`CONFIG_WASM_X86`)

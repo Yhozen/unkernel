@@ -3,9 +3,10 @@
 // kwblk backends that need Node (see core/block.ts for the protocol).
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
+import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DirectReadSpec, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { readKwsparse } from "../core/kwsparse.ts";
+import { readFd } from "./fd-read.ts";
 
 /** Size rounded down to whole sectors (not `& ~511`: that is 32-bit and breaks at 2 GiB and above). */
 const sectors = (n: number) => Math.floor(n / 512) * 512;
@@ -118,12 +119,18 @@ export class FileDisk implements BlockDevice {
 		return this.flushes.whenFlushed(after);
 	}
 
+	/**
+	 * A read-only image: other CPUs' hosts read it through the same
+	 * descriptor (worker threads share them), bypassing read(). So a subclass
+	 * that overrides read() gets no spec unless it overrides this too.
+	 */
+	directRead(): DirectReadSpec | undefined {
+		if (!this.readOnly || this.read !== FileDisk.prototype.read) return undefined;
+		return { kind: "fd", fd: this.fd };
+	}
+
 	read(off: number, views: Uint8Array[]): void {
-		for (const v of views) {
-			const done = readAt(this.fd, v, off);
-			if (done < v.length) v.fill(0, done);
-			off += v.length;
-		}
+		readFd(this.fd, off, views);
 	}
 
 	write(off: number, views: Uint8Array[]): void {
