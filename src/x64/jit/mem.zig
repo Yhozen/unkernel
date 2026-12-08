@@ -235,7 +235,6 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
     e.close();
-    e.close();
 }
 
 pub fn emitStackVa(e: *Emit, delta: i64) void {
