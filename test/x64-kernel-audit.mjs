@@ -4,7 +4,7 @@
 // tasks (CONFIG_WASM_X86): kwtest-x86_64 and abitest-x86_64 from
 // base-test.cpio, and fault-audit and rng-audit (zig build install-x64)
 // against this machine's CPU, UP (memory32 and memory64, with and without
-// the JIT) and SMP. No i386 cases: the kernel has no i386 ABI yet.
+// the JIT) and SMP. IA32 and three-ISA exec checks are in test/i386/matrix.mjs.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { availableParallelism } from "node:os";

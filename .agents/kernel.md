@@ -460,9 +460,9 @@ MTE, PAC, BTI, GCS or POE.
   modules, swap or kallsyms (config.md).
   A wasm trap in the kernel ends the session.
 
-## x86-64 user ABI (`CONFIG_WASM_X86`)
+## x86 user ABIs (`CONFIG_WASM_X86`)
 
-The same kernel runs x86-64 programs as their own tasks, on kwemu's x86
+The same kernel runs x86-64 and i386 programs as their own tasks, on kwemu's x86
 front end (src/x64, `kw_x64_run`; x64.md). The kernel's user ABI headers
 stay arm64's; what x86-64 lays out or numbers differently is in
 `asm/x86.h` and handled at the syscall boundary.
@@ -472,7 +472,8 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   tags pt_regs `PT_ISA_X86` and fills `regs->x86` (after the arm64
   `regs->user`), and `user_mode_loop()` runs the loop of the task's ISA,
   switching when an execve() changes it. Fork copies both. `TASK_SIZE` is
-  per task: `1 << 47` less a page for x86 tasks (canonical addresses), the
+  per task: `1 << 47` less a page for x86-64 tasks, `0xffffe000` for
+  i386 tasks (`TIF_IA32`); the
   page tables still `TASK_SIZE_MAX` (1 << 48).
 - Syscalls: `syscall` with the number in rax, arguments in rdi, rsi, rdx,
   r10, r8, r9 and the result in rax (asm/syscall.h reads them per task),
@@ -487,11 +488,20 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   uname's `x86_64`; arch_prctl; MAP_32BIT (`arch_get_unmapped_area*`);
   SECCOMP_MODE_STRICT's numbers (a generic hook). The legacy calls the
   table has are built (`__ARCH_WANT_SYS_ALARM`, `FORK`, `TIME`, ...).
-  openat2, modify_ldt, iopl and ioperm return ENOSYS; restart backs rip
+  openat2 and modify_ldt return ENOSYS; IA32 iopl/ioperm return EPERM; restart backs rip
   up by 2.
-- Not there: i386 (no CONFIG_COMPAT: int 0x80 and 32-bit code get
-  ENOSYS, an i386 ELF is not exec'd), a sigaltstack minimum of x86's
-  2048 (arm64's 5120 applies), and the semid64_ds padding of x86-64.
+- IA32: `CONFIG_COMPAT`, ELF32 `EM_386`, `COMPAT_SET_PERSONALITY` and
+  `compat_start_thread` select 32-bit registers, stack pointers and auxv.
+  `syscall_32.tbl` routes int 0x80 to compat wrappers where layouts differ;
+  `sys_ia32.c` handles split 64-bit arguments and stat64. TLS descriptors
+  use GDT slots 12–14, matching the front end; clone installs a validated
+  descriptor and propagates errors. Exec clears the previous syscall ABI.
+  Old and RT signal frames have 32-bit pointers and xstate, executable
+  restorers and a 2048-byte sigaltstack minimum. Its
+  ELF32 vDSO publishes AT_SYSINFO/AT_SYSINFO_EHDR, versioned clock helpers
+  and signal restorers. The syscall entry uses int 0x80. x32 is not supported.
+- Remaining x86-64 gaps: a sigaltstack minimum of x86's 2048 (arm64's
+  5120 applies), and the semid64_ds padding of x86-64.
 - Signals (x86_signal.c): x86-64's rt_sigframe with the xsave area (x87,
   SSE, the upper YMM halves), rt_sigreturn, and a handler set without
   SA_RESTORER returns through the vDSO's trampoline.
@@ -504,7 +514,9 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   (x86_cpu.c); AUDIT_ARCH_X86_64.
 - ptrace (x86_ptrace.c): x86-64's NT_PRSTATUS, NT_PRFPREG and
   NT_X86_XSTATE regsets, also the core dump notes; single-step as for
-  arm64 (and TF).
+  arm64 (and TF). IA32 exposes 68-byte NT_PRSTATUS, 108-byte x87,
+  512-byte FXSAVE32, 832-byte XSAVE and TLS regsets, all writable. Legacy
+  GET/SETREGS, FPREGS, FPXREGS and THREAD_AREA use the tracer ABI.
 - `kw.x86isa=` masks x86 features as `kw.isa=` arm64's: a comma list of
   /proc/cpuinfo flag names with + or -, or `x86_64` for the baseline.
 

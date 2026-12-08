@@ -3952,13 +3952,15 @@ test "x64 jit audit: overlength encodings raise GP and modern Intel UD0 does not
 }
 
 test "x64 jit audit: segment protection checks remain active with warm TLB and compiled blocks" {
-    const cases = [_]struct { code: []const u8, offset: u64, limit: u32, rights: u32, segment: u3, vector: u32 }{
+    const cases = [_]struct { code: []const u8, offset: u64, limit: u32, rights: u32, segment: u3, vector: u32, fault_offset: ?u64 = null }{
         .{ .code = &.{ 0x8b, 0x07 }, .offset = 13, .limit = 15, .rights = 0x40f300, .segment = 3, .vector = 13 },
         .{ .code = &.{ 0x8b, 0x45, 0 }, .offset = 13, .limit = 15, .rights = 0x40f300, .segment = 2, .vector = 12 },
         .{ .code = &.{ 0x89, 0x07 }, .offset = 0, .limit = 15, .rights = 0x40f100, .segment = 3, .vector = 13 },
         .{ .code = &.{ 0x8b, 0x07 }, .offset = 0, .limit = 15, .rights = 0, .segment = 3, .vector = 13 },
         .{ .code = &.{ 0x8b, 0x07 }, .offset = 255, .limit = 255, .rights = 0x40f700, .segment = 3, .vector = 13 },
         .{ .code = &.{ 0xf3, 0x0f, 0x6f, 0x07 }, .offset = 8, .limit = 15, .rights = 0x40f300, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0x8b, 0x07 }, .offset = 0, .fault_offset = 0xffff_fffd, .limit = 0xffff_ffff, .rights = 0x00cf_f300, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0x89, 0x45, 0 }, .offset = 0, .fault_offset = 0xffff_fffd, .limit = 0xffff_ffff, .rights = 0x00cf_f300, .segment = 2, .vector = 12 },
     };
     for (cases) |tc| for ([_]bool{ false, true }) |reference| {
         var m = try Machine.init(t.allocator, true);
@@ -3975,6 +3977,10 @@ test "x64 jit audit: segment protection checks remain active with warm TLB and c
         for (0..40) |_| {
             m.regs.rip = 0x10000;
             _ = if (reference) m.runRef(5) else m.run(5);
+        }
+        if (tc.fault_offset) |offset| {
+            m.regs.gpr[state.RDI] = offset;
+            m.regs.gpr[state.RBP] = offset;
         }
         m.regs.seg_limit[tc.segment] = tc.limit;
         m.regs.seg_attr[tc.segment] = tc.rights;

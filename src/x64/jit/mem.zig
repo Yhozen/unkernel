@@ -159,6 +159,22 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.set(offset);
     segmentField(e, "seg_limit", segment - 1);
     e.set(limit);
+    // Linux's flat writable data descriptor is overwhelmingly common in
+    // IA32 user space. Recheck the live cache on every access: segment loads,
+    // signal returns and TLS updates may replace it between compiled entries.
+    // A nonzero base still uses the wrapped segment-relative offset above.
+    e.get(attr);
+    e.k64(0x00cf_f300);
+    e.op(W.i64_eq);
+    e.get(limit);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_eq);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.i32_t);
+    e.get(offset);
+    e.k64(0x1_0000_0000 - size);
+    e.op(W.i64_le_u);
+    e.op(W.@"else");
     e.get(attr);
     e.k64(0x8000);
     e.op(W.i64_and);
@@ -203,6 +219,7 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.op(W.select);
     e.op(W.i64_le_u);
     e.op(W.i32_and);
+    e.close();
     e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);

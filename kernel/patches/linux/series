@@ -29,6 +29,7 @@ drm-let-a-kernel-leave-out-the-HDMI-infoframe-librar.patch
 drm-virtio-Recalculate-ignore_damage_clips-on-every-.patch
 drm-virtio-preserve-damage-clips-for-rendered-resour.patch
 drm-virtio-wait-up-to-30-s-for-a-capset-and-killably.patch
+net-ethtool-allow-compat-ABIs-with-four-byte-u64-ali.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-run-x86-64-user-space-beside-arm64.patch
 wasm-kwblk-host-backed-block-devices.patch
