@@ -1750,9 +1750,12 @@ export function start(): void {
 		const t0 = performance.now();
 		// The kernel downloads and compiles on this thread in both modes (the engine compiles
 		// off-thread while it streams), so it overlaps the terminal's start and, in worker
-		// mode, the data disk lock; the worker then gets the compiled Module.
+		// mode, the data disk lock; the worker then gets the compiled Module. From the HTTP cache
+		// without asking the server again: every kernel URL of the page names its content (a
+		// release's on the mirror, immutable; a build's hashed asset; the dev server's directory
+		// named by the bundle's hash), so a revalidation could only answer 304.
 		const load = (url: string) => {
-			const p = loadKernelModule(url, { what: "kernel", onProgress: onDownload }).catch((e: unknown) => {
+			const p = loadKernelModule(url, { what: "kernel", onProgress: onDownload, fetch: { cache: "default" } }).catch((e: unknown) => {
 				const compile = e instanceof BootError && e.stage === "compile";
 				throw tag(e, compile ? "compile" : "fetch", compile ? "compile" : "kernel");
 			});
@@ -1976,7 +1979,7 @@ export function start(): void {
 				// URL instead, absolute because the worker has no base of its own, and the
 				// worker downloads (from the HTTP cache) and compiles it.
 				const inWorker = (kernel: WebAssembly.Module | string) => createKernel({
-					...common, ...glDevices(), worker: true, kernel, compileInWorker: typeof kernel === "string",
+					...common, ...glDevices(), worker: true, kernel, compileInWorker: typeof kernel === "string", kernelFetch: { cache: "default" },
 					cpus: smp ? cfg.cpus : undefined, // the worker starts the other CPUs (js/web/cpu.ts)
 					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
 					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),

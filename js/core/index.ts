@@ -30,7 +30,7 @@ export type { ConsoleRouterOptions, KernelLineInfo } from "./console.ts";
 export { checkJspi, checkSupport } from "./support.ts";
 export type { SupportReport } from "./support.ts";
 export { BootError, download, loadBytes, loadKernelModule } from "./load.ts";
-export type { BootFailStage, BytesSource, DownloadProgress, KernelSource, LoadOptions } from "./load.ts";
+export type { BootFailStage, BytesSource, DownloadProgress, FetchInit, KernelSource, LoadOptions } from "./load.ts";
 export { JitHost, jitFma, jitSimd, jitTail, jitWideMul } from "./jit.ts";
 export { DEFAULT_DISPLAY_SIZE, DisplayHost, FOURCC_ARGB8888, FOURCC_XRGB8888, frameToPpm, xrgbToRgba } from "./display.ts";
 export type { DisplayFrame, DisplayHostOptions, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";

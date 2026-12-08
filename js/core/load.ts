@@ -43,6 +43,28 @@ export interface LoadOptions {
 	 * without one, or a compiled Module, is used as it is.
 	 */
 	smp?: boolean;
+	/**
+	 * Options for a download's fetch(). `cache`, its HTTP cache mode, is the
+	 * only one so far. Default "no-cache": the browser may keep the file, but
+	 * asks the server whether it changed on every load, so a file rebuilt in
+	 * place under the same URL is fetched again. "default" follows the
+	 * server's caching headers: no request at all while a response is fresh
+	 * (immutable, or within its max-age), right for a URL that changes with
+	 * the content.
+	 */
+	fetch?: FetchInit;
+}
+
+/** Options for a download's fetch() (LoadOptions.fetch, CreateKernelOptions.kernelFetch): only `cache` so far. */
+export type FetchInit = Pick<RequestInit, "cache">;
+
+/**
+ * The fetch options of a kernel's download (CreateKernelOptions.kernelFetch):
+ * as given, with `cache` defaulting to "default" for the platform's bundled
+ * kernel (no `kernel`) and to "no-cache" for one the caller names.
+ */
+export function kernelFetchOf(opts: { kernel?: unknown; kernelFetch?: FetchInit }): FetchInit {
+	return { cache: opts.kernelFetch?.cache ?? (opts.kernel == null ? "default" : "no-cache") };
 }
 
 /** Why loading or booting failed: the step that failed. */
@@ -147,10 +169,10 @@ function expectedLength(r: Response): number {
 		(r.headers.get("content-encoding") ? 0 : r.headers.get("content-length"))) || 0;
 }
 
-async function fetchOk(url: URL | string, signal?: AbortSignal): Promise<Response> {
+async function fetchOk(url: URL | string, signal?: AbortSignal, init?: FetchInit): Promise<Response> {
 	let r: Response;
 	try {
-		r = await fetch(url, { cache: "no-cache", signal });
+		r = await fetch(url, { cache: init?.cache ?? "no-cache", signal });
 	} catch (e) {
 		throw new BootError("download", `Network error fetching ${url}: ${(e as Error).message}`, { cause: e });
 	}
@@ -208,7 +230,7 @@ function withProgress(r: Response, url: string, opts: LoadOptions, headers?: Hea
  * is unknown (0).
  */
 export async function download(url: URL | string, opts: LoadOptions = {}): Promise<Uint8Array> {
-	const r = await fetchOk(url, opts.signal);
+	const r = await fetchOk(url, opts.signal, opts.fetch);
 	return readResponse(r, String(url), opts);
 }
 
@@ -270,7 +292,7 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 	if (isLocation(src)) {
 		const local = opts.readFile?.(src);
 		if (local) return compile(await local, String(src));
-		r = await fetchOk(src, opts.signal);
+		r = await fetchOk(src, opts.signal, opts.fetch);
 	} else {
 		r = src;
 	}

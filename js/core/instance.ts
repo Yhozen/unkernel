@@ -29,7 +29,7 @@ import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from 
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
-import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
+import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
@@ -86,6 +86,17 @@ export interface CreateKernelOptions {
 	 * which boots `distro`, or without one the base shell).
 	 */
 	kernel?: KernelSource;
+	/**
+	 * Options for the kernel's fetch(), when it is fetched from a URL: only
+	 * `cache`, its HTTP cache mode, so far. Default `cache`: "default" for
+	 * the bundled kernel, whose URL changes with the package's version (or a
+	 * bundler's hash), so the browser's caching rules are enough and a host
+	 * that answers a revalidation with the whole file (no 304) does not send
+	 * it on every load; "no-cache" for a URL in `kernel`, revalidated on
+	 * every load, so a kernel rebuilt in place under the same URL is fetched
+	 * again. A URL that changes with the content can take "default" too.
+	 */
+	kernelFetch?: FetchInit;
 	/**
 	 * The initramfs (a cpio, optionally gzipped). Default (undefined): the
 	 * one bundled into the kernel, if any; null boots without one.
@@ -1280,7 +1291,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
 	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 }),
+		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
