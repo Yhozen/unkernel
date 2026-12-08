@@ -26,7 +26,7 @@ What is translated:
 | `branch.zig` | side exits, terminators, b_f/bl_f, br/blr, goto; the region hooks `selfLoop`, `targets`, `memberTail`, `indirect` |
 | `generic.zig` | frequent `generic` ops inline: FP/general moves, MOVI, DUP, UMOV, INS, vector logic, MRS of FPCR/FPSR/NZCV/DCZID, FCMP, scalar FP arithmetic and conversions with fast paths, loads into XZR, SVC |
 | `atomic.zig` | exclusives, LDAR/STLR, LSE LD<op>/SWP/CAS, CLREX, barriers, DC ZVA |
-| `vec.zig` | with SIMD: integer AdvSIMD, AdvSIMD FP fast paths, permutes, LD1-4/ST1-4 (multiple structures), LD1/ST1 single lane, LD1R, V-register pairs, AES, PMULL, SHA1, SHA256, SHA512, SHA3 |
+| `vec.zig` | with SIMD: integer AdvSIMD (SDOT/UDOT included), AdvSIMD FP fast paths, permutes, LD1-4/ST1-4 (multiple structures), LD1/ST1 single lane, LD1R, V-register pairs, AES, PMULL, SHA1, SHA256, SHA512, SHA3 |
 | `crc.zig` | CRC32B/H/W/X, CRC32CB/CH/CW/CX |
 | `emit.zig` | the core's hooks, family dispatch, `generic` calls |
 | `common.zig` | locals, slot access, `Use` helpers |
@@ -364,11 +364,11 @@ padding register so (`ldp xzr, x30, [sp], #16`).
 
 ## Atomics in compiled code (`atomic.zig`)
 
-Inline: LDAR, STLR, LDXR, LDAXR, STXR, STLXR (B, H, W, X), LD<op> and SWP
-(every size and operation), CAS (every size), CLREX, DMB and DSB (SMP:
-`c.barrier`'s seq_cst RMW of Hart.fence_word; on one CPU the tier makes
-them `nop`), ISB (nothing: the block ends after it and `run` checks the
-epoch) and DC ZVA. Pairs (LDXP, STXP, LDAXP, STLXP) and CASP stay calls
+Inline: LDAR, LDAPR (as LDAR), STLR, LDXR, LDAXR, STXR, STLXR (B, H, W,
+X), LD<op> and SWP (every size and operation), CAS (every size), CLREX,
+DMB and DSB (SMP: `c.barrier`'s seq_cst RMW of Hart.fence_word; on one
+CPU the tier makes them `nop`), ISB (nothing: the block ends after it
+and `run` checks the epoch) and DC ZVA. Pairs (LDXP, STXP, LDAXP, STLXP) and CASP stay calls
 (no measured workload runs them). LSE forms are translated only while the
 compiling CPU has LSE enabled.
 
@@ -431,7 +431,10 @@ exactly that meaning.
   [SU]ABDL, [SU]ABAL; [R]ADDHN(2), [R]SUBHN(2) by a shuffle of the high
   halves), by element (MUL, MLA, MLS, [SU]MULL, [SU]MLAL, [SU]MLSL, FMUL,
   FMLA, FMLS), BSL/BIT/BIF, ORR/BIC (immediate), SMOV, INS (general) of
-  B/H/S lanes.
+  B/H/S lanes. SDOT/UDOT (vector and by element, DOTPROD on): the bytes
+  of each operand regrouped by two shuffles into even and odd pairs,
+  widened to 16 bits and summed by two `i32x4.dot_i16x8_s`, then added to
+  Vd.
 - **Saturating forms** (vector and scalar): [SU]QADD, [SU]QSUB (B, H lanes
   wasm's `add_sat`/`sub_sat`, S, D lanes carry and overflow bits),
   SQDMULH, SQRDMULH (also by element; H SQRDMULH is `q15mulr_sat_s`),

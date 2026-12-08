@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
-pub const abi_version: u32 = 6;
+pub const abi_version: u32 = 8;
 pub const cpu_size: usize = 16 << 20;
 
 pub const Event = extern struct {
@@ -657,6 +657,8 @@ pub const Cpu = extern struct {
                 self.logFill(d);
             },
             .write => {
+                const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
                 const shared_marked = if (x64_multi_cpu) blk: {
                     // Nothing marked yet (no x86 code ran): A64 pays one load.
                     if (@atomicLoad(u64, &x64_mark_epoch.v, .monotonic) == 0) break :blk false;
@@ -665,8 +667,6 @@ pub const Cpu = extern struct {
                     const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
                     break :blk (@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0;
                 } else false;
-                const d: u16 = @intCast(vpn & (dtlb_n - 1));
-                if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
                 self.priv.tlb_w[d] = .{ .tag = if (shared_marked or self.isMarked(host)) vpn | code_flag else vpn, .add = add };
                 self.rmapLink(d, host);
                 if (rmap_check) self.rmapCheck();

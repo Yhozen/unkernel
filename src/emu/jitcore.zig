@@ -87,8 +87,8 @@ pub const max_jl: u64 = (1 << 55) - 1;
 /// code_syscall is done too, but `run` does not go on: the block's last
 /// instruction was a system call (A64 SVC), which retired with it, pc is
 /// past it, and `run` returns the ISA's syscall event. Compiled code
-/// chains only the done codes below it (`chainOut`); statistics count it
-/// as a direct terminator.
+/// chains only the done codes below it (`chainOut`; x86 only those below
+/// code_done_stop); statistics count it as a direct terminator.
 pub const code_done = 64;
 pub const code_done_side = code_done + 1;
 pub const code_done_stop = code_done + 2;
@@ -1558,11 +1558,11 @@ pub fn Jit(comptime I: type) type {
             }
 
             /// At a function's single exit (registers stored, x[32] = l_npc,
-            /// cpu.jit.cur named), with cap_chain: if the exit is completed
-            /// (normal or side; never a checked-entry stop, nor code_syscall)
-            /// and l_npc's block is compiled, enter it here instead of
-            /// returning to `run`, exactly as `run` would: its lookup fast
-            /// path (pc and a
+            /// cpu.jit.cur named), with cap_chain: if the code is "done" (not
+            /// code_syscall, and for x86 never a checked-entry stop,
+            /// code_done_stop) and l_npc's block is compiled, enter it here
+            /// instead of returning to `run`, exactly as `run` would: its
+            /// lookup fast path (pc and a
             /// generation of the exec-TLB set of its page), compiled, the
             /// budget covers it, `I.poll` (interrupts, the code epoch) says
             /// nothing stops it; then charge it, mark it referenced (the
@@ -1590,12 +1590,12 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                 }
                 const lt = l_tg; // a region local of the core, free at the exit
-                // code_done or code_done_side: not code_done_stop, nor
-                // code_syscall (`run` raises the event)
+                // done, but not code_syscall (`run` raises the event), nor for x86
+                // a checked-entry stop
                 e.get(I.l_code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
-                e.k64(code_done_stop - code_done);
+                e.k64((if (x86_blocks) code_done_stop else code_syscall) - code_done);
                 e.op(W.i64_lt_u);
                 e.open(W.@"if", W.void_t);
                 e.open(W.block, W.void_t); // leave: return to run

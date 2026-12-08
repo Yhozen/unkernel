@@ -5,14 +5,16 @@ mm-add-VMALLOC_FLAT-a-vmalloc-that-returns-direct-ma.patch
 fuse-limit-readdir-replies-to-one-page-with-flat-vma.patch
 mm-allow-percpu-km-on-SMP-with-a-flat-vmalloc.patch
 bpf-leave-arena-maps-out-with-a-flat-vmalloc.patch
+erofs-decompress-lz4-through-a-bounce-buffer-with-fl.patch
 mm-skip-folio_ref_add-of-zero-when-mapping-an-order-.patch
 mm-add-drop_caches-for-callers-in-the-kernel.patch
-erofs-work-with-a-vmalloc-that-cannot-map-pages-VMAL.patch
 bpf-add-BPF_CGDEV_ONLY-a-bpf-2-for-cgroup-device-fil.patch
 9p-add-metatimeout-a-time-limit-for-cached-dentries-.patch
 kthread-add-park-points-for-architectures-that-canno.patch
+signal-let-a-task-in-the-cgroup-freezer-s-trap-leave.patch
 random-let-arch-wasm-reseed-when-it-resumes-a-snapsh.patch
 sched-let-an-arch-hold-tasks-on-their-CPU-except-whe.patch
+cgroup-cpuset-give-a-fork-child-its-parent-s-affinit.patch
 kthread-workqueue-restart-points-for-ARCH_TASKS_STAY.patch
 smp-let-an-arch-wait-for-a-csd-and-wake-its-waiter.patch
 sched-let-an-arch-poll-its-pending-interrupts-in-con.patch
@@ -27,6 +29,7 @@ drm-let-a-kernel-leave-out-the-HDMI-infoframe-librar.patch
 drm-virtio-Recalculate-ignore_damage_clips-on-every-.patch
 drm-virtio-preserve-damage-clips-for-rendered-resour.patch
 drm-virtio-wait-up-to-30-s-for-a-capset-and-killably.patch
+net-ethtool-allow-compat-ABIs-with-four-byte-u64-ali.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-run-x86-64-user-space-beside-arm64.patch
 wasm-kwblk-host-backed-block-devices.patch
@@ -47,4 +50,3 @@ wasm-run-riscv64-user-space-beside-arm64-and-x86-64.patch
 wasm-run-cached-ahead-of-time-translations-of-ELF-pr.patch
 wasm-kwaot-parenthesize-the-ELF-type-check-Wlogical-.patch
 wasm-park-leave-kwemu-s-decoded-ops-out-of-a-snapsho.patch
-wasm-run-static-i386-programs-on-kwemu-s-x86-front-e.patch

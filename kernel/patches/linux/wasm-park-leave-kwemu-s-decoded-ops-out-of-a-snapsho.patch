@@ -17,7 +17,7 @@ MiB; restoring its memory 14.4 -> 13.0 ms (Node 24, median of 15).
 diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 --- a/arch/wasm/include/asm/kw_emu.h
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -240,6 +240,13 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -243,6 +243,13 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -45,7 +45,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 --- a/arch/wasm/kernel/park.c
 +++ b/arch/wasm/kernel/park.c
-@@ -541,6 +541,44 @@ static void kw_park_cycle(void)
+@@ -590,6 +590,44 @@ static void kw_park_cycle(void)
   * buddy lists, where this finds them. Returns the number of free pages, or
   * 0 without a bitmap.
   */
@@ -90,7 +90,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
  static unsigned long kw_park_mark_free(void)
  {
  	struct list_head *list;
-@@ -567,7 +605,7 @@ static unsigned long kw_park_mark_free(void)
+@@ -616,7 +654,7 @@ static unsigned long kw_park_mark_free(void)
  		}
  		spin_unlock_irqrestore(&zone->lock, flags);
  	}

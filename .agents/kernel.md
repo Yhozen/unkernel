@@ -15,7 +15,7 @@ break. Longer topics are in `.agents/kernel/`:
 ## Tree and patch workflow
 
 `vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per
+base `5c986616994` (Linux v7.3.8 from kernel.org) plus one commit per
 patch in `kernel/patches/linux/`, applied in the order of its `series`
 file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
 branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
@@ -30,14 +30,15 @@ the arch patch, which keeps about a quarter of its lines from his port,
 names him in a `Co-developed-by` trailer (keep it when rewording that
 patch). The virtio-gpu damage-clip backports keep their upstream author,
 the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
-is minchenlee's, and every other patch
+is minchenlee's, a patch from another contributor keeps its author too
+(its `From:` line), and every other patch
 is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
 so new commits are too).
 
 ```sh
 cd vendor/src/linux-wasm-kernel
 git commit -a          # a new patch, or `git commit --fixup X` and then
-                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 7595a62d45e
+                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 5c986616994
 cd ../../..
 kernel/build.sh kernel
 kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
@@ -45,13 +46,14 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
   LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
-  with it, percpu-km with it, BPF arena maps left out with it, the
-  `folio_ref_add()` skip, `drop_caches()` for callers in the kernel, and
-  erofs without vmap for it), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
-  device filters only), 9p `metatimeout`, the kthread park points, the
-  random vmfork reseed, the sched, kthread, workqueue and csd hooks for
-  tasks that stay on their CPU, the `cond_resched()` poll, the switch for
-  NET_DEVMEM, the
+  with it, percpu-km with it, BPF arena maps left out with it, erofs's
+  lz4 through a bounce buffer with it, the `folio_ref_add()` skip,
+  `drop_caches()` for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2)
+  for cgroup device filters only), 9p `metatimeout`, the kthread park
+  points, the cgroup freezer's trap left for a park cycle, the random
+  vmfork reseed, the sched, cpuset fork, kthread, workqueue and csd hooks
+  for tasks that stay on their CPU, the `cond_resched()` poll, the switch
+  for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the packed epoll events and the strict seccomp syscalls of
   x86-64 tasks, the switches for
@@ -78,7 +80,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
   1 when DIR is not the export.
 - To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
+  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 5c986616994 && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
   built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
@@ -115,7 +117,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 6. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 8. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -196,7 +198,8 @@ a patch re-export.
   guest ISA (`_PAGE_PROT_NONE` = G, arch/riscv's swap format), in 4 levels
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
-  of scattered pages returns NULL (nothing in this config hits that).
+  of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
+  with VMALLOC_FLAT; nothing else in this config hits it).
   There is no `VMAP_STACK` and no production stack guard; per-cpu memory is
   `percpu-km`. `CONFIG_WASM_X86` selects `THREAD_SIZE_ORDER = 3` at build
   time, so every kernel task in that image has a 32 KiB shadow stack (not
@@ -330,8 +333,11 @@ Node's `node:wasi`.
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
   CPU's sends for CPU 0).
-  Bits without a handler are cleared and
-  ignored. SMP adds a word per CPU and IPI bits 24-27
+  A bit taken before its driver has a handler is cleared and marked
+  pending in its `irq_desc`; `request_irq()` (or `enable_irq()`) raises
+  it again on CPU 0 (`wasm_irq_retrigger()`, irq.c), so a snapshot asked
+  for while the kernel boots waits for kwparkd instead of being lost.
+  SMP adds a word per CPU and IPI bits 24-27
   (smp.md).
 - The timer is a one-shot deadline, checked against the host monotonic
   clock.
@@ -346,7 +352,9 @@ Node's `node:wasi`.
   Otherwise a loop of cheap syscalls never sees a timer tick and is never
   preempted (apt busy-polls dpkg's status pipe with `pselect()` after EOF,
   and dpkg would never run again).
-- While user code is busy, the kernel yields to the host every 20 ms.
+- While user code is busy, or while a task loops in the kernel
+  (`kw_cond_resched_poll()`, on UP and on CPU 0 of SMP), the kernel yields
+  to the host at most every 20 ms.
   After idle and after a yield it sets the console bit itself when stdin is
   readable, for hosts that never write `wasm_host_irqs`.
 - Every slice end reads the monotonic clock (`clock_time_get`) before
@@ -369,7 +377,8 @@ A second build of the same tree (`kw_smp.config`, `kernel/build.sh smp`):
 one module instance per CPU in its own host thread on one shared memory.
 **A task moves to another CPU only where its JSPI stack can be dropped**:
 a user task on its way to user mode, a kthread at a restart point. Device
-imports answer on CPU 0 only. Details: [kernel/smp.md](kernel/smp.md).
+imports answer on CPU 0 only, except kwblk's reads of a disk the host
+marks `KWBLK_F_ANY_CPU`. Details: [kernel/smp.md](kernel/smp.md).
 
 ## arm64 user ABI
 
@@ -409,19 +418,22 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), SHA3 (bit 17), SHA512 (bit
-  21). The `/proc/cpuinfo` `Features` line lists the same names in HWCAP
-  order, with arm64's other fields for kwemu's MIDR_EL1 (implementer 0x00,
-  architecture 8, variant 0x0, part 0x000, revision 0) and BogoMIPS from
-  `loops_per_jiffy` (2000.00). User space picks code paths from these
-  (OpenSSL reads AT_HWCAP), so nothing beyond what kwemu runs is listed: no
-  SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or BTI.
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit
+  17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also
+  names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  the same names in HWCAP order, with arm64's other fields for kwemu's
+  MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
+  revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
+  picks code paths from these (OpenSSL reads AT_HWCAP), so nothing beyond
+  what kwemu runs is listed: no SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or
+  BTI.
 - `kw.isa=` masks features for A/B measurements and bisecting: a comma
   list applied left to right; `armv8` turns every optional feature off,
-  `-aes` one off, `+aes` (or `aes`) one back on; the names are the Features
-  line's (`lse` also names `atomics`). kwemu keeps SHA512 only with SHA2,
-  so `-sha2` turns both off. A masked feature raises SIGILL like an
-  unimplemented instruction. Every feature kwemu implements starts on.
+  `-aes` one off, `+aes` (or `aes`) one back on; the names are the
+  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`).
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off. A masked
+  feature raises SIGILL like an unimplemented instruction. Every feature
+  kwemu implements starts on.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above
@@ -450,12 +462,12 @@ MTE, PAC, BTI, GCS or POE.
   of 1, a stepped SVC reported at its exit); no hardware breakpoints or
   watchpoints. The kernel's writes into user code (POKETEXT,
   `/proc/PID/mem`) flush the page (`flush_icache_user_page`, tlb.c). No
-  modules, swap or kallsyms (config.md).
+  modules or kallsyms, and swap only on zram (config.md).
   A wasm trap in the kernel ends the session.
 
-## x86-64 user ABI (`CONFIG_WASM_X86`)
+## x86 user ABIs (`CONFIG_WASM_X86`)
 
-The same kernel runs x86-64 programs as their own tasks, on kwemu's x86
+The same kernel runs x86-64 and i386 programs as their own tasks, on kwemu's x86
 front end (src/x64, `kw_x64_run`; x64.md). The kernel's user ABI headers
 stay arm64's; what x86-64 lays out or numbers differently is in
 `asm/x86.h` and handled at the syscall boundary.
@@ -465,7 +477,8 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   tags pt_regs `PT_ISA_X86` and fills `regs->x86` (after the arm64
   `regs->user`), and `user_mode_loop()` runs the loop of the task's ISA,
   switching when an execve() changes it. Fork copies both. `TASK_SIZE` is
-  per task: `1 << 47` less a page for x86 tasks (canonical addresses), the
+  per task: `1 << 47` less a page for x86-64 tasks, `0xffffe000` for
+  i386 tasks (`TIF_IA32`); the
   page tables still `TASK_SIZE_MAX` (1 << 48).
 - Syscalls: `syscall` with the number in rax, arguments in rdi, rsi, rdx,
   r10, r8, r9 and the result in rax (asm/syscall.h reads them per task),
@@ -480,11 +493,20 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   uname's `x86_64`; arch_prctl; MAP_32BIT (`arch_get_unmapped_area*`);
   SECCOMP_MODE_STRICT's numbers (a generic hook). The legacy calls the
   table has are built (`__ARCH_WANT_SYS_ALARM`, `FORK`, `TIME`, ...).
-  openat2, modify_ldt, iopl and ioperm return ENOSYS; restart backs rip
+  openat2 and modify_ldt return ENOSYS; IA32 iopl/ioperm return EPERM; restart backs rip
   up by 2.
-- Not there: i386 (no CONFIG_COMPAT: int 0x80 and 32-bit code get
-  ENOSYS, an i386 ELF is not exec'd), a sigaltstack minimum of x86's
-  2048 (arm64's 5120 applies), and the semid64_ds padding of x86-64.
+- IA32: `CONFIG_COMPAT`, ELF32 `EM_386`, `COMPAT_SET_PERSONALITY` and
+  `compat_start_thread` select 32-bit registers, stack pointers and auxv.
+  `syscall_32.tbl` routes int 0x80 to compat wrappers where layouts differ;
+  `sys_ia32.c` handles split 64-bit arguments and stat64. TLS descriptors
+  use GDT slots 12–14, matching the front end; clone installs a validated
+  descriptor and propagates errors. Exec clears the previous syscall ABI.
+  Old and RT signal frames have 32-bit pointers and xstate, executable
+  restorers and a 2048-byte sigaltstack minimum. Its
+  ELF32 vDSO publishes AT_SYSINFO/AT_SYSINFO_EHDR, versioned clock helpers
+  and signal restorers. The syscall entry uses int 0x80. x32 is not supported.
+- Remaining x86-64 gaps: a sigaltstack minimum of x86's 2048 (arm64's
+  5120 applies), and the semid64_ds padding of x86-64.
 - Signals (x86_signal.c): x86-64's rt_sigframe with the xsave area (x87,
   SSE, the upper YMM halves), rt_sigreturn, and a handler set without
   SA_RESTORER returns through the vDSO's trampoline.
@@ -497,7 +519,9 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   (x86_cpu.c); AUDIT_ARCH_X86_64.
 - ptrace (x86_ptrace.c): x86-64's NT_PRSTATUS, NT_PRFPREG and
   NT_X86_XSTATE regsets, also the core dump notes; single-step as for
-  arm64 (and TF).
+  arm64 (and TF). IA32 exposes 68-byte NT_PRSTATUS, 108-byte x87,
+  512-byte FXSAVE32, 832-byte XSAVE and TLS regsets, all writable. Legacy
+  GET/SETREGS, FPREGS, FPXREGS and THREAD_AREA use the tracer ABI.
 - `kw.x86isa=` masks x86 features as `kw.isa=` arm64's: a comma list of
   /proc/cpuinfo flag names with + or -, or `x86_64` for the baseline.
 
@@ -565,7 +589,7 @@ the quick loop and never builds SMP.
   `kernel/tools/fake-llvm`, the zig version and the JIT and stats options)
   and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
   am` reproduces), unless the environment sets them. The banner reads
-  `Linux version 7.3.4+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
+  `Linux version 7.3.8+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
   [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different
   clang or wasm-ld changes it through the compiler line. Libraries given as

@@ -13,7 +13,7 @@ through a riscv64 trampoline on the [sigpage], riscv64's AT_HWCAP and
 AT_PLATFORM, and /proc/cpuinfo in riscv64's format.
 ---
  arch/wasm/Kconfig                   |  12 +
- arch/wasm/include/asm/elf.h         |  29 +-
+ arch/wasm/include/asm/elf.h         |  30 +-
  arch/wasm/include/asm/kw_emu.h      |  19 ++
  arch/wasm/include/asm/ptrace.h      |  39 +++
  arch/wasm/include/asm/rv64.h        |  23 ++
@@ -22,20 +22,20 @@ AT_PLATFORM, and /proc/cpuinfo in riscv64's format.
  arch/wasm/kernel/Makefile           |   1 +
  arch/wasm/kernel/cpu.c              |   6 +
  arch/wasm/kernel/kwemu_stub.c       |  18 ++
- arch/wasm/kernel/process.c          |  27 ++
+ arch/wasm/kernel/process.c          |  28 ++
  arch/wasm/kernel/rv64.c             | 431 ++++++++++++++++++++++++++++
  arch/wasm/kernel/signal.c           |   7 +
  arch/wasm/kernel/traps.c            | 102 ++++++-
  arch/wasm/mm/sigpage.c              |   5 +
- 15 files changed, 751 insertions(+), 4 deletions(-)
+ 15 files changed, 753 insertions(+), 4 deletions(-)
  create mode 100644 arch/wasm/include/asm/rv64.h
  create mode 100644 arch/wasm/kernel/rv64.c
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -83,6 +83,18 @@ config WASM_X86
- 	  get the x86-64 syscall table, signal frames and registers;
+@@ -96,6 +96,18 @@ config WASM_X86
+ 	  the syscall table, signal frames and registers for their ABI;
  	  arm64 tasks are unchanged.
  
 +config WASM_RV64
@@ -117,21 +117,22 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  #else
  #define ARCH_DLINFO						\
  do {								\
-@@ -111,6 +134,10 @@ do {									\
- 		set_thread_flag(TIF_X86);				\
- 	else								\
- 		clear_thread_flag(TIF_X86);				\
-+	if (IS_ENABLED(CONFIG_WASM_RV64) && (ex).e_machine == EM_RISCV)	\
-+		set_thread_flag(TIF_RV64);				\
-+	else								\
-+		clear_thread_flag(TIF_RV64);				\
- 	set_personality(PER_LINUX | (current->personality & (~PER_MASK))); \
- } while (0)
- #else
+@@ -112,6 +135,11 @@ do {									\
+ 			set_thread_flag(TIF_X86);                      \
+ 		else                                                   \
+ 			clear_thread_flag(TIF_X86);                    \
++		if (IS_ENABLED(CONFIG_WASM_RV64) &&                    \
++		    (ex).e_machine == EM_RISCV)                        \
++			set_thread_flag(TIF_RV64);                     \
++		else                                                   \
++			clear_thread_flag(TIF_RV64);                   \
+ 		set_personality(PER_LINUX |                            \
+ 				(current->personality & (~PER_MASK))); \
+ 	} while (0)
 diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 --- a/arch/wasm/include/asm/kw_emu.h
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -348,6 +348,25 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
+@@ -351,6 +351,25 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
  uint64_t kw_x64_isa_supported(void);
  uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
  
@@ -160,9 +161,9 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
 --- a/arch/wasm/include/asm/ptrace.h
 +++ b/arch/wasm/include/asm/ptrace.h
-@@ -31,11 +31,25 @@ struct pt_regs {
- 	unsigned long isa;
- 	unsigned long orig_ax;
+@@ -33,11 +33,25 @@ struct pt_regs {
+ 	unsigned int syscall_compat; /* 0: native, 1: int80, 2: SYSENTER */
+ 	unsigned int ia32_arg6;
  	struct kw_x64_regs x86;
 +#ifdef CONFIG_WASM_RV64
 +	/*
@@ -186,7 +187,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  
  #ifdef CONFIG_WASM_X86
  #define pt_regs_is_x86(regs)	((regs)->isa == PT_ISA_X86)
-@@ -56,10 +70,19 @@ struct pt_regs {
+@@ -58,10 +72,19 @@ struct pt_regs {
  #define user_mode(regs)			(!(regs)->kernel)
  #ifdef CONFIG_WASM_X86
  /* x86-64 rsp and rax (struct kw_x64_regs gpr[4] and gpr[0]). */
@@ -206,7 +207,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  #else
  #define instruction_pointer(regs)	((regs)->user.pc)
  #define user_stack_pointer(regs)	((regs)->user.sp)
-@@ -74,6 +97,12 @@ static inline void instruction_pointer_set(struct pt_regs *regs,
+@@ -76,6 +99,12 @@ static inline void instruction_pointer_set(struct pt_regs *regs,
  		regs->x86.rip = val;
  		return;
  	}
@@ -219,10 +220,10 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  #endif
  	regs->user.pc = val;
  }
-@@ -83,6 +112,10 @@ static inline unsigned long regs_return_value(struct pt_regs *regs)
+@@ -85,6 +114,10 @@ static inline unsigned long regs_return_value(struct pt_regs *regs)
  #ifdef CONFIG_WASM_X86
  	if (pt_regs_is_x86(regs))
- 		return regs->x86.gpr[0];
+ 		return regs->x86.is_compat ? (long)(s32)regs->x86.gpr[0] : regs->x86.gpr[0];
 +#endif
 +#ifdef CONFIG_WASM_RV64
 +	if (pt_regs_is_rv64(regs))
@@ -230,7 +231,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  #endif
  	return regs->user.x[0];
  }
-@@ -95,6 +128,12 @@ static inline void regs_set_return_value(struct pt_regs *regs,
+@@ -97,6 +130,12 @@ static inline void regs_set_return_value(struct pt_regs *regs,
  		regs->x86.gpr[0] = val;
  		return;
  	}
@@ -287,7 +288,7 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  #endif
  	regs->user.x[0] = regs->orig_x0;
  }
-@@ -79,6 +85,17 @@ static inline void syscall_get_arguments(struct task_struct *task,
+@@ -89,6 +95,17 @@ static inline void syscall_get_arguments(struct task_struct *task,
  		args[5] = regs->x86.gpr[9];	/* r9 */
  		return;
  	}
@@ -305,7 +306,7 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  #endif
  	args[0] = regs->orig_x0;
  	args[1] = regs->user.x[1];
-@@ -102,6 +119,18 @@ static inline void syscall_set_arguments(struct task_struct *task,
+@@ -123,6 +140,18 @@ static inline void syscall_set_arguments(struct task_struct *task,
  		regs->x86.gpr[9] = args[5];
  		return;
  	}
@@ -324,10 +325,10 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  #endif
  	regs->orig_x0 = args[0];
  	regs->user.x[0] = args[0];
-@@ -117,6 +146,10 @@ static inline int syscall_get_arch(struct task_struct *task)
- #ifdef CONFIG_WASM_X86
- 	if (test_tsk_thread_flag(task, TIF_X86))
- 		return AUDIT_ARCH_X86_64;
+@@ -141,6 +170,10 @@ static inline int syscall_get_arch(struct task_struct *task)
+ 			task_pt_regs(task)->syscall_compat) ?
+ 			       AUDIT_ARCH_I386 :
+ 			       AUDIT_ARCH_X86_64;
 +#endif
 +#ifdef CONFIG_WASM_RV64
 +	if (test_tsk_thread_flag(task, TIF_RV64))
@@ -338,12 +339,12 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
 diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
 --- a/arch/wasm/include/asm/thread_info.h
 +++ b/arch/wasm/include/asm/thread_info.h
-@@ -55,5 +55,8 @@ void arch_setup_new_exec(void);
- /* CONFIG_WASM_X86: the task runs x86-64 code (set at exec, asm/elf.h) */
+@@ -56,5 +56,8 @@ void arch_setup_new_exec(void);
+ #define TIF_IA32		20
  #define TIF_X86			19
  #define _TIF_X86		(1 << TIF_X86)
 +/* CONFIG_WASM_RV64: the task runs riscv64 code (set at exec, asm/elf.h) */
-+#define TIF_RV64		20
++#define TIF_RV64		21
 +#define _TIF_RV64		(1 << TIF_RV64)
  
  #endif /* _ASM_WASM_THREAD_INFO_H */
@@ -369,7 +370,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
  #include <asm/hwcap.h>
  #include <asm/kw_emu.h>
  
-@@ -175,6 +176,11 @@ static int c_show(struct seq_file *m, void *v)
+@@ -178,6 +179,11 @@ static int c_show(struct seq_file *m, void *v)
  	/* x86's format for an x86 task (x86_cpu.c). */
  	if (test_thread_flag(TIF_X86))
  		return x86_cpuinfo_show(m, cpu_id);
@@ -414,10 +415,10 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #include <asm/wasm.h>
  #include <asm/x86.h>
 +#include <asm/rv64.h>
+ #include <asm/ldt.h>
  
  #ifdef CONFIG_SMP
- /*
-@@ -442,6 +443,16 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -454,6 +455,16 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  			x86_copy_thread(childregs, args);
  			goto user_done;
  		}
@@ -434,13 +435,14 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #endif
  		childregs->user.x[0] = 0; /* child returns 0 */
  		if (args->stack)
-@@ -517,6 +528,16 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+@@ -529,6 +540,17 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  		x86_start_thread(regs, pc, sp);
  		return;
  	}
 +#ifdef CONFIG_WASM_RV64
 +	if (test_thread_flag(TIF_RV64)) {
 +		regs->isa = PT_ISA_RV64;
++		regs->syscall_compat = 0;
 +		memset(&regs->rv, 0, sizeof(regs->rv));
 +		regs->rv.pc = pc;
 +		regs->rv.x[2] = sp;
@@ -449,9 +451,9 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 +	}
 +#endif
  	regs->isa = PT_ISA_ARM64;
+ 	regs->syscall_compat = 0;
  #endif
- 	memset(&regs->user, 0, sizeof(regs->user));
-@@ -535,6 +556,12 @@ void show_regs(struct pt_regs *regs)
+@@ -548,6 +570,12 @@ void show_regs(struct pt_regs *regs)
  		x86_show_regs(regs);
  		return;
  	}
@@ -927,15 +929,15 @@ diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -23,6 +23,7 @@
+@@ -24,6 +24,7 @@
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
  #include <asm/x86.h>
 +#include <asm/rv64.h>
+ #include <asm/unistd_32_ia32.h>
  
  /*
-  * Instructions per slice; timers, host IRQs and the host yield are checked
-@@ -94,7 +95,7 @@ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+@@ -87,7 +88,7 @@ static void do_user_trap(struct pt_regs *regs, int signo, int code,
  	if (show_unhandled_signals && unhandled_signal(current, signo))
  		pr_info_ratelimited("%s[%d]: unhandled trap sig=%d pc=%llx addr=%lx insn=%llx\n",
  				    current->comm, task_pid_nr(current), signo,
@@ -944,7 +946,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  				    (unsigned long long)wasm_kw_cpu->ev.insn);
  	force_sig_fault(signo, code, (void __user *)addr);
  	local_irq_disable();
-@@ -234,8 +235,8 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+@@ -223,8 +224,8 @@ static void a64_user_mode_loop(struct pt_regs *regs)
  		switch (ev) {
  		case KW_EV_SYSCALL:
  			do_syscall(regs);
@@ -955,7 +957,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  				return;
  			break;
  		case KW_EV_FAULT:
-@@ -524,6 +525,95 @@ void x86_user_mode_loop(struct pt_regs *regs)
+@@ -548,6 +549,95 @@ void x86_user_mode_loop(struct pt_regs *regs)
  }
  #endif /* CONFIG_WASM_X86 */
  
@@ -1051,7 +1053,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  /*
   * The "return to user" path of every user task: the loop of its ISA,
   * then the other one's when an execve() changed it.
-@@ -536,6 +626,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -560,6 +650,12 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  			x86_user_mode_loop(regs);
  			continue;
  		}
@@ -1067,7 +1069,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
 --- a/arch/wasm/mm/sigpage.c
 +++ b/arch/wasm/mm/sigpage.c
-@@ -134,6 +134,11 @@ static int __init sigpage_init(void)
+@@ -266,6 +266,11 @@ static int __init sigpage_init(void)
  	insn = page_address(sigpage);
  	insn[0] = 0xd2801168;	/* mov x8, #139 (__NR_rt_sigreturn) */
  	insn[1] = 0xd4000001;	/* svc #0 */
