@@ -67,6 +67,7 @@ fn intConv(s: c.St, inst: u32) c.Error!c.Exit {
     const opcode = c.bits(inst, 18, 16);
     const d = c.rd(inst);
     const n = c.rn(inst);
+    if (inst == (inst & 0x3ff) | 0x1e7e_0000) return fjcvtzs(s, d, n);
     if (opcode == 6 or opcode == 7) {
         // FMOV (general): to general register (6) or from it (7)
         const to_gpr = opcode == 6;
@@ -371,4 +372,42 @@ test "a64 fp: encodings outside ARMv8.0 FP stay ILLEGAL, results zero the V regi
     _ = m.run(1);
     try t.expectEqual(@as(u128, 0x7fc0_0000), m.regs.v[0]);
     try t.expectEqual(c.FPSR_IOC, m.regs.fpsr);
+}
+
+/// FJCVTZS (FEAT_JSCVT): Wd = Dn converted as JavaScript's ToInt32 does
+/// (rounded towards zero, modulo 2^32); NZCV = 0Z00 with Z set when the
+/// conversion was exact (no fraction, in the int32 range, not -0, not NaN or
+/// infinity).
+fn fjcvtzs(s: c.St, d: u32, n: u32) c.Exit {
+    const b = c.vd(s, n);
+    const e: i32 = @intCast((b >> 52) & 0x7ff);
+    const neg = b >> 63 != 0;
+    var r: u32 = 0;
+    var exact = false;
+    if (e == 0x7ff) {
+        r = 0; // NaN, infinity
+    } else if (e == 0) {
+        exact = b << 1 == 0 and !neg; // +0 exact, -0 and subnormals not
+    } else {
+        const mant: u64 = (b & 0x000f_ffff_ffff_ffff) | (1 << 52);
+        const sh = e - 1075; // value = mant * 2^sh
+        var int: u64 = 0;
+        var frac = false;
+        if (sh >= 0) {
+            int = if (sh >= 64) 0 else mant << @intCast(sh);
+        } else if (sh > -64) {
+            int = mant >> @intCast(-sh);
+            frac = mant & ((@as(u64, 1) << @intCast(-sh)) - 1) != 0;
+        } else {
+            frac = true;
+        }
+        const lo: u32 = @truncate(int);
+        r = if (neg) 0 -% lo else lo;
+        const in_range = if (sh >= 11) false else if (neg) int <= 0x8000_0000 else int <= 0x7fff_ffff;
+        exact = !frac and in_range;
+        if (frac or !in_range) s.r.fpsr |= c.FPSR_IXC;
+    }
+    c.setX(s, d, r);
+    s.r.nzcv = if (exact) c.Z else 0;
+    return .next;
 }

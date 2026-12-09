@@ -123,7 +123,8 @@ fn condSelect(s: c.St, inst: u32) c.Exit {
 
 fn oneSource(s: c.St, inst: u32) c.Exit {
     const sf = c.bit(inst, 31);
-    if (c.bit(inst, 29) or c.bits(inst, 20, 16) != 0) return c.ill(s, inst); // PAC (opcode2 = 1), unallocated
+    if (!c.bit(inst, 29) and sf and c.bits(inst, 20, 16) == 1) return pacOne(s, inst);
+    if (c.bit(inst, 29) or c.bits(inst, 20, 16) != 0) return c.ill(s, inst); // unallocated
     const a = c.reg(s, sf, c.rn(inst));
     const r: u64 = switch (c.bits(inst, 15, 10)) {
         0 => if (sf) @bitReverse(a) else @bitReverse(@as(u32, @truncate(a))), // RBIT
@@ -135,6 +136,38 @@ fn oneSource(s: c.St, inst: u32) c.Exit {
         else => return c.ill(s, inst),
     };
     c.setR(s, sf, c.rd(inst), r);
+    return .next;
+}
+
+/// FEAT_PAuth data processing (1 source) with the keys switched off:
+/// PACIA..PACDB(Z) and AUTIA..AUTDB(Z) leave Xd as it is; XPACI/XPACD strip
+/// the PAC field (bits 63..48 for an instruction address, 55..48 for data
+/// under TBI) to copies of bit 55.
+fn pacOne(s: c.St, inst: u32) c.Exit {
+    const op = c.bits(inst, 15, 10);
+    const d = c.rd(inst);
+    switch (op) {
+        0...7 => {}, // PACIA, PACIB, PACDA, PACDB, AUTIA, AUTIB, AUTDA, AUTDB
+        8...15 => if (c.rn(inst) != 31) return c.ill(s, inst), // the Z forms
+        16, 17 => {
+            if (c.rn(inst) != 31) return c.ill(s, inst);
+            const v = c.xr(s, d);
+            const hi: u64 = if (op == 16) 0xffff_0000_0000_0000 else 0x00ff_0000_0000_0000;
+            c.setX(s, d, if (v & (1 << 55) != 0) v | hi else v & ~hi);
+        },
+        else => return c.ill(s, inst),
+    }
+    return .next;
+}
+
+/// PACGA with no key to speak of: a fixed mix of Xn and Xm|SP in bits
+/// 63..32, bits 31..0 zero (only its consistency matters to the guest).
+fn pacga(s: c.St, inst: u32) c.Exit {
+    var h: u64 = c.xr(s, c.rn(inst)) ^ (c.xsp(s, c.rm(inst)) *% 0x9e37_79b9_7f4a_7c15);
+    h ^= h >> 31;
+    h *%= 0xbf58_476d_1ce4_e5b9;
+    h ^= h >> 29;
+    c.setX(s, c.rd(inst), h & 0xffff_ffff_0000_0000);
     return .next;
 }
 
@@ -163,7 +196,8 @@ fn twoSource(s: c.St, inst: u32) c.Exit {
         3 => sdiv(sf, a, b),
         8, 9, 10, 11 => c.shiftReg(sf, a, @intCast(c.bits(inst, 11, 10)), @truncate(if (sf) b & 63 else b & 31)), // LSLV, LSRV, ASRV, RORV
         16...23 => return @import("crypto.zig").crc32(s, inst), // CRC32B/H/W/X, CRC32CB/CH/CW/CX
-        else => return c.ill(s, inst), // MTE, PACGA
+        12 => if (sf) return pacga(s, inst) else return c.ill(s, inst), // PACGA
+        else => return c.ill(s, inst), // MTE
     };
     c.setR(s, sf, c.rd(inst), r);
     return .next;

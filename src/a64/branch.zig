@@ -55,7 +55,7 @@ fn condBranch(s: c.St, inst: u32) c.Exit {
 
 fn branchReg(s: c.St, inst: u32) c.Exit {
     // opc<24:21> op2<20:16> = 11111, op3<15:10> = 0, op4<4:0> = 0
-    if (inst & 0x001f_fc1f != 0x001f_0000) return c.ill(s, inst);
+    if (inst & 0x001f_fc1f != 0x001f_0000) return pacBranch(s, inst);
     const target = c.xr(s, c.rn(inst));
     switch (c.bits(inst, 24, 21)) {
         0 => {}, // BR
@@ -63,6 +63,25 @@ fn branchReg(s: c.St, inst: u32) c.Exit {
         2 => {}, // RET
         else => return c.ill(s, inst),
     }
+    return c.jump(s, target);
+}
+
+/// FEAT_PAuth branch forms with the keys switched off (iDroid's ikernel runs
+/// arm64e code with PR_PAC_SET_ENABLED_KEYS = 0, so an authentication never
+/// fails and leaves the pointer as it is): BRAA/BRAB/BRAAZ/BRABZ = BR,
+/// BLRAA/BLRAB/BLRAAZ/BLRABZ = BLR, RETAA/RETAB = RET. ERETAA/ERETAB stay ILLEGAL.
+fn pacBranch(s: c.St, inst: u32) c.Exit {
+    if (c.bits(inst, 20, 16) != 31 or c.bits(inst, 15, 11) != 1) return c.ill(s, inst);
+    const opc = c.bits(inst, 24, 21);
+    const m = c.rd(inst); // op4: Rm (the modifier) or 11111
+    switch (opc) {
+        0, 1 => if (m != 31) return c.ill(s, inst), // BRAAZ/BRABZ, BLRAAZ/BLRABZ
+        2 => if (c.rn(inst) != 31 or m != 31) return c.ill(s, inst), // RETAA/RETAB
+        8, 9 => {}, // BRAA/BRAB, BLRAA/BLRAB (Rm|SP modifier)
+        else => return c.ill(s, inst),
+    }
+    const target = c.xr(s, if (opc == 2) 30 else c.rn(inst));
+    if (opc == 1 or opc == 9) s.r.x[30] = s.r.pc +% 4;
     return c.jump(s, target);
 }
 

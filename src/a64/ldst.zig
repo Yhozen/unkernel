@@ -26,6 +26,7 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (inst & 0x3b00_0000 == 0x1800_0000) return literal(s, inst);
     if (inst & 0x3800_0000 == 0x2800_0000) return pair(s, inst);
     if (inst & 0x3800_0000 == 0x3800_0000) return single(s, inst);
+    if (inst & 0x3f20_0c00 == 0x1900_0000) return rcpc2(s, inst);
     return c.ill(s, inst);
 }
 
@@ -147,6 +148,51 @@ inline fn writeback(s: c.St, idx: u32, n: u32, base: u64, off: u64) void {
 
 const Mode = enum { uimm, unscaled, post, unpriv, pre, regoff };
 
+/// LDRAA/LDRAB (`11 111 0 00 M S 1 imm9 W 1 Rn Rt`) with the keys switched
+/// off: LDR Xt, [Xn|SP, #(S:imm9) << 3]{!}.
+fn ldra(s: c.St, inst: u32) c.Error!c.Exit {
+    if (inst & 0xff20_0400 != 0xf820_0400) return c.ill(s, inst);
+    const n = c.rn(inst);
+    const off = c.sextN((@as(u64, c.bits(inst, 22, 22)) << 9 | c.bits(inst, 20, 12)) << 3, 13);
+    const va = c.xsp(s, n) +% off;
+    const v = try c.load(s, u64, va);
+    if (c.bit(inst, 11)) c.setXsp(s, n, va);
+    c.setX(s, c.rd(inst), v);
+    return .next;
+}
+
+/// FEAT_LRCPC2: LDAPUR*/STLUR* (`size 011001 opc 0 imm9 00 Rn Rt`), the
+/// unscaled-offset load-acquire (RCpc) and store-release.
+fn rcpc2(s: c.St, inst: u32) c.Error!c.Exit {
+    const size: u2 = @intCast(c.bits(inst, 31, 30));
+    const opc = c.bits(inst, 23, 22);
+    const t = c.rd(inst);
+    const va = c.xsp(s, c.rn(inst)) +% c.sextN(c.bits(inst, 20, 12), 9);
+    if (opc == 0) { // STLUR
+        c.barrier(s);
+        const v = c.xr(s, t);
+        switch (size) {
+            0 => try c.store(s, u8, va, @truncate(v)),
+            1 => try c.store(s, u16, va, @truncate(v)),
+            2 => try c.store(s, u32, va, @truncate(v)),
+            3 => try c.store(s, u64, va, v),
+        }
+        return .next;
+    }
+    if (opc >= 2 and size == 3) return c.ill(s, inst);
+    if (opc == 3 and size == 2) return c.ill(s, inst);
+    const raw = try loadN(s, size, va);
+    c.barrier(s);
+    const bitsz: u7 = @as(u7, 8) << size;
+    const r: u64 = switch (opc) {
+        1 => raw,
+        2 => c.sextN(raw, bitsz), // LDAPURS* to 64 bits
+        else => c.sextN(raw, bitsz) & 0xffff_ffff, // LDAPURS* to 32 bits
+    };
+    c.setX(s, t, r);
+    return .next;
+}
+
 fn single(s: c.St, inst: u32) c.Error!c.Exit {
     // Atomic memory operations (FEAT_LSE): bit 24 = 0, bit 21 = 1, bits 11..10 = 00.
     if (inst & 0x0120_0c00 == 0x0020_0000) return lse.atomicOp(s, inst);
@@ -156,7 +202,7 @@ fn single(s: c.St, inst: u32) c.Error!c.Exit {
         2 => .unpriv,
         3 => .pre,
         else => unreachable,
-    } else if (c.bits(inst, 11, 10) == 2) .regoff else return c.ill(s, inst); // LDRAA/LDRAB
+    } else if (c.bits(inst, 11, 10) == 2) .regoff else return ldra(s, inst);
     if (c.bit(inst, 25)) return c.ill(s, inst);
     const size = c.bits(inst, 31, 30);
     const opc = c.bits(inst, 23, 22);

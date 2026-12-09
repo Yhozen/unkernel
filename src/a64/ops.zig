@@ -615,6 +615,17 @@ fn branch(inst: u32, pc: u64) Decoded {
         return generic(inst, pc, false);
     }
     if (inst & 0xfe00_0000 == 0xd600_0000) { // BR, BLR, RET
+        if (bits(inst, 20, 16) == 31 and bits(inst, 15, 11) == 1) { // PAC forms, keys off (branch.zig pacBranch)
+            const m = c.rd(inst);
+            return switch (bits(inst, 24, 21)) {
+                0 => if (m == 31) ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
+                1 => if (m == 31) ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
+                2 => if (m == 31 and c.rn(inst) == 31) ends(mk(.br, 0, xz(30), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
+                8 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+                9 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+                else => generic(inst, pc, true),
+            };
+        }
         if (inst & 0x001f_fc1f != 0x001f_0000) return generic(inst, pc, true);
         return switch (bits(inst, 24, 21)) {
             0, 2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),

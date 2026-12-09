@@ -207,6 +207,9 @@ uint32_t kw_abi_version(void);
 #define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
 					   needs KW_ISA_SHA2: kw_set_isa drops it without */
 #define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
+#define KW_ISA_LRCPC	(1ULL << 8)	/* LDAPR, LDAPUR, STLUR (HWCAP_LRCPC, HWCAP_ILRCPC) */
+#define KW_ISA_JSCVT	(1ULL << 9)	/* FJCVTZS (HWCAP_JSCVT) */
+#define KW_ISA_PAUTH	(1ULL << 10)	/* FEAT_PAuth with the keys off (HWCAP_PACA, HWCAP_PACG) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);

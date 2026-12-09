@@ -61,6 +61,8 @@ pub const Op = enum(u4) { add = 0, clr = 1, eor = 2, set = 3, smax = 4, smin = 5
 pub fn atomicOp(s: c.St, inst: u32) c.Error!c.Exit {
     if (!c.has(s, .lse) or c.bit(inst, 26) or c.bit(inst, 25)) return c.ill(s, inst);
     const opc = c.bits(inst, 14, 12);
+    // LDAPR/LDAPRB/LDAPRH (FEAT_LRCPC): `size 111000 1 0 1 11111 1 100 00 Rn Rt`, as LDAR.
+    if (inst & 0x3fff_fc00 == 0x38bf_c000) return @import("excl.zig").loadAcquire(s, @intCast(c.bits(inst, 31, 30)), c.rn(inst), c.rd(inst));
     const op: Op = if (!c.bit(inst, 15)) @enumFromInt(opc) else if (opc == 0) .swp else return c.ill(s, inst);
     return ldOp(s, @intCast(c.bits(inst, 31, 30)), op, c.rm(inst), c.rn(inst), c.rd(inst));
 }
