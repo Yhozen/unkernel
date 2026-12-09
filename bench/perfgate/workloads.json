@@ -78,7 +78,7 @@
    "name": "icall",
    "kernel": true,
    "target": 0.8,
-   "known": "150–195 run entries per Minsn in the gate's short run (~48 in a 30 M-iteration run, boot excluded; 1300 before 100a24b); per guest instruction as cheap as call (14.6 insns/iteration vs 10): no pathology left, the cost is the per-hop checked entry and stack TLB checks (Dec 9)"
+   "note": "steady state (x4 minus x1): 5 run entries per Minsn, healthy; the 150–195 counted before 332b7f1 were warm-up. Before: 150–195 run entries per Minsn in the gate's short run (~48 in a 30 M-iteration run, boot excluded; 1300 before 100a24b); per guest instruction as cheap as call (14.6 insns/iteration vs 10): no pathology left, the cost is the per-hop checked entry and stack TLB checks (Dec 9)"
   },
   {
    "name": "mulwide",
@@ -107,7 +107,7 @@
    "name": "ifjoin",
    "kernel": true,
    "target": 0.8,
-   "known": "after the lastslot fix (100a24b): 6.8 ns, ~820 run entries per Minsn (was 245 000, 31.5 ns); still above the limit (Dec 9)"
+   "note": "steady state (x4 minus x1): 8.8 run entries per Minsn, healthy (the ~820 counted before were warm-up: a fixed 33 k side exits while the region forms). After the lastslot fix (100a24b): 6.8 ns, ~820 run entries per Minsn (was 245 000, 31.5 ns); still above the limit (Dec 9)"
   },
   {
    "name": "callret",

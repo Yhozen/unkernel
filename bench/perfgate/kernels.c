@@ -73,7 +73,8 @@ int main(int argc, char **argv) {
 	if (argc < 2) { for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) printf("%s\n", T[i].name); return 0; }
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
 		if (strcmp(argv[1], T[i].name) && strcmp(argv[1], "all")) continue;
-		long n = argc > 2 ? atol(argv[2]) : T[i].iters;
+		// "xK": K times the default (the gate's structural check uses x1 and x4 to subtract warm-up).
+		long n = argc > 2 ? (argv[2][0] == 'x' ? T[i].iters * atol(argv[2] + 1) : atol(argv[2])) : T[i].iters;
 		T[i].f(n / 100, argc); // warm-up (and, in the guest, the JIT threshold)
 		double t = now();
 		uint64_t s = T[i].f(n, argc);

@@ -82,9 +82,12 @@ async function guestVM(kernelPath, cmds, perCmd) {
 
 // kwemu-stats words (see js/cli.ts printKwemuStats and src/emu/kwemu.zig JitStats).
 const nk = 192, jxBase = 11 + 2 * nk + 2 + 40, hbBase = 13 + nk;
-function structural(k0, k1) {
-	const d = (i) => Number(k1.words[i] ?? 0) - Number(k0.words[i] ?? 0);
-	const ins = Math.max(1, Number(k1.icount) - Number(k0.icount)), m = ins / 1e6;
+// structural(k0, k1): counter deltas of one run; with k2, k3 (the same kernel at 4x its iterations) the
+// marginal rate (x4 minus x1), so warm-up and region formation (a fixed cost) drop out.
+function structural(k0, k1, k2, k3) {
+	const one = (a, b, i) => Number(b.words[i] ?? 0) - Number(a.words[i] ?? 0);
+	const d = (i) => (k2 ? one(k2, k3, i) - one(k0, k1, i) : one(k0, k1, i));
+	const ins = Math.max(1, k2 ? Number(k3.icount) - Number(k2.icount) - (Number(k1.icount) - Number(k0.icount)) : Number(k1.icount) - Number(k0.icount)), m = ins / 1e6;
 	return { minsn: +m.toFixed(1), entries_per_minsn: +(d(jxBase) / m).toFixed(1), chain_left_per_minsn: +(d(hbBase + 161) / m).toFixed(1), v2_xfer_per_minsn: +(d(hbBase + 162) / m).toFixed(1),
 		compiled_pct: +(100 * d(11 + nk) / ins).toFixed(2), handbacks: d(12 + nk) };
 }
@@ -144,9 +147,13 @@ if (suspects.length && cfg.noise.confirm_rounds) {
 
 let structuralRows = null;
 if (args["stats-kernel"]) {
-	const outs = await guestVM(args["stats-kernel"], W.map(guestCmd), (vm) => JSON.parse(JSON.stringify(vm.stats().kwemu, (k, v) => (typeof v === "bigint" ? Number(v) : v))));
+	// A kernel runs three times: x1 (forms its regions; not counted), then x1 and x4, both warm.
+	const sc = W.flatMap((w) => (w.kernel ? [`${guestCmd(w)} x1`, `${guestCmd(w)} x1`, `${guestCmd(w)} x4`] : [guestCmd(w)]));
+	const raw = await guestVM(args["stats-kernel"], sc, (vm) => JSON.parse(JSON.stringify(vm.stats().kwemu, (k, v) => (typeof v === "bigint" ? Number(v) : v))));
+	let j = 0;
+	const outs = W.map((w) => (w.kernel ? (j++, { delta: [...raw[j++].delta, ...raw[j++].delta] }) : raw[j++]));
 	structuralRows = outs.map(({ delta }, i) => {
-		const s = structural(delta[0], delta[1]), why = [];
+		const s = structural(...delta), why = [];
 		if (W[i].structural === false) return s;
 		const lim = { ...cfg.structural, ...(W[i].structural || {}) };
 		if (s.minsn >= 1) {

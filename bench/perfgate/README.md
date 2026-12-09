@@ -6,7 +6,11 @@ Same static x86-64 binaries natively on this host and in the guest; `ratio = nat
 1. **Structural counters** (with a `kernel/build.sh stats` kernel, `--stats-kernel`): per million guest
    instructions, entries from `run` into compiled code and chained exits that fell back to `run`, and the
    compiled share. Not timing, so no noise: a hot exit that is not chained shows as ~1 entry per iteration
-   (ifjoin: 245 000 per Minsn against 6–10 for a healthy loop).
+   (ifjoin: 245 000 per Minsn against 6–10 for a healthy loop). Each kernel runs three times in the stats
+   VM — x1 (forms its regions, not counted), x1, x4 — and the rates are the marginal ones (x4 minus x1), so
+   warm-up drops out: a healthy loop shows ~5 run entries per Minsn (the timer), a per-iteration leave
+   still scales with the iterations. (Before this, icall and ifjoin counted 150–820 per Minsn, all warm-up:
+   a fixed ~33 k side exits while ifjoin's region forms.)
 2. **Static scan** of the JIT's modules (`dumpjit.mjs` + `wasmscan.mjs`): loops whose first statement calls
    the lazy-flags helper, helper calls inside loops. Advisory (pattern-based).
 3. **Timed ratio to native**, interleaved round by round, median over rounds, spread = MAD/median of both
