@@ -159,7 +159,9 @@ if (args["stats-kernel"]) {
 	});
 }
 
-for (const r of rows) { const w = W.find((x) => x.name === r.name); if (w.known && r.fail.length && !r.fail.some((f) => f.startsWith("round"))) { r.known = w.known; r.knownFail = r.fail; r.fail = []; } }
+// Only the structural limits are excused: a known workload still fails on a wrong result, its floor
+// or a timed regression against its baseline (a fix must not silently come undone).
+for (const r of rows) { const w = W.find((x) => x.name === r.name); if (w.known) { r.known = w.known; r.knownFail = r.fail.filter((f) => f.startsWith("structural")); r.fail = r.fail.filter((f) => !f.startsWith("structural")); } }
 const pct = (x) => (100 * x).toFixed(1) + "%";
 const lines = ["| workload | native ns | guest ns | % of native | target | spread | baseline | verdict |", "|---|---:|---:|---:|---:|---:|---:|---|"];
 for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.nativeNoise ? "ok (ratio low, guest time unchanged: native noise)" : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
@@ -170,7 +172,7 @@ if (args["write-baseline"]) writeFileSync(args["write-baseline"], JSON.stringify
 // Known pathologies (workloads.json "known") are reported, not failed, until fixed: as Horizon's gate
 // takes --known-failures for harnesses that already fail on the integration branch.
 const failed = rows.filter((r) => r.fail.length);
-const known = rows.filter((r) => r.known);
+const known = rows.filter((r) => r.known && r.knownFail.length);
 if (known.length) console.log("\nknown (not failing): " + known.map((r) => `${r.name}: ${r.knownFail.join("; ")} [${r.known}]`).join("\n  "));
 console.log(failed.length ? `\nperfgate: FAIL (${failed.map((r) => r.name).join(", ")})` : "\nperfgate: pass");
 process.exit(failed.length ? 1 : 0);
