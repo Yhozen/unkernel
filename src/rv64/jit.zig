@@ -106,6 +106,7 @@ fn native(o: Op) bool {
         .addi, .addiw, .andi, .ori, .xori, .slti, .sltiu, .slli, .srli, .srai, .slliw, .srliw, .sraiw, .li, .nop => true,
         .add, .sub, .and_, .or_, .xor_, .sll, .srl, .sra, .slt, .sltu, .addw, .subw, .sllw, .srlw, .sraw => true,
         .mul, .mulw, .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw => true,
+        .mulh, .mulhu, .mulhsu => true,
         .lb, .lh, .lw, .ld, .lbu, .lhu, .lwu, .sb, .sh, .sw, .sd => true,
         .beq_x, .bne_x, .blt_x, .bge_x, .bltu_x, .bgeu_x, .jal_c, .beq, .bne, .blt, .bge, .bltu, .bgeu, .jal, .jalr, .goto => true,
         else => false,
@@ -117,7 +118,7 @@ pub fn usage(o: Op) Use {
         .addi, .addiw, .andi, .ori, .xori, .slti, .sltiu, .slli, .srli, .srai, .slliw, .srliw, .sraiw => .{ .read = bit(o.rs1), .write = bit(o.rd) },
         .li, .jal_c, .jal => .{ .write = bit(o.rd) },
         .nop, .goto => .{},
-        .add, .sub, .and_, .or_, .xor_, .sll, .srl, .sra, .slt, .sltu, .addw, .subw, .sllw, .srlw, .sraw, .mul, .mulw, .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw => .{ .read = bit(o.rs1) | bit(o.rs2), .write = bit(o.rd) },
+        .add, .sub, .and_, .or_, .xor_, .sll, .srl, .sra, .slt, .sltu, .addw, .subw, .sllw, .srlw, .sraw, .mul, .mulw, .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw, .mulh, .mulhu, .mulhsu => .{ .read = bit(o.rs1) | bit(o.rs2), .write = bit(o.rd) },
         .lb, .lh, .lw, .ld, .lbu, .lhu, .lwu => .{ .read = bit(o.rs1), .write = bit(o.rd) },
         .sb, .sh, .sw, .sd => .{ .read = bit(o.rs1) | bit(o.rs2) },
         .beq_x, .bne_x, .blt_x, .bge_x, .bltu_x, .bgeu_x, .beq, .bne, .blt, .bge, .bltu, .bgeu => .{ .read = bit(o.rs1) | bit(o.rs2) },
@@ -148,6 +149,79 @@ fn binop(e: *Emit, opc: u8) void {
 fn w32(e: *Emit, r: u8) void {
     get(e, r);
     e.op(W.i32_wrap);
+}
+
+/// x[r] & 0xffff_ffff or x[r] >> 32.
+fn half(e: *Emit, r: u8, high: bool) void {
+    get(e, r);
+    if (high) {
+        e.k64(32);
+        e.op(W.i64_shr_u);
+    } else {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+    }
+}
+
+/// Push the high 64 bits of the 128-bit product (MULH, MULHU, MULHSU) from
+/// 32-bit halves: hu = a1 b1 + (a0 b1 >> 32) + (a1 b0 >> 32) + (mid >> 32),
+/// mid = (a0 b0 >> 32) + (a0 b1 & m) + (a1 b0 & m); the signed forms subtract
+/// b when a < 0 (MULH, MULHSU) and a when b < 0 (MULH).
+fn mulHigh(e: *Emit, o: Op) void {
+    const a = o.rs1;
+    const b = o.rs2;
+    half(e, a, false);
+    half(e, b, true);
+    e.op(W.i64_mul);
+    e.set(l_t); // a0 b1
+    half(e, a, true);
+    half(e, b, false);
+    e.op(W.i64_mul);
+    e.set(l_t + 1); // a1 b0
+    half(e, a, true);
+    half(e, b, true);
+    e.op(W.i64_mul);
+    e.get(l_t);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    e.get(l_t + 1);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    half(e, a, false);
+    half(e, b, false);
+    e.op(W.i64_mul);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.get(l_t);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.op(W.i64_add);
+    e.get(l_t + 1);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.op(W.i64_add);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    if (o.h == .mulh or o.h == .mulhsu) {
+        // - (a < 0 ? b : 0)
+        get(e, b);
+        get(e, a);
+        e.k64(63);
+        e.op(W.i64_shr_s);
+        e.op(W.i64_and);
+        e.op(W.i64_sub);
+    }
+    if (o.h == .mulh) {
+        get(e, a);
+        get(e, b);
+        e.k64(63);
+        e.op(W.i64_shr_s);
+        e.op(W.i64_and);
+        e.op(W.i64_sub);
+    }
 }
 
 /// Push the result of a RISC-V division or remainder (no traps: x / 0 and
@@ -351,6 +425,10 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         },
         .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw => {
             divide(e, o);
+            set(e, o.rd);
+        },
+        .mulh, .mulhu, .mulhsu => {
+            mulHigh(e, o);
             set(e, o.rd);
         },
         .lb, .lh, .lw, .ld, .lbu, .lhu, .lwu => {
