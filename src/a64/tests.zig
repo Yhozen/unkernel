@@ -505,7 +505,6 @@ test "a64 simd_move, simd_ldst: reserved encodings raise ILLEGAL" {
         0x0e011c00, // ins (general), Q = 0
         0x4e013c00, // umov x, .b
         0x0e042c00, // smov w, .s
-        0x0f00fc00, // fmov .4h (FEAT_FP16)
         0x2f00f400, // fmov .1d (Q = 0)
         0x5e010c00, // scalar copy, imm4 != 0
         0x0e000400, // dup, imm5 = 00000

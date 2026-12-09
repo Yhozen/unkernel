@@ -134,7 +134,13 @@ pub fn expandImm(op: bool, cmode: u4, imm8: u8, q: bool) ?u64 {
 }
 
 fn modifiedImm(s: c.St, inst: u32) c.Exit {
-    if (c.bit(inst, 11)) return c.ill(s, inst); // o2: FMOV (half), FEAT_FP16
+    if (c.bit(inst, 11)) { // o2: FMOV (vector, half), FEAT_FP16
+        if (c.bit(inst, 29) or c.bits(inst, 15, 12) != 0b1111) return c.ill(s, inst);
+        const imm8h: u8 = @intCast((c.bits(inst, 18, 16) << 5) | c.bits(inst, 9, 5));
+        const h: u64 = c.replicate(@import("fparith.zig").expandImm(u16, imm8h), 16);
+        c.setVec(s, c.rd(inst), c.bit(inst, 30), c.v128(h, h));
+        return .next;
+    }
     const q = c.bit(inst, 30);
     const op = c.bit(inst, 29);
     const cmode: u4 = @intCast(c.bits(inst, 15, 12));

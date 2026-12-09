@@ -36,7 +36,9 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (inst & 0x9f20_0c00 == 0x0e20_0000) return long.threeDiff(s, inst, false);
     if (inst & 0x9f80_0400 == 0x0f00_0400) return shift.shiftImm(s, inst, false); // immh != 0 (else modified immediate)
     if (inst & 0x9f00_0400 == 0x0f00_0000) return long.indexed(s, inst, false);
-    return c.ill(s, inst); // three same extra, FP16 three same / two-reg misc, unallocated
+    if (inst & 0x9f60_c400 == 0x0e40_0400) return fp.threeSameH(s, inst, false);
+    if (inst & 0x9f7e_0c00 == 0x0e78_0800) return fp.miscH(s, inst, false);
+    return c.ill(s, inst); // three same extra, unallocated
 }
 
 /// AdvSIMD scalar (op0 = 01x1): three same, three different, two-reg misc,
@@ -49,6 +51,8 @@ fn scalar(s: c.St, inst: u32) c.Exit {
     if (inst & 0xdf20_0c00 == 0x5e20_0000) return long.threeDiff(s, inst, true);
     if (inst & 0xdf80_0400 == 0x5f00_0400) return shift.shiftImm(s, inst, true);
     if (inst & 0xdf00_0400 == 0x5f00_0000) return long.indexed(s, inst, true);
+    if (inst & 0xdf60_c400 == 0x5e40_0400) return fp.threeSameH(s, inst, true);
+    if (inst & 0xdf7e_0c00 == 0x5e78_0800) return fp.miscH(s, inst, true);
     return c.ill(s, inst);
 }
 

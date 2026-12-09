@@ -24,6 +24,10 @@ const arith = @import("simd_arith.zig");
 
 const Rounding = fa.Rounding;
 
+inline fn put16(s: c.St, d: u32, v: u16) void {
+    c.setVq(s, d, v);
+}
+
 // ---- lane operations -----------------------------------------------------------
 
 /// Two-operand ops (three same, by element, pairwise, reductions); `d` is
@@ -34,6 +38,7 @@ const Bin = enum {
 };
 
 fn bin(comptime B: type, op: Bin, a: B, b: B, d: B, fc: u32, fl: *u32) B {
+    if (B == u16) return binH(op, a, b, d, fc, fl);
     const all: B = std.math.maxInt(B);
     return switch (op) {
         .add => fa.add(B, a, b, fc, fl),
@@ -76,6 +81,7 @@ const Un = union(enum) {
 const Cmp0 = enum { gt, ge, eq, le, lt };
 
 fn un(comptime B: type, op: Un, a: B, fc: u32, fl: *u32) B {
+    if (B == u16) return unH(op, a, fc, fl);
     const all: B = std.math.maxInt(B);
     const n: u7 = @bitSizeOf(B);
     return switch (op) {
@@ -354,6 +360,16 @@ pub fn scalarTwoRegMisc(s: c.St, inst: u32) c.Exit {
 /// is FEAT_FP16). The pseudocode's Reduce halves the vector recursively:
 /// op(op(e0, e1), op(e2, e3)).
 pub fn acrossLanes(s: c.St, inst: u32) c.Exit {
+    if (!c.bit(inst, 29) and !c.bit(inst, 22)) { // FP16: .4h, .8h
+        const ah = c.bit(inst, 23);
+        const oph: Bin = if (c.bits(inst, 16, 12) == 0b01100) (if (ah) .minnm else .maxnm) else (if (ah) .min else .max);
+        const eh = c.lanes(u16, c.vq(s, c.rn(inst)));
+        const fch = fpcr(s);
+        var flh: u32 = 0;
+        put16(s, c.rd(inst), reduceH(oph, eh[0..if (c.bit(inst, 30)) 8 else 4], fch, &flh));
+        raise(s, flh);
+        return .next;
+    }
     if (!c.bit(inst, 29) or !c.bit(inst, 30) or c.bit(inst, 22)) return c.ill(s, inst);
     const a = c.bit(inst, 23);
     const op: Bin = if (c.bits(inst, 16, 12) == 0b01100) (if (a) .minnm else .maxnm) else (if (a) .min else .max);
@@ -371,8 +387,21 @@ pub fn acrossLanes(s: c.St, inst: u32) c.Exit {
 /// 01101, 01111: FMAXNMP, FMINNMP, FADDP, FMAXP, FMINP (scalar): op(Vn[0],
 /// Vn[1]) of 2S or 2D. U = 0 is FEAT_FP16.
 pub fn scalarPairwise(s: c.St, inst: u32) c.Exit {
-    if (!c.bit(inst, 29)) return c.ill(s, inst);
     const a = c.bit(inst, 23);
+    if (!c.bit(inst, 29)) { // FP16: Hd from Vn.2h
+        if (c.bit(inst, 22)) return c.ill(s, inst);
+        const oph: Bin = switch (c.bits(inst, 16, 12)) {
+            0b01100 => if (a) .minnm else .maxnm,
+            0b01101 => if (a) return c.ill(s, inst) else .add,
+            0b01111 => if (a) .min else .max,
+            else => return c.ill(s, inst),
+        };
+        const eh = c.lanes(u16, c.vq(s, c.rn(inst)));
+        var flh: u32 = 0;
+        put16(s, c.rd(inst), bin(u16, oph, eh[0], eh[1], 0, fpcr(s), &flh));
+        raise(s, flh);
+        return .next;
+    }
     const op: Bin = switch (c.bits(inst, 16, 12)) {
         0b01100 => if (a) .minnm else .maxnm,
         0b01101 => if (a) return c.ill(s, inst) else .add,
@@ -407,6 +436,17 @@ pub fn shiftImm(s: c.St, inst: u32) c.Exit {
     const immh = c.bits(inst, 22, 19);
     const immhb = c.bits(inst, 22, 16);
     const dbl = immh & 0b1000 != 0;
+    if (immh & 0b1110 == 0b0010) { // FP16: fbits = 32 - immh:immb
+        const fbh: u32 = 32 - immhb;
+        const oph: Un = if (c.bits(inst, 15, 11) == 0b11100)
+            .{ .from_int = .{ .unsigned = u, .fbits = fbh } }
+        else
+            .{ .to_int = .{ .rnd = .zero, .unsigned = u, .fbits = fbh } };
+        var flh: u32 = 0;
+        c.setVq(s, c.rd(inst), mapUn(u16, oph, c.vq(s, c.rn(inst)), if (sc) 1 else if (q) 8 else 4, fpcr(s), &flh));
+        raise(s, flh);
+        return .next;
+    }
     if (!dbl and immh & 0b0100 == 0) return c.ill(s, inst);
     if (dbl and !sc and !q) return c.ill(s, inst);
     const fbits: u32 = (if (dbl) @as(u32, 128) else 64) - immhb;
@@ -442,7 +482,18 @@ pub fn indexed(s: c.St, inst: u32) c.Exit {
         0b1001 => if (u) .mulx else .mul,
         else => return c.ill(s, inst),
     };
-    if (!c.bit(inst, 23)) return c.ill(s, inst);
+    if (!c.bit(inst, 23)) {
+        if (c.bit(inst, 22)) return c.ill(s, inst); // size 01
+        // FP16: index H:L:M, Vm is Rm (V0-V15)
+        const idx: u32 = (@as(u32, @intFromBool(c.bit(inst, 11))) << 2) | (@as(u32, @intFromBool(c.bit(inst, 21))) << 1) | @intFromBool(c.bit(inst, 20));
+        const mh = c.lanes(u16, c.vq(s, c.bits(inst, 19, 16)));
+        const dh = c.rd(inst);
+        var flh: u32 = 0;
+        const rh = mapBin(u16, op, c.vq(s, c.rn(inst)), 0, c.vq(s, dh), mh[idx], if (sc) 1 else if (q) 8 else 4, fpcr(s), &flh);
+        c.setVq(s, dh, rh);
+        raise(s, flh);
+        return .next;
+    }
     const dbl = c.bit(inst, 22);
     const h: usize = @intFromBool(c.bit(inst, 11));
     const l: usize = @intFromBool(c.bit(inst, 21));
@@ -464,6 +515,87 @@ pub fn indexed(s: c.St, inst: u32) c.Exit {
     c.setVq(s, d, r);
     raise(s, fl);
     return .next;
+}
+
+
+// ---- FEAT_FP16 (half precision lanes) ------------------------------------------
+//
+// A half lane is widened exactly to single (double for the fused forms),
+// the single/double op runs, and the result is rounded once more to half
+// (exact for + - * / sqrt: 24 >= 2*11+2). FPCR.AHP and FZ do not apply to
+// FP16 arithmetic (FZ16 reads as zero). See fp.zig for the scalar forms.
+
+inline fn hfc(fc: u32) u32 {
+    return fc & ~(c.FPCR_AHP | c.FPCR_FZ);
+}
+inline fn hw(comptime W: type, a: u16, fc: u32, fl: *u32) W {
+    return fa.convert(W, u16, a, .tieeven, hfc(fc), fl);
+}
+inline fn hn(comptime W: type, r: W, fc: u32, fl: *u32) u16 {
+    return fa.convert(u16, W, r, fa.fpcrRounding(fc), hfc(fc), fl);
+}
+
+fn binH(op: Bin, a: u16, b: u16, d: u16, fc: u32, fl: *u32) u16 {
+    const f = hfc(fc);
+    switch (op) {
+        .mla, .mls, .recps, .rsqrts => return hn(u64, bin(u64, op, hw(u64, a, fc, fl), hw(u64, b, fc, fl), hw(u64, d, fc, fl), f, fl), fc, fl),
+        .cmeq, .cmge, .cmgt, .acge, .acgt => return if (bin(u32, op, hw(u32, a, fc, fl), hw(u32, b, fc, fl), 0, f, fl) != 0) 0xffff else 0,
+        else => return hn(u32, bin(u32, op, hw(u32, a, fc, fl), hw(u32, b, fc, fl), 0, f, fl), fc, fl),
+    }
+}
+
+fn unH(op: Un, a: u16, fc: u32, fl: *u32) u16 {
+    const f = hfc(fc);
+    return switch (op) {
+        .abs => fa.abs(u16, a),
+        .neg => fa.neg(u16, a),
+        .to_int => |r| @truncate(fa.toFixed(u32, hw(u32, a, fc, fl), r.fbits, r.unsigned, 16, r.rnd, f, fl)),
+        .from_int => |r| fa.fromFixed(u16, a, 16, r.fbits, r.unsigned, fa.fpcrRounding(fc), f, fl),
+        .cmp0 => if (un(u32, op, hw(u32, a, fc, fl), f, fl) != 0) 0xffff else 0,
+        else => hn(u32, un(u32, op, hw(u32, a, fc, fl), f, fl), fc, fl),
+    };
+}
+
+/// Three same (FP16), vector (`0 Q U 01110 a 10 Rm 00 opcode 1 Rn Rd`) and
+/// scalar (`01 U 11110 a 10 Rm 00 opcode 1 Rn Rd`): the single/double table
+/// with opcode 11xxx.
+pub fn threeSameH(s: c.St, inst: u32, sc: bool) c.Exit {
+    const q = c.bit(inst, 30);
+    const info = tsFp(c.bit(inst, 29), c.bit(inst, 23), 0b11000 | c.bits(inst, 13, 11)) orelse return c.ill(s, inst);
+    if (sc and !info.scalar) return c.ill(s, inst);
+    const n = c.vq(s, c.rn(inst));
+    const m = c.vq(s, c.rm(inst));
+    const d = c.rd(inst);
+    const fc = fpcr(s);
+    var fl: u32 = 0;
+    const nl: usize = if (sc) 1 else if (q) 8 else 4;
+    const r = if (info.pair) mapPair(u16, info.op, n, m, nl, fc, &fl) else mapBin(u16, info.op, n, m, c.vq(s, d), null, nl, fc, &fl);
+    c.setVq(s, d, r);
+    raise(s, fl);
+    return .next;
+}
+
+/// Two-register misc (FP16), vector (`0 Q U 01110 a 1111 00 opcode 10 Rn Rd`)
+/// and scalar (`01 U 11110 a 1111 00 opcode 10 Rn Rd`).
+pub fn miscH(s: c.St, inst: u32, sc: bool) c.Exit {
+    const q = c.bit(inst, 30);
+    const opcode = c.bits(inst, 16, 12);
+    if (opcode < 0b01100 or (opcode > 0b01111 and opcode < 0b11000)) return c.ill(s, inst);
+    const fc = fpcr(s);
+    const info = miscFp(c.bit(inst, 29), c.bit(inst, 23), opcode, fc) orelse return c.ill(s, inst);
+    if (sc and info.where == .vector) return c.ill(s, inst);
+    if (!sc and info.where == .scalar) return c.ill(s, inst);
+    var fl: u32 = 0;
+    const r = mapUn(u16, info.op, c.vq(s, c.rn(inst)), if (sc) 1 else if (q) 8 else 4, fc, &fl);
+    c.setVq(s, c.rd(inst), r);
+    raise(s, fl);
+    return .next;
+}
+
+fn reduceH(op: Bin, e: []const u16, fc: u32, fl: *u32) u16 {
+    if (e.len == 1) return e[0];
+    const h = e.len / 2;
+    return bin(u16, op, reduceH(op, e[0..h], fc, fl), reduceH(op, e[h..], fc, fl), 0, fc, fl);
 }
 
 // ---- tests ---------------------------------------------------------------------
@@ -523,14 +655,10 @@ test "a64 simd_fp: reserved and post-v8.0 encodings raise ILLEGAL" {
         0x2e217800, // FCVTL with U = 1
         0x5ea0f800, // fabs (scalar): not in AdvSIMD scalar
         0x7e216800, // fcvtxn h, s
-        0x0e30c800, // fmaxnmv .4h (FEAT_FP16)
         0x2e30c800, // fmaxnmv .2s (Q = 0)
         0x6e70c800, // fmaxnmv .2d
-        0x5e30d800, // faddp h (FEAT_FP16)
         0x7eb0d800, // scalar pairwise U=1 a=1 01101
-        0x0f10e400, // scvtf .4h, #imm (FEAT_FP16)
         0x0f40e400, // scvtf .1d, #imm (Q = 0)
-        0x0f001000, // fmla .4h by element (FEAT_FP16)
         0x0f401000, // fmla size 01
         0x4fe01000, // fmla .2d by element, L = 1
         0x0fc01000, // fmla .1d by element (Q = 0)
@@ -541,4 +669,25 @@ test "a64 simd_fp: reserved and post-v8.0 encodings raise ILLEGAL" {
         try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
         try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
     }
+}
+
+test "a64 simd_fp: FEAT_FP16 vector and scalar AdvSIMD" {
+    const mach = @import("machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{ 0x4f03fe01, 0x0f00fc02, 0x4e411423, 0x2ef8f844, 0x2ec12445, 0x4f121026, 0x4e30f867, 0x5e30d828, 0x0e79d949, 0x0ef9b84b, 0x5f02904c });
+    _ = m.run(11);
+    const h8: u128 = 0x0001_0001_0001_0001_0001_0001_0001_0001;
+    const h4: u128 = 0x0001_0001_0001_0001;
+    try t.expectEqual(h8 * 0x3c00, m.regs.v[1]);
+    try t.expectEqual(h4 * 0x4000, m.regs.v[2]);
+    try t.expectEqual(h8 * 0x4000, m.regs.v[3]);
+    try t.expectEqual(h4 * 0xc000, m.regs.v[4]);
+    try t.expectEqual(h4 * 0xffff, m.regs.v[5]);
+    try t.expectEqual(h8 * 0x4000, m.regs.v[6]);
+    try t.expectEqual(@as(u128, 0x4000), m.regs.v[7]);
+    try t.expectEqual(@as(u128, 0x4000), m.regs.v[8]);
+    try t.expectEqual(@as(u128, 0), m.regs.v[9]);
+    try t.expectEqual(h4 * 2, m.regs.v[11]);
+    try t.expectEqual(@as(u128, 0x4400), m.regs.v[12]);
 }
