@@ -420,8 +420,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
             if (go == .compiled) {
                 const jl = @min(left, jc.max_jl);
-                xs = jc.slotIndex(blk);
                 const ret = jc.enter(cpu, blk, x, jl);
+                // The module that returned (with chaining, maybe not blk's):
+                // noteExit compares it with the target's, as chainOut does.
+                xs = jc.lastSlot(cpu);
                 left = left - jl + (ret >> 8);
                 blk = jc.lastBlock(cpu);
                 first_op = arena + cpu.opIndex(blk.op);
