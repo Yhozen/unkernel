@@ -78,23 +78,25 @@
    "name": "icall",
    "kernel": true,
    "target": 0.8,
-   "known": "indirect call targets join regions only by growth: ~195 run entries per Minsn after 100a24b (1300 before) (Dec 9)"
+   "known": "150–195 run entries per Minsn in the gate's short run (~48 in a 30 M-iteration run, boot excluded; 1300 before 100a24b); per guest instruction as cheap as call (14.6 insns/iteration vs 10): no pathology left, the cost is the per-hop checked entry and stack TLB checks (Dec 9)"
   },
   {
    "name": "mulwide",
    "kernel": true,
-   "target": 0.8
+   "target": 0.8,
+   "note": "F7 /4,/5 (128-bit MUL) went through jitGeneric (spill, call, reload) until the muldiv commits: 15.8 -> 4.4 ns"
   },
   {
    "name": "div",
    "kernel": true,
-   "target": 0.8
+   "target": 0.8,
+   "note": "F7 /6,/7 (DIV r64) went through jitGeneric until the muldiv commits: 13.5 -> 3.9 ns"
   },
   {
    "name": "decloop",
    "kernel": true,
    "target": 0.8,
-   "note": "DEC at a loop head with dynamic flags calls the flags helper each iteration (vs addloop)"
+   "note": "DEC at a loop head with dynamic flags called the flags helper each iteration (vs addloop) until b86b257: 3.5 -> 0.8 ns"
   },
   {
    "name": "addloop",

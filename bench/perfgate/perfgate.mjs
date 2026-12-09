@@ -85,7 +85,7 @@ const nk = 192, jxBase = 11 + 2 * nk + 2 + 40, hbBase = 13 + nk;
 function structural(k0, k1) {
 	const d = (i) => Number(k1.words[i] ?? 0) - Number(k0.words[i] ?? 0);
 	const ins = Math.max(1, Number(k1.icount) - Number(k0.icount)), m = ins / 1e6;
-	return { minsn: +m.toFixed(1), entries_per_minsn: +(d(jxBase) / m).toFixed(1), chain_left_per_minsn: +(d(hbBase + 161) / m).toFixed(1),
+	return { minsn: +m.toFixed(1), entries_per_minsn: +(d(jxBase) / m).toFixed(1), chain_left_per_minsn: +(d(hbBase + 161) / m).toFixed(1), v2_xfer_per_minsn: +(d(hbBase + 162) / m).toFixed(1),
 		compiled_pct: +(100 * d(11 + nk) / ins).toFixed(2), handbacks: d(12 + nk) };
 }
 
@@ -165,7 +165,7 @@ if (args["stats-kernel"]) {
 for (const r of rows) { const w = W.find((x) => x.name === r.name); if (w.known) { r.known = w.known; r.knownFail = r.fail.filter((f) => f.startsWith("structural")); r.fail = r.fail.filter((f) => !f.startsWith("structural")); } }
 const pct = (x) => (100 * x).toFixed(1) + "%";
 const lines = ["| workload | native ns | guest ns | % of native | target | spread | baseline | verdict |", "|---|---:|---:|---:|---:|---:|---:|---|"];
-for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.nativeNoise ? "ok (ratio low, guest time unchanged: native noise)" : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
+for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.nativeNoise ? "ok (ratio low, guest time unchanged: native noise)" : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, v2 xfer/Minsn ${r.structural.v2_xfer_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
 console.log(lines.join("\n"));
 const report = { schema: 1, when: new Date().toISOString(), kernel: path.basename(args.kernel), rounds: rows[0]?.n, load: execFileSync("cat", ["/proc/loadavg"], { encoding: "utf8" }).trim(), workloads: Object.fromEntries(rows.map((r) => [r.name, r])) };
 if (args.out) writeFileSync(args.out, JSON.stringify(report, null, 1) + "\n");
