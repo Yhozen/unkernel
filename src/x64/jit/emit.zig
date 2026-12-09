@@ -120,12 +120,12 @@ pub fn supported(o: Op) bool {
 }
 
 pub fn usage(o: Op) Use {
-    if (mulDivInline(o)) return .{
-        .read = cm.xbit(state.RAX) | cm.xbit(state.RDX) | cm.xbit(@intCast(o.e)),
+    if (mulDivInline(o)) return (if ((o.aux & 0x80) != 0) mem.memAddrUse(o) else Use{ .read = cm.xbit(@intCast(o.e)) }).with(.{
+        .read = cm.xbit(state.RAX) | cm.xbit(state.RDX),
         .write = cm.xbit(state.RAX) | cm.xbit(state.RDX),
         .flags_read = true,
         .flags_write = true,
-    };
+    });
     return switch (family(o.h)) {
         .alu => alu.usage(o),
         .mem => mem.usage(o),
@@ -203,13 +203,13 @@ fn crossGuard(e: *Emit, o: Op, at: At) void {
     e.close();
 }
 
-/// MUL, IMUL, DIV and IDIV with a 32- or 64-bit register operand (F7 /4../7,
+/// MUL, IMUL, DIV and IDIV with a 32- or 64-bit operand (F7 /4../7,
 /// the muldiv helper) run inline instead of through jitGeneric (which spills
 /// and reloads every register). MUL and IMUL cannot fault; DIV and IDIV run
 /// inline when the quotient fits and nothing traps, and otherwise call the
 /// helper as before (#DE and its exact state stay the interpreter's).
 fn mulDivInline(o: Op) bool {
-    return o.h == .helper and O.helperKind(o) == .muldiv and (o.aux & 0x80) == 0 and (o.sz == 32 or o.sz == 64);
+    return o.h == .helper and O.helperKind(o) == .muldiv and (o.sz == 32 or o.sz == 64);
 }
 
 fn mulDiv(e: *Emit, o: Op, at: At, raw_off: u16) void {
@@ -228,10 +228,15 @@ fn mulDiv(e: *Emit, o: Op, at: At, raw_off: u16) void {
     // Both paths leave the flags exact (the helper's does too).
     alu.exactNow(e);
     e.x.vec.mxcsr_cached = false;
+    if ((o.aux & 0x80) != 0) {
+        // A fault hands back before the instruction: nothing written yet.
+        mem.loadScalar(e, O.immediateMemAddress(o, branch.stripKey(at.pc) +% o.len, false), at, o.sz >> 3);
+    } else {
+        e.get(cm.localGpr(@intCast(o.e)));
+    }
+    e.set(v);
     e.get(rax);
     e.set(a);
-    e.get(cm.localGpr(@intCast(o.e)));
-    e.set(v);
     if (sub == 4 or sub == 5) {
         const signed = sub == 5;
         if (!wide) {
