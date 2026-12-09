@@ -1,0 +1,75 @@
+{
+ "schema": 1,
+ "when": "2026-12-09T03:56:53.376Z",
+ "kernel": "vmlinux32-base.wasm",
+ "workloads": {
+  "coremark-aot": {
+   "ratio": 0.9662,
+   "spread": 0.0142
+  },
+  "coremark-jit": {
+   "ratio": 0.0672,
+   "spread": 0.0383
+  },
+  "alu": {
+   "ratio": 0.3696,
+   "spread": 0.0088
+  },
+  "load": {
+   "ratio": 0.1628,
+   "spread": 0.009
+  },
+  "store": {
+   "ratio": 0.1545,
+   "spread": 0.0043
+  },
+  "byte": {
+   "ratio": 0.4116,
+   "spread": 0.0055
+  },
+  "shiftcl": {
+   "ratio": 0.1377,
+   "spread": 0.0325
+  },
+  "branch": {
+   "ratio": 0.9919,
+   "spread": 0.0111
+  },
+  "call": {
+   "ratio": 0.0797,
+   "spread": 0.0665
+  },
+  "icall": {
+   "ratio": 0.0525,
+   "spread": 0.0228
+  },
+  "mulwide": {
+   "ratio": 0.0844,
+   "spread": 0.015
+  },
+  "div": {
+   "ratio": 0.1128,
+   "spread": 0.0089
+  },
+  "decloop": {
+   "ratio": 0.0745,
+   "spread": 0.0228
+  },
+  "addloop": {
+   "ratio": 0.6048,
+   "spread": 0.0109
+  },
+  "ifjoin": {
+   "ratio": 0.0277,
+   "spread": 0.1321
+  },
+  "callret": {
+   "ratio": 0.1073,
+   "spread": 0.0666
+  },
+  "pushpop": {
+   "ratio": 0.2073,
+   "spread": 0.0326
+  }
+ }
+}

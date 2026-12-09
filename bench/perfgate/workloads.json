@@ -1,0 +1,121 @@
+{
+ "schema": 1,
+ "note": "ratio = native time / guest time for the same work (1.0 = native speed). target: the goal (reported); floor: below it the gate fails. Floors start at the measured baseline minus noise; raise them as the JIT improves.",
+ "noise": {
+  "min_tol": 0.05,
+  "mad_k": 3,
+  "rounds": 5,
+  "confirm_rounds": 4,
+  "max_tol": 0.15
+ },
+ "structural": {
+  "max_entries_per_minsn": 50,
+  "max_chain_left_per_minsn": 50,
+  "min_compiled_pct": 95
+ },
+ "workloads": [
+  {
+   "name": "coremark-aot",
+   "guest": "coremark-x86_64 0x0 0x0 0x66 30000",
+   "native": "@COREMARK 0x0 0x0 0x66 30000",
+   "metric": "coremark",
+   "check": "crcfinal      : 0x5275",
+   "target": 0.8,
+   "floor": 0.8,
+   "structural": false,
+   "note": "AOT runs on the host (pisco, vsock): no kwemu counters"
+  },
+  {
+   "name": "coremark-jit",
+   "guest": "coremark-x86_64-jit 0x0 0x0 0x66 3000",
+   "native": "@COREMARK 0x0 0x0 0x66 30000",
+   "metric": "coremark",
+   "check": "crcfinal      : 0xcc42",
+   "target": 0.8,
+   "floor": 0.06,
+   "structural": {
+    "max_entries_per_minsn": 1300,
+    "max_chain_left_per_minsn": 1300
+   },
+   "note": "~860-1000 run entries per Minsn today (Dec 9): mostly indirect returns and calls"
+  },
+  {
+   "name": "alu",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "load",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "store",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "byte",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "shiftcl",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "branch",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "call",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "icall",
+   "kernel": true,
+   "target": 0.8,
+   "known": "indirect calls leave compiled code: ~1300 entries from run per Minsn (Dec 9)"
+  },
+  {
+   "name": "mulwide",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "div",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "decloop",
+   "kernel": true,
+   "target": 0.8,
+   "note": "DEC at a loop head with dynamic flags calls the flags helper each iteration (vs addloop)"
+  },
+  {
+   "name": "addloop",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "ifjoin",
+   "kernel": true,
+   "target": 0.8,
+   "known": "if-then join reached by a side exit: region growth threshold reached but never reset (noteExit same-slot path); ~1 run entry per iteration; state-dependent (Dec 9, JOURNAL.md)"
+  },
+  {
+   "name": "callret",
+   "kernel": true,
+   "target": 0.8
+  },
+  {
+   "name": "pushpop",
+   "kernel": true,
+   "target": 0.8
+  }
+ ]
+}

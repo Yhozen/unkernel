@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-2.0-or-later
+// perfgate: guest speed as a fraction of native, noise-aware, with a structural check.
+//
+//   node bench/perfgate/perfgate.mjs --kernel K.wasm --initrd I.cpio --coremark NATIVE_COREMARK \
+//        [--stats-kernel KS.wasm] [--baseline B.json] [--rounds N] [--only a,b] [--out R.json] [--write-baseline B.json]
+//
+// Each round: every workload natively (the same static binary, on this x86-64 host), then every
+// workload in one fresh guest VM, interleaved round by round so drift hits both sides alike.
+// ratio = native time / guest time (1.0 = native speed). Per workload the gate takes the median over
+// rounds and its spread (MAD / median, both sides combined) and fails when
+//   * the guest's output differs from the native one (checksum, CoreMark CRC), or
+//   * median ratio < floor (workloads.json), or
+//   * median ratio < baseline ratio * (1 - tol), tol = max(min_tol, mad_k * spread),
+// re-measuring `confirm_rounds` more rounds before calling a regression (a loaded box fails once,
+// not twice). The structural check (with --stats-kernel, a kwemu-stats build) is deterministic:
+// per million guest instructions, entries from `run` into compiled code and chained exits that fell
+// back to `run` (chain_left), and the compiled share of instructions. These catch the pathologies
+// timing only hints at: an unchained hot exit costs a dispatcher round trip per iteration.
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
+import path from "node:path";
+import { pathToFileURL, fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "../..");
+const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, v) => (x.startsWith("--") ? [...a, [x.slice(2), v[i + 1] && !v[i + 1].startsWith("--") ? v[i + 1] : "1"]] : a), []));
+const cfg = JSON.parse(readFileSync(path.join(here, "workloads.json"), "utf8"));
+const kernelsBin = path.join(here, "out/pg-kernels");
+if (!existsSync(kernelsBin)) throw new Error("run bench/perfgate/build.sh first");
+const only = args.only ? new Set(args.only.split(",")) : null;
+const W = cfg.workloads.filter((w) => !only || only.has(w.name)).filter((w) => w.kernel || args.coremark);
+const rounds = Number(args.rounds || cfg.noise.rounds);
+const { createKernel, nodeFs, serveWasiPrograms } = await import(pathToFileURL(path.join(root, "js/node.ts")).href);
+
+const guestCmd = (w) => (w.kernel ? `/wad/pg-kernels-x86_64-jit ${w.name}` : w.guest);
+const nativeCmd = (w) => (w.kernel ? [kernelsBin, w.name] : w.native.replace("@COREMARK", args.coremark).split(" "));
+function parse(w, out) {
+	if (w.kernel) {
+		const m = out.match(new RegExp(`BENCH ${w.name} ([\\d.]+) ([0-9a-f]+)`));
+		return m ? { ns: Number(m[1]), sum: m[2] } : null;
+	}
+	const m = out.match(/Iterations\/Sec\s*:\s*([\d.]+)/);
+	return m ? { ns: 1e9 / Number(m[1]), sum: out.includes(w.check) ? "ok" : "bad" } : null;
+}
+const med = (a) => { const s = [...a].sort((x, y) => x - y); const n = s.length; return n % 2 ? s[n >> 1] : (s[n / 2 - 1] + s[n / 2]) / 2; };
+const mad = (a) => { const m = med(a); return med(a.map((x) => Math.abs(x - m))); };
+
+function runNative(w) { return parse(w, execFileSync(nativeCmd(w)[0], nativeCmd(w).slice(1), { encoding: "utf8" })); }
+
+async function guestVM(kernelPath, cmds, perCmd) {
+	const kernel = new WebAssembly.Module(readFileSync(kernelPath));
+	const vm = await createKernel({ kernel, initrd: readFileSync(args.initrd), cmdline: "console=hvc0 rdinit=/init", memoryMiB: 256, vsock: true, display: { width: 1600, height: 208 } });
+	let buf = "";
+	// The shell asks for the cursor position (ESC[6n); answer as a terminal would (as test/gtest does).
+	let line = "";
+	vm.onOutput((b) => {
+		const t = new TextDecoder().decode(b); buf += t;
+		for (const part of t.split(/(\x1b\[[0-9;?]*[A-Za-z])/)) {
+			if (part === "\x1b[6n") vm.write(`\x1b[1;${[...line].length + 1}R`);
+			else if (/^\x1b\[[0-9;]*[HJ]$/.test(part)) line = "";
+			else if (!part.startsWith("\x1b")) { const k = Math.max(part.lastIndexOf("\n"), part.lastIndexOf("\r")); line = k >= 0 ? part.slice(k + 1) : line + part; }
+		}
+	});
+	const until = async (re, from = 0, ms = 900000) => { const t = performance.now(); while (!re.test(buf.slice(from))) { if (performance.now() - t > ms) throw new Error("guest timeout: " + JSON.stringify(buf.slice(-300))); await new Promise((r) => setTimeout(r, 5)); } };
+	await until(/~ # (\x1b\[6n)?$/, 0, 120000);
+	serveWasiPrograms(vm.vsock, { log: () => {} });
+	await vm.mount("/wad", nodeFs(path.join(here, "out")), { readOnly: true });
+	const outs = [];
+	for (let i = 0; i < cmds.length; i++) {
+		const before = perCmd?.(vm);
+		const start = buf.length;
+		vm.write(`${cmds[i]}; echo PGEND${i}-$?\n`);
+		await until(new RegExp(`\\nPGEND${i}-\\d+`), start);
+		outs.push({ out: buf.slice(start), delta: perCmd ? [before, perCmd(vm)] : null });
+	}
+	vm.write("poweroff -f\n"); await vm.exited;
+	return outs;
+}
+
+// kwemu-stats words (see js/cli.ts printKwemuStats and src/emu/kwemu.zig JitStats).
+const nk = 192, jxBase = 11 + 2 * nk + 2 + 40, hbBase = 13 + nk;
+function structural(k0, k1) {
+	const d = (i) => Number(k1.words[i] ?? 0) - Number(k0.words[i] ?? 0);
+	const ins = Math.max(1, Number(k1.icount) - Number(k0.icount)), m = ins / 1e6;
+	return { minsn: +m.toFixed(1), entries_per_minsn: +(d(jxBase) / m).toFixed(1), chain_left_per_minsn: +(d(hbBase + 161) / m).toFixed(1),
+		compiled_pct: +(100 * d(11 + nk) / ins).toFixed(2), handbacks: d(12 + nk) };
+}
+
+async function measure(n, samples) {
+	for (let r = 0; r < n; r++) {
+		for (const w of W) { const x = runNative(w); (samples[w.name] ??= { native: [], guest: [], bad: [] }).native.push(x.ns); samples[w.name].nativeSum = x.sum; }
+		const outs = await guestVM(args.kernel, W.map(guestCmd));
+		outs.forEach(({ out }, i) => {
+			const w = W[i], s = samples[w.name], x = parse(w, out);
+			if (!x) { s.bad.push(`round ${r}: no result`); return; }
+			s.guest.push(x.ns);
+			if (x.sum !== s.nativeSum && !(x.sum === "ok" && !w.kernel)) s.bad.push(`round ${r}: output ${x.sum} != native ${s.nativeSum}`);
+		});
+		process.stderr.write(`[perfgate] round ${r + 1}/${n}\n`);
+	}
+}
+
+function evaluate(samples, baseline) {
+	const rows = [];
+	for (const w of W) {
+		const s = samples[w.name];
+		const ratios = s.guest.map((g, i) => s.native[Math.min(i, s.native.length - 1)] / g);
+		const ratio = med(ratios);
+		const spread = Math.hypot(mad(s.native) / med(s.native), mad(s.guest) / med(s.guest));
+		const tol = Math.min(cfg.noise.max_tol ?? 1, Math.max(cfg.noise.min_tol, cfg.noise.mad_k * spread));
+		const base = baseline?.workloads?.[w.name]?.ratio;
+		const why = [...s.bad];
+		if (w.floor != null && ratio < w.floor) why.push(`ratio ${ratio.toFixed(3)} < floor ${w.floor}`);
+		if (base != null && ratio < base * (1 - tol)) why.push(`ratio ${ratio.toFixed(3)} < baseline ${base.toFixed(3)} - ${(100 * tol).toFixed(1)}%`);
+		rows.push({ name: w.name, native_ns: med(s.native), guest_ns: med(s.guest), ratio, spread, tol, base, target: w.target, n: ratios.length, fail: why });
+	}
+	return rows;
+}
+
+const samples = {};
+await measure(rounds, samples);
+const baseline = args.baseline && existsSync(args.baseline) ? JSON.parse(readFileSync(args.baseline, "utf8")) : null;
+let rows = evaluate(samples, baseline);
+const suspects = rows.filter((r) => r.fail.some((f) => f.includes("baseline") || f.includes("floor")) && !r.fail.some((f) => f.startsWith("round")));
+if (suspects.length && cfg.noise.confirm_rounds) {
+	process.stderr.write(`[perfgate] confirming ${suspects.map((r) => r.name).join(", ")} with ${cfg.noise.confirm_rounds} more rounds\n`);
+	await measure(cfg.noise.confirm_rounds, samples);
+	rows = evaluate(samples, baseline);
+}
+
+let structuralRows = null;
+if (args["stats-kernel"]) {
+	const outs = await guestVM(args["stats-kernel"], W.map(guestCmd), (vm) => JSON.parse(JSON.stringify(vm.stats().kwemu, (k, v) => (typeof v === "bigint" ? Number(v) : v))));
+	structuralRows = outs.map(({ delta }, i) => {
+		const s = structural(delta[0], delta[1]), why = [];
+		if (W[i].structural === false) return s;
+		const lim = { ...cfg.structural, ...(W[i].structural || {}) };
+		if (s.minsn >= 1) {
+			if (s.entries_per_minsn > lim.max_entries_per_minsn) why.push(`${s.entries_per_minsn} entries from run per Minsn > ${lim.max_entries_per_minsn}`);
+			if (s.chain_left_per_minsn > lim.max_chain_left_per_minsn) why.push(`${s.chain_left_per_minsn} unchained exits per Minsn > ${lim.max_chain_left_per_minsn}`);
+			if (s.compiled_pct < lim.min_compiled_pct) why.push(`compiled ${s.compiled_pct}% < ${lim.min_compiled_pct}%`);
+		}
+		const row = rows.find((r) => r.name === W[i].name);
+		row.structural = s; row.fail.push(...why.map((x) => `structural: ${x}`));
+		return s;
+	});
+}
+
+for (const r of rows) { const w = W.find((x) => x.name === r.name); if (w.known && r.fail.length && !r.fail.some((f) => f.startsWith("round"))) { r.known = w.known; r.knownFail = r.fail; r.fail = []; } }
+const pct = (x) => (100 * x).toFixed(1) + "%";
+const lines = ["| workload | native ns | guest ns | % of native | target | spread | baseline | verdict |", "|---|---:|---:|---:|---:|---:|---:|---|"];
+for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
+console.log(lines.join("\n"));
+const report = { schema: 1, when: new Date().toISOString(), kernel: path.basename(args.kernel), rounds: rows[0]?.n, load: execFileSync("cat", ["/proc/loadavg"], { encoding: "utf8" }).trim(), workloads: Object.fromEntries(rows.map((r) => [r.name, r])) };
+if (args.out) writeFileSync(args.out, JSON.stringify(report, null, 1) + "\n");
+if (args["write-baseline"]) writeFileSync(args["write-baseline"], JSON.stringify({ schema: 1, when: report.when, kernel: report.kernel, workloads: Object.fromEntries(rows.map((r) => [r.name, { ratio: +r.ratio.toFixed(4), spread: +r.spread.toFixed(4) }])) }, null, 1) + "\n");
+// Known pathologies (workloads.json "known") are reported, not failed, until fixed: as Horizon's gate
+// takes --known-failures for harnesses that already fail on the integration branch.
+const failed = rows.filter((r) => r.fail.length);
+const known = rows.filter((r) => r.known);
+if (known.length) console.log("\nknown (not failing): " + known.map((r) => `${r.name}: ${r.knownFail.join("; ")} [${r.known}]`).join("\n  "));
+console.log(failed.length ? `\nperfgate: FAIL (${failed.map((r) => r.name).join(", ")})` : "\nperfgate: pass");
+process.exit(failed.length ? 1 : 0);
