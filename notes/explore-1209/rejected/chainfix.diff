@@ -1,0 +1,22 @@
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 19f502e..fa3a766 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -2002,7 +2002,16 @@ pub fn Jit(comptime I: type) type {
+         /// Cheap unless b is compiled in another region. True: a grow compiled, and
+         /// `run` must look b up again (`windowClose`).
+         pub inline fn noteExit(cpu: *Cpu, s: u32, b: *Block) bool {
+-            if (b.jx.st < compiled or b.jx.st & slot_mask == s) return false;
++            if (b.jx.st < compiled) return false;
++            if (b.jx.st & slot_mask == s) {
++                // chainOut counts exits towards b in `hits` and leaves to `run`
++                // once they reach the grow threshold; when `run` then finds
++                // nothing to grow, start counting again, or every later exit
++                // towards b would leave (an if-then join in a loop: 32 ns per
++                // pass instead of ~10).
++                b.jx.hits = 0;
++                return false;
++            }
+             // noteHot's first test, inline: most such exits leave closed regions.
+             if (cpu.priv.jit.page[s] & (page_closed | page_x86) != isa_page) return false;
+             return noteHot(cpu, s, b);

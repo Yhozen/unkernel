@@ -1,0 +1,116 @@
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 19f502e..9de56e0 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -1310,6 +1310,19 @@ pub fn Jit(comptime I: type) type {
+                 e.op(0x11); // call_indirect
+                 e.uleb(0); // type 0
+                 e.uleb(0); // table 0
++                // kwemu may refill or flush the data TLB: forget the cached entries
++                if (comptime @hasDecl(I, "l_tcache")) e.tcacheReset();
++            }
++            /// The one-entry TLB cache of tlbCheck (I.l_tcache: read tag, read
++            /// add, write tag, write add), used only on a kernel memory that is
++            /// not shared (one CPU: no other CPU changes the TLBs while a
++            /// module runs). A tag is a page number (va >> 12); ~0 matches none.
++            pub fn tcacheReset(e: *Emit) void {
++                if (comptime !@hasDecl(I, "l_tcache")) return;
++                e.k64(~@as(u64, 0));
++                e.set(I.l_tcache);
++                e.k64(~@as(u64, 0));
++                e.set(I.l_tcache + 2);
+             }
+             /// Leave with pc = npc and result code `code` (branch to the exit
+             /// with `brExit`, or fall through to it at the block's end).
+@@ -1333,6 +1346,45 @@ pub fn Jit(comptime I: type) type {
+             /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
+             /// `tlb_off`: tlb_r_off or tlb_w_off.
+             pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
++                if (comptime @hasDecl(I, "l_tcache")) if (!e.shared and size <= 4096) {
++                    // hit in the cache: same page as the last access of this kind
++                    // that passed the full check below, and the access stays in it
++                    const tag = I.l_tcache + @as(u32, if (tlb_off == tlb_w_off) 2 else 0);
++                    e.get(I.l_va);
++                    e.k64(12);
++                    e.op(W.i64_shr_u);
++                    e.get(tag);
++                    e.op(W.i64_eq);
++                    if (size > 1) {
++                        e.get(I.l_va);
++                        e.k64(0xfff);
++                        e.op(W.i64_and);
++                        e.k64(4096 - size);
++                        e.op(W.i64_le_u);
++                        e.op(W.i32_and);
++                    }
++                    e.open(W.@"if", W.i64_t);
++                    e.get(tag + 1);
++                    e.op(W.@"else");
++                    tlbFull(e, k, pc, tlb_off, size);
++                    e.tee(tag + 1);
++                    e.get(I.l_va);
++                    e.k64(12);
++                    e.op(W.i64_shr_u);
++                    e.set(tag);
++                    e.close();
++                    e.get(I.l_va);
++                    e.op(W.i64_add);
++                    e.addr();
++                    return;
++                };
++                tlbFull(e, k, pc, tlb_off, size);
++                e.get(I.l_va);
++                e.op(W.i64_add);
++                e.addr();
++            }
++            /// tlbCheck without the cache: leaves the entry's add on the stack.
++            fn tlbFull(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
+                 e.get(l_cpu);
+                 e.get(I.l_va);
+                 e.k64(8);
+@@ -1361,9 +1413,6 @@ pub fn Jit(comptime I: type) type {
+                 e.get(I.l_e);
+                 e.addr();
+                 e.mem(W.i64_load, 3, tlb_off + 8); // add
+-                e.get(I.l_va);
+-                e.op(W.i64_add);
+-                e.addr();
+             }
+ 
+             /// Self-loop back edge: stop (pc = block start, done) when `I.poll`
+diff --git a/src/x64/jit/common.zig b/src/x64/jit/common.zig
+index f896a66..3c2eaf0 100644
+--- a/src/x64/jit/common.zig
++++ b/src/x64/jit/common.zig
+@@ -29,7 +29,10 @@ pub const l_xbase: u32 = l_mem + n_mem;
+ pub const l_fsbase: u32 = l_xbase + 16;
+ pub const l_u: u32 = l_fsbase + 1;
+ pub const n_u = 8;
+-pub const l_vlo_base: u32 = l_u + n_u;
++/// jitcore's one-entry data-TLB cache (`tlbCheck`): read tag, read add,
++/// write tag, write add (`I.l_tcache`).
++pub const l_tcache: u32 = l_u + n_u;
++pub const l_vlo_base: u32 = l_tcache + 4;
+ pub const l_vhi_base: u32 = l_vlo_base + 16;
+ pub const n_locals: u32 = l_vlo_base;
+ pub const l_q: u32 = l_vhi_base + 16;
+diff --git a/src/x64/jit/emit.zig b/src/x64/jit/emit.zig
+index 9eb079c..9593a79 100644
+--- a/src/x64/jit/emit.zig
++++ b/src/x64/jit/emit.zig
+@@ -292,6 +292,7 @@ pub const l_code = cm.l_code;
+ pub const l_va = cm.l_va;
+ pub const l_e = cm.l_e;
+ pub const l_region = cm.l_region;
++pub const l_tcache = cm.l_tcache;
+ 
+ pub fn ops(cpu: *Cpu, b: *const Block) []const Op {
+     return cpu.opArena(Op)[cpu.opIndex(b.op)..][0..b.n];
+@@ -477,6 +478,7 @@ pub fn prologue(e: *Emit, use: Use) void {
+     e.k64(~@as(u64, 0x10000));
+     e.op(W.i64_and);
+     e.mem(W.i64_store, 3, cm.rflags_off);
++    e.tcacheReset();
+ 
+     loadRegs(e, use);
+ }

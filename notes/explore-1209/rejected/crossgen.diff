@@ -1,0 +1,95 @@
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 19f502e..d58c060 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -868,10 +868,10 @@ pub const tlb_w_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_w");
+ const dtlb_mask: u64 = (@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len - 1) << 4;
+ 
+ const blocks_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "blocks");
+-const tlb_x_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
+-const XTlb = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.child;
++pub const tlb_x_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
++pub const XTlb = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.child;
+ /// Exec-TLB sets (2 ways each).
+-const xtlb_sets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.len / 2;
++pub const xtlb_sets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.len / 2;
+ pub const jit_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit");
+ const jst_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "st");
+ 
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index c18443d..1cd4a8e 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -712,6 +712,22 @@ pub const Cpu = extern struct {
+         return if (x[0].tag == vpn) x[0].gen else if (x[1].tag == vpn) x[1].gen else 0;
+     }
+ 
++    /// For a compiled page-crossing x64 instruction whose first `nbytes`
++    /// bytes lie at the start of the page at `next_va`: mark those bytes'
++    /// chunks as decoded code (so a store into them retires the page's
++    /// exec-TLB generations, as for any block) and return the generation of
++    /// that page's exec-TLB entry, or 0 (none, a fault, or several CPUs,
++    /// whose stores do not consult this CPU's marks). While the entry still
++    /// has that generation the bytes are unchanged: a generation is unique
++    /// to one fill, flushes zero it, and marks are dropped only by a store
++    /// hit or an eviction (both retire it) or when no entry maps the page.
++    pub fn crossTrustGen(self: *Cpu, next_va: u64, nbytes: u64) u64 {
++        if (core.smp) return 0;
++        const h = self.execHostOf(next_va) catch return 0;
++        self.markCode(true, h & ~page_mask, chunkMask(0, nbytes));
++        return self.execGenOf(next_va);
++    }
++
+     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
+     pub fn execGenOf(self: *Cpu, pc: u64) u64 {
+         return self.execGen(keyVa(pc));
+diff --git a/src/x64/jit/emit.zig b/src/x64/jit/emit.zig
+index 9eb079c..b5a8c74 100644
+--- a/src/x64/jit/emit.zig
++++ b/src/x64/jit/emit.zig
+@@ -178,8 +178,23 @@ fn crossGuard(e: *Emit, o: Op, at: At) void {
+     for (0..o.len) |i| {
+         if (i < 8) lo |= @as(u64, bytes[i]) << @intCast(8 * i) else hi |= @as(u64, bytes[i]) << @intCast(8 * (i - 8));
+     }
++    const va = branch.stripKey(at.pc);
++    const next = (va & ~@as(u64, 0xfff)) +% 4096;
++    // Fast path: both pages' exec-TLB entries still have the generations
++    // they had when the bytes were checked here (Cpu.crossTrustGen).
++    const g2 = c_cpu.crossTrustGen(next, o.len - avail);
++    const g1 = c_cpu.execGenOf(va);
++    const fast = g2 != 0 and g1 != 0 and g1 == at.b.tgen and
++        opexec.crossBytesOk(c_cpu, va, bytes, o.len);
++    if (fast) {
++        genHit(e, va, g1);
++        genHit(e, next, g2);
++        e.op(W.i32_and);
++        e.op(W.i32_eqz);
++        e.open(W.@"if", W.void_t);
++    }
+     e.get(jc.l_cpu);
+-    e.k64((branch.stripKey(at.pc) & ~@as(u64, 0xfff)) +% 4096);
++    e.k64(next);
+     e.k64(lo);
+     e.k64(hi);
+     e.callTable(@intFromPtr(&opexec.jitCrossOk));
+@@ -187,6 +202,20 @@ fn crossGuard(e: *Emit, o: Op, at: At) void {
+     e.open(W.@"if", W.void_t);
+     e.handBack(at.k, at.pc);
+     e.close();
++    if (fast) e.close();
++}
++
++/// i32 on the stack: 1 if either exec-TLB way of va's set has generation g.
++fn genHit(e: *Emit, va: u64, g: u64) void {
++    const off = jc.tlb_x_off + 2 * ((va >> 12) & (jc.xtlb_sets - 1)) * @sizeOf(jc.XTlb) + @offsetOf(jc.XTlb, "gen");
++    for (0..2) |way| {
++        e.get(jc.l_cpu);
++        e.addr();
++        e.mem(W.i64_load, 3, off + way * @sizeOf(jc.XTlb));
++        e.k64(g);
++        e.op(W.i64_eq);
++    }
++    e.op(W.i32_or);
+ }
+ 
+ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {

@@ -13,7 +13,7 @@
 //   * median ratio < floor (workloads.json), or
 //   * median ratio < baseline ratio * (1 - tol), tol = clamp(mad_k * spread, min_tol, max_tol),
 //     and the guest's median time > the baseline's * (1 + its own tol) (native noise alone does not fail),
-// re-measuring `confirm_rounds` more rounds before calling a regression (a loaded box fails once,
+// re-measuring `confirm_rounds` more rounds before calling a regression (a loaded machine fails once,
 // not twice). The structural check (with --stats-kernel, a kwemu-stats build) is deterministic:
 // per million guest instructions, entries from `run` into compiled code and chained exits that fell
 // back to `run` (chain_left), and the compiled share of instructions. These catch the pathologies
@@ -120,7 +120,7 @@ function evaluate(samples, baseline) {
 		if (w.floor != null && ratio < w.floor) why.push(`ratio ${ratio.toFixed(3)} < floor ${w.floor}`);
 		// The native side can be the noisy one (a bimodal 0.85/1.28 ns loop with the guest steady to 1%):
 		// a ratio below the baseline counts only if the guest's own time is also worse than the
-		// baseline's by more than its noise. A box that is slower as a whole moves both sides and
+		// baseline's by more than its noise. A machine that is slower as a whole moves both sides and
 		// fails neither check alone.
 		const guest = w.worst ? Math.max(...s.guest) : med(s.guest), gspread = mad(s.guest) / med(s.guest);
 		const bg = baseline?.workloads?.[w.name]?.guest_ns, bgs = baseline?.workloads?.[w.name]?.guest_spread ?? 0;

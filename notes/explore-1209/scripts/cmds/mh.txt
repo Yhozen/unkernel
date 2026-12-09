@@ -1,0 +1,1 @@
+/wad/mhchk-riscv64-jit 20000000

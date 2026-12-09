@@ -1,0 +1,1 @@
+doom-x86_64-jit -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps

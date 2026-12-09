@@ -1,0 +1,15 @@
+diff --git a/src/x64/jit/branch.zig b/src/x64/jit/branch.zig
+index 0b92b4a..7e87eae 100644
+--- a/src/x64/jit/branch.zig
++++ b/src/x64/jit/branch.zig
+@@ -232,9 +232,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
+             mem.advanceStack(e, -@as(i64, @intCast(step)));
+ 
+             if (e.rg == null) jit.syncExact(e);
++            // (l_t was checked canonical above)
+             e.get(cm.l_t);
+             e.set(cm.l_npc);
+-            checkTarget(e, at, cm.l_npc);
+             e.k64(jc.code_done);
+             e.set(cm.l_code);
+         },

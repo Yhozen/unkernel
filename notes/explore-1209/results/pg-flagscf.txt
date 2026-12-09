@@ -1,0 +1,25 @@
+[perfgate] round 1/3
+[perfgate] round 2/3
+[perfgate] round 3/3
+| workload | native ns | guest ns | % of native | target | spread | baseline | verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| coremark-aot | 33400.000 | 34433.333 | 97.0% | 80.0% | ±1.7% | 94.7% | ok |
+| coremark-jit | 32300.000 | 453666.667 | 7.2% | 80.0% | ±1.0% | 7.1% | ok (below target) |
+| alu | 1.785 | 4.762 | 37.3% | 80.0% | ±0.2% | 37.2% | ok (below target) |
+| load | 0.257 | 1.538 | 16.7% | 80.0% | ±0.7% | 17.0% | ok (below target) |
+| store | 0.270 | 1.704 | 15.7% | 80.0% | ±0.9% | 16.2% | ok (below target) |
+| byte | 0.766 | 1.856 | 41.4% | 80.0% | ±0.9% | 42.2% | ok (below target) |
+| shiftcl | 0.943 | 6.899 | 13.7% | 80.0% | ±1.5% | 14.1% | ok (below target) |
+| branch | 1.631 | 1.636 | 98.3% | 80.0% | ±0.7% | 98.4% | ok |
+| call | 1.092 | 9.340 | 9.9% | 80.0% | ±2.8% | 9.4% | ok (below target) |
+| icall | 1.270 | 14.031 | 9.1% | 80.0% | ±0.3% | 8.9% | KNOWN |
+| mulwide | 1.292 | 15.020 | 8.5% | 80.0% | ±3.2% | 8.5% | ok (below target) |
+| div | 1.518 | 13.826 | 11.0% | 80.0% | ±0.6% | 11.5% | ok (below target) |
+| decloop | 0.251 | 0.798 | 31.5% | 80.0% | ±2.5% | 7.1% | ok (below target) |
+| addloop | 0.255 | 0.421 | 60.7% | 80.0% | ±0.5% | 58.7% | ok (below target) |
+| ifjoin | 0.810 | 6.803 | 11.7% | 80.0% | ±5.5% | 11.4% | KNOWN |
+| callret | 1.011 | 7.726 | 11.7% | 80.0% | ±8.8% | 8.6% | ok (below target) |
+| pushpop | 1.276 | 3.392 | 37.5% | 80.0% | ±0.9% | 19.8% | ok (below target) |
+| callmain | 9.038 | 75.708 | 13.0% | 80.0% | ±5.3% | 12.3% | ok (below target) |
+
+perfgate: pass

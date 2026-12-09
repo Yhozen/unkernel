@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """An explicit-state model of kwemu's region growth along exits (jitcore.zig: chainOut, run's noteExit,
 noteHot, install), small enough to check exhaustively. It is what a TLA+ spec checked by TLC would say, in
-Python because this box has no Java; the state space has a few dozen states.
+Python so it needs no Java; the state space has a few dozen states.
 
 A hot loop runs region R (pool slot "R") and calls block B, compiled in its own module (slot "B"); B
 returns into R. Progress = B becomes a member of R (the loop stays in one module), or R is closed because it
@@ -10,9 +10,9 @@ is genuinely full (by member count: then chaining is the intended steady state).
 "from every reachable state the goal stays reachable" (AG EF goal): no reachable state from which the
 loop can only go on leaving R, forever, without growing.
 
-  python3 grow.py              the fixed protocol (100a24b + e2799e7): holds
+  python3 grow.py              the fixed protocol (100a24b + 53a3280): holds
   python3 grow.py entered      run reports the slot it ENTERED, not lastSlot (x64/rv64 before 100a24b)
-  python3 grow.py cutclose     a region cut to fit at its first compile is closed (before e2799e7)
+  python3 grow.py cutclose     a region cut to fit at its first compile is closed (before 53a3280)
 Each bug prints the shortest trace into a stuck state.
 """
 import sys

@@ -1,0 +1,96 @@
+diff --git a/src/x64/jit/alu.zig b/src/x64/jit/alu.zig
+index 4fc9eaa..6193e2d 100644
+--- a/src/x64/jit/alu.zig
++++ b/src/x64/jit/alu.zig
+@@ -1364,8 +1364,90 @@ fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size
+     e.set(cm.l_rflags);
+ }
+ 
++/// Whether the six arithmetic flags op `at.k` writes are dead: the ops after
++/// it in its block, up to one that writes all six without reading them, read
++/// no flags and can neither fault, hand back, exit nor cross a page (moves,
++/// LEA, NOT, BSWAP and the BMI2 shifts), so nothing can observe them, a fault
++/// or hand-back included.
++fn flagsDeadAfter(e: *Emit, at: At) bool {
++    const list = jit.ops(e.cpu(), at.b);
++    if (at.k + 1 >= list.len) return false;
++    for (list[at.k + 1 ..]) |x| {
++        if (@as(u32, x.off) + x.len > 4096) return false;
++        const u = jit.usage(x);
++        if (u.flags_read) return false;
++        if (u.flags_write) {
++            if (!writesAll6(x)) return false;
++            // a shift by a count that masks to 0 writes nothing
++            if (x.h == .shift_ri and x.imm & (if (x.sz == 64) @as(u64, 63) else 31) == 0) return false;
++            return true;
++        }
++        const safe = switch (x.h) {
++            .nop, .mov_rr, .mov_ri, .movzx_rr, .movsx_rr, .lea_m => true,
++            .neg_not_r => x.aux == 0,
++            .bit_r => switch (@as(ops.BitKind, @enumFromInt(x.aux))) {
++                .bswap, .shlx, .shrx, .sarx, .rorx => true,
++                else => false,
++            },
++            else => false,
++        };
++        if (!safe) return false;
++    }
++    return false;
++}
++
++/// SHL, SHR or SAR of a 32- or 64-bit register whose flags are dead
++/// (flagsDeadAfter): only the result.
++fn emitShiftNoFlags(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
++    const is_32 = size == 32;
++    const sh_mask: u64 = if (is_32) 31 else 63;
++    if (e.x.flags.enabled) jit.flags.clear(e);
++    e.x.alu.kind = .exact;
++    e.x.alu.cf_kept = false;
++    if (cnt_imm) |c| if (c & sh_mask == 0) {
++        // a count of 0 still zero-extends a 32-bit destination
++        if (is_32) {
++            e.get(cm.localGpr(dst_reg));
++            e.k64(0xffff_ffff);
++            e.op(W.i64_and);
++            e.set(cm.localGpr(dst_reg));
++        }
++        return;
++    };
++    e.get(cm.localGpr(dst_reg));
++    if (is_32) {
++        e.op(W.i32_wrap);
++        if (cnt_imm) |c| e.k32(@intCast(c & sh_mask)) else {
++            e.get(cm.localGpr(state.RCX));
++            e.op(W.i32_wrap);
++        }
++        // Wasm masks i32 shift counts to 5 bits, as x86 does for 32-bit operands
++        e.op(switch (kind) {
++            0 => W.i32_shl,
++            1 => W.i32_shr_u,
++            else => W.i32_shr_s,
++        });
++        e.op(W.i64_ext_u);
++    } else {
++        if (cnt_imm) |c| e.k64(c & sh_mask) else e.get(cm.localGpr(state.RCX));
++        e.op(switch (kind) {
++            0 => W.i64_shl,
++            1 => W.i64_shr_u,
++            else => W.i64_shr_s,
++        });
++    }
++    e.set(cm.localGpr(dst_reg));
++}
++
++fn deadShift(e: *Emit, o: Op, at: At) bool {
++    if (o.aux > 2 or (o.sz != 32 and o.sz != 64)) return false;
++    if (!flagsDeadAfter(e, at)) return false;
++    emitShiftNoFlags(e, o.d, o.aux, o.sz, if (o.h == .shift_ri) o.imm else null);
++    return true;
++}
++
+ pub fn emit(e: *Emit, o: Op, at: At) void {
+-    _ = at;
++    if ((o.h == .shift_ri or o.h == .shift_rc) and deadShift(e, o, at)) return;
+     switch (o.h) {
+         .nop => {},
+         .mov_rr => {

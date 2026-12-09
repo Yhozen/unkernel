@@ -1,0 +1,14 @@
+uname -a
+coremark-x86_64 0x0 0x0 0x66 1000
+coremark-x86_64-jit 0x0 0x0 0x66 1000
+coremark-aarch64 0x0 0x0 0x66 1000
+coremark-aarch64-jit 0x0 0x0 0x66 1000
+coremark-riscv64 0x0 0x0 0x66 1000
+coremark-riscv64-jit 0x0 0x0 0x66 1000
+coremark-i386 0x0 0x0 0x66 1000
+doom-x86_64 -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps
+doom-x86_64-jit -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps
+doom-aarch64 -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps
+doom-aarch64-jit -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps
+doom-riscv64 -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps
+doom-riscv64-jit -iwad /wad/freedoom1.wad -timedemo demo1 -kwnofb -kwfps

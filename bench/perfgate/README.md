@@ -30,7 +30,7 @@ PG_DUMP=/tmp/d node --import ./bench/perfgate/dumpjit.mjs <gtest-like runner> ..
 `workloads.json`: workloads, `target` (the goal, reported: 0.8), `floor` (fails below), per-workload
 structural limits, and `known` pathologies that are reported but do not fail until fixed (as a gate with
 known failures). `baseline.json`: ratios and spreads of the last accepted run, per machine; refresh it with
-`--write-baseline` on a quiet box (load average is stored in the report).
+`--write-baseline` on a quiet machine (load average is stored in the report).
 
 Known workloads (`known` in workloads.json) excuse only their structural limits: a wrong result, the floor or
 a timed regression against the baseline still fails. Checked on Dec 9: the 8a97d27 kernel (before the lastslot
