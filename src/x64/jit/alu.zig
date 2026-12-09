@@ -357,7 +357,7 @@ pub fn exactNow(e: *Emit) void {
 fn pushCf(e: *Emit) void {
     const k = e.x.alu.kind;
     if (k == .dynamic) {
-        sync(e);
+        if (e.x.flags.enabled) jit.flags.materialiseCf(e) else sync(e);
         e.get(cm.l_rflags);
         e.k64(1);
         e.op(W.i64_and);
