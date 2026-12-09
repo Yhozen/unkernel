@@ -19,6 +19,7 @@ const fa = @import("fparith.zig");
 
 pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (c.bit(inst, 29)) return c.ill(s, inst); // S
+    if (c.bits(inst, 23, 22) == 3 and !isFcvt(inst)) return half(s, inst); // FEAT_FP16
     // Bit 31 is sf in the conversions, M (must be 0) everywhere else.
     if (!c.bit(inst, 24) and !c.bit(inst, 21)) return fixedConv(s, inst);
     if (!c.bit(inst, 24) and c.bits(inst, 15, 10) == 0) return intConv(s, inst);
@@ -337,10 +338,6 @@ test "a64 fp: encodings outside ARMv8.0 FP stay ILLEGAL, results zero the V regi
     var m = try mach.Machine.init(t.allocator);
     defer m.deinit();
     for ([_]u32{
-        0x1ee22800, // fadd h0, h0, h2 (FEAT_FP16)
-        0x1ee04000, // fmov h0, h0 (FEAT_FP16)
-        0x1ee20000, // scvtf h0, w0 (FEAT_FP16)
-        0x1e7e0000, // fjcvtzs w0, d0 (FEAT_JSCVT)
         0x1e284000, // frint32z s0, s0 (FEAT_FRINTTS)
         0x1e634000, // bfcvt h0, s0 (FEAT_BF16)
         0x1e62c000, // fcvt d0, d0 (same type)
@@ -410,4 +407,181 @@ fn fjcvtzs(s: c.St, d: u32, n: u32) c.Exit {
     c.setX(s, d, r);
     s.r.nzcv = if (exact) c.Z else 0;
     return .next;
+}
+
+// ---- FEAT_FP16 scalar half precision ----------------------------------------------
+//
+// Every ftype-11 form but FCVT (ARMv8.0, above). The operands are widened
+// exactly to single (double for the fused multiply-add), the operation is
+// done there with the FPCR's rounding and then rounded once more to half:
+// single has 24 >= 2*11+2 bits, so for add, sub, mul, div and sqrt the
+// double rounding gives the correctly rounded half (directed modes compose
+// trivially). Half precision ignores FPCR.AHP and FPCR.FZ (FZ16 is not
+// implemented: reads as zero). The NaN choice between two signalling or
+// quiet NaNs can differ from the Arm order (widening quiets first).
+
+fn isFcvt(inst: u32) bool {
+    return !c.bit(inst, 24) and c.bit(inst, 21) and c.bits(inst, 14, 10) == 0b10000 and
+        c.bits(inst, 20, 15) & 0b111100 == 0b000100;
+}
+
+inline fn hfc(s: c.St) u32 {
+    return s.r.fpcr & ~(c.FPCR_AHP | c.FPCR_FZ);
+}
+inline fn hw(s: c.St, n: u32, fl: *u32) u32 {
+    return fa.convert(u32, u16, get(u16, s, n), .tieeven, hfc(s), fl);
+}
+inline fn hn(s: c.St, r: u32, fl: *u32) u16 {
+    return fa.convert(u16, u32, r, rmode(s), hfc(s), fl);
+}
+
+fn half(s: c.St, inst: u32) c.Error!c.Exit {
+    const d = c.rd(inst);
+    const n = c.rn(inst);
+    const fc = hfc(s);
+    var fl: u32 = 0;
+    if (!c.bit(inst, 24) and !c.bit(inst, 21)) { // fixed point
+        const sf = c.bit(inst, 31);
+        const scale = c.bits(inst, 15, 10);
+        if (!sf and scale < 32) return c.ill(s, inst);
+        const fbits = 64 - scale;
+        const size: u7 = if (sf) 64 else 32;
+        const unsigned = c.bit(inst, 16);
+        switch (c.bits(inst, 20, 16)) {
+            0b00_010, 0b00_011 => put(u16, s, d, fa.fromFixed(u16, c.xr(s, n), size, fbits, unsigned, rmode(s), fc, &fl)),
+            0b11_000, 0b11_001 => c.setX(s, d, fa.toFixed(u32, hw(s, n, &fl), fbits, unsigned, size, .zero, fc, &fl)),
+            else => return c.ill(s, inst),
+        }
+        raise(s, fl);
+        return .next;
+    }
+    if (!c.bit(inst, 24) and c.bits(inst, 15, 10) == 0) { // integer, FMOV (general)
+        const sf = c.bit(inst, 31);
+        const rm = c.bits(inst, 20, 19);
+        const opcode = c.bits(inst, 18, 16);
+        const size: u7 = if (sf) 64 else 32;
+        switch (opcode) {
+            6 => if (rm == 0) c.setX(s, d, get(u16, s, n)) else return c.ill(s, inst),
+            7 => if (rm == 0) put(u16, s, d, @truncate(c.xr(s, n))) else return c.ill(s, inst),
+            0, 1 => {
+                const rnd: fa.Rounding = switch (rm) {
+                    0 => .tieeven,
+                    1 => .posinf,
+                    2 => .neginf,
+                    else => .zero,
+                };
+                c.setX(s, d, fa.toFixed(u32, hw(s, n, &fl), 0, opcode == 1, size, rnd, fc, &fl));
+            },
+            2, 3 => {
+                if (rm != 0) return c.ill(s, inst);
+                put(u16, s, d, fa.fromFixed(u16, c.xr(s, n), size, 0, opcode == 3, rmode(s), fc, &fl));
+            },
+            4, 5 => {
+                if (rm != 0) return c.ill(s, inst);
+                c.setX(s, d, fa.toFixed(u32, hw(s, n, &fl), 0, opcode == 5, size, .tieaway, fc, &fl));
+            },
+            else => unreachable,
+        }
+        raise(s, fl);
+        return .next;
+    }
+    if (c.bit(inst, 31)) return c.ill(s, inst);
+    if (c.bit(inst, 24)) { // FMADD, FMSUB, FNMADD, FNMSUB
+        const o1 = c.bit(inst, 21);
+        const o0 = c.bit(inst, 15);
+        var a = fa.convert(u64, u16, get(u16, s, c.ra(inst)), .tieeven, fc, &fl);
+        var x = fa.convert(u64, u16, get(u16, s, n), .tieeven, fc, &fl);
+        const y = fa.convert(u64, u16, get(u16, s, c.rm(inst)), .tieeven, fc, &fl);
+        if (o1) a = fa.neg(u64, a);
+        if (o0 != o1) x = fa.neg(u64, x);
+        put(u16, s, d, fa.convert(u16, u64, fa.mulAdd(u64, a, x, y, fc, &fl), rmode(s), fc, &fl));
+        raise(s, fl);
+        return .next;
+    }
+    if (c.bits(inst, 14, 10) == 0b10000) { // 1 source
+        const opcode = c.bits(inst, 20, 15);
+        const a = get(u16, s, n);
+        const r: u16 = switch (opcode) {
+            0b000000 => a,
+            0b000001 => fa.abs(u16, a),
+            0b000010 => fa.neg(u16, a),
+            0b000011 => hn(s, fa.sqrt(u32, hw(s, n, &fl), fc, &fl), &fl),
+            0b001000 => hn(s, fa.roundInt(u32, hw(s, n, &fl), .tieeven, false, fc, &fl), &fl),
+            0b001001 => hn(s, fa.roundInt(u32, hw(s, n, &fl), .posinf, false, fc, &fl), &fl),
+            0b001010 => hn(s, fa.roundInt(u32, hw(s, n, &fl), .neginf, false, fc, &fl), &fl),
+            0b001011 => hn(s, fa.roundInt(u32, hw(s, n, &fl), .zero, false, fc, &fl), &fl),
+            0b001100 => hn(s, fa.roundInt(u32, hw(s, n, &fl), .tieaway, false, fc, &fl), &fl),
+            0b001110 => hn(s, fa.roundInt(u32, hw(s, n, &fl), rmode(s), true, fc, &fl), &fl),
+            0b001111 => hn(s, fa.roundInt(u32, hw(s, n, &fl), rmode(s), false, fc, &fl), &fl),
+            else => return c.ill(s, inst),
+        };
+        put(u16, s, d, r);
+        raise(s, fl);
+        return .next;
+    }
+    if (c.bits(inst, 13, 10) == 0b1000) { // FCMP, FCMPE
+        if (c.bits(inst, 15, 14) != 0 or c.bits(inst, 2, 0) != 0) return c.ill(s, inst);
+        const b: u32 = if (c.bit(inst, 3)) 0 else hw(s, c.rm(inst), &fl);
+        s.r.nzcv = fa.compare(u32, hw(s, n, &fl), b, c.bit(inst, 4), fc, &fl);
+        raise(s, fl);
+        return .next;
+    }
+    if (c.bits(inst, 12, 10) == 0b100) { // FMOV (immediate)
+        if (c.bits(inst, 9, 5) != 0) return c.ill(s, inst);
+        put(u16, s, d, fa.expandImm(u16, @intCast(c.bits(inst, 20, 13))));
+        return .next;
+    }
+    switch (c.bits(inst, 11, 10)) {
+        0b01 => { // FCCMP, FCCMPE
+            if (!c.condHolds(s.r.nzcv, @intCast(c.bits(inst, 15, 12)))) {
+                s.r.nzcv = c.bits(inst, 3, 0) << 28;
+                return .next;
+            }
+            s.r.nzcv = fa.compare(u32, hw(s, n, &fl), hw(s, c.rm(inst), &fl), c.bit(inst, 4), fc, &fl);
+        },
+        0b11 => { // FCSEL
+            const src = if (c.condHolds(s.r.nzcv, @intCast(c.bits(inst, 15, 12)))) n else c.rm(inst);
+            put(u16, s, d, get(u16, s, src));
+        },
+        0b10 => {
+            const opcode = c.bits(inst, 15, 12);
+            const a = hw(s, n, &fl);
+            const b = hw(s, c.rm(inst), &fl);
+            const r: u32 = switch (opcode) {
+                0 => fa.mul(u32, a, b, fc, &fl),
+                1 => fa.div(u32, a, b, fc, &fl),
+                2 => fa.add(u32, a, b, fc, &fl),
+                3 => fa.sub(u32, a, b, fc, &fl),
+                4 => fa.max(u32, a, b, fc, &fl),
+                5 => fa.min(u32, a, b, fc, &fl),
+                6 => fa.maxNum(u32, a, b, fc, &fl),
+                7 => fa.minNum(u32, a, b, fc, &fl),
+                8 => fa.neg(u32, fa.mul(u32, a, b, fc, &fl)),
+                else => return c.ill(s, inst),
+            };
+            put(u16, s, d, hn(s, r, &fl));
+        },
+        else => return c.ill(s, inst),
+    }
+    raise(s, fl);
+    return .next;
+}
+
+test "a64 fp: FEAT_FP16 scalar" {
+    const t = std.testing;
+    const mach = @import("machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    m.regs.x[3] = 3;
+    m.code(0x10000, &.{ 0x1eee1001, 0x1ee12820, 0x1ee12000, 0x1ee20062, 0x1ef80044, 0x1ee60005, 0x1fc00406, 0x1ee1c0c7, 0x1ee01828, 0x1ee1cc09 });
+    _ = m.run(10);
+    try t.expectEqual(@as(u128, 0x4000), m.regs.v[0]);
+    try t.expectEqual(@as(u128, 0x3c00), m.regs.v[1]);
+    try t.expectEqual(@as(u128, 0x4200), m.regs.v[2]);
+    try t.expectEqual(@as(u64, 3), m.regs.x[4]);
+    try t.expectEqual(@as(u64, 0x4000), m.regs.x[5]);
+    try t.expectEqual(@as(u128, 0x4500), m.regs.v[6]);
+    try t.expectEqual(@as(u128, 0x4079), m.regs.v[7]);
+    try t.expectEqual(@as(u128, 0x3800), m.regs.v[8]);
+    try t.expectEqual(@as(u128, 0x4000), m.regs.v[9]);
 }

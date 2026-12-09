@@ -406,8 +406,8 @@ test "a64 run: tpidr_el0, nzcv, fpcr, dczid, dc zva, ldr literal, q-register loa
 test "a64 run: unimplemented groups raise ILLEGAL with the raw word" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
-    // fadd (half precision): FP16 arithmetic is not ARMv8.0
-    for ([_]u32{0x1ee22800}) |w| {
+    // bfcvt (FEAT_BF16) is not implemented
+    for ([_]u32{0x1e634000}) |w| {
         m.code(0x10000, &.{w});
         try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
         try t.expectEqual(@as(u64, w), m.cpu.ev.insn);

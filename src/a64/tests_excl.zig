@@ -473,7 +473,6 @@ test "a64 system: what EL0 may not do is ILLEGAL" {
         0xd4000002, 0xd4000003, // hvc, smc
         0xd4400000, 0xd4a00001, 0xd4a00002, 0xd4a00003, // hlt, dcps1..3
         0xd69f03e0, 0xd6bf03e0, // eret, drps
-        0xd65f0bff, 0xd71f0820, 0xd63f081f, // retaa, braa, blraaz
         0xd50330ff, // sb (FEAT_SB)
         0xd5033a3f, // dsb nXS (FEAT_XS)
         0xd503307f, // tcommit

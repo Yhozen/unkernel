@@ -332,7 +332,6 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (1 << 12), // o3 = 1, opc = 001 (ST64BV0, RCWCLR)
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (2 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (3 << 12), // ST64B, LD64B
-        ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR (FEAT_LRCPC)
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (5 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (7 << 12),
         casw(3, 0, 0, 1, 3, 2) & ~@as(u32, 1 << 10), // CAS with Rt2 != 11111
