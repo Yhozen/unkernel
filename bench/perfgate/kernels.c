@@ -40,12 +40,31 @@ K(ifjoin) { long m = n; uint64_t a = k, c = 1, d = 0;
 K(callret) { long m = n; __asm__ volatile("1: call pg_justret\n dec %0\n jne 1b" : "+r"(m) :: "cc", "memory"); return k + m; }
 K(pushpop) { long m = n; uint64_t x = k; __asm__ volatile("1: push %1\n pop %1\n dec %0\n jne 1b" : "+r"(m), "+r"(x) :: "cc", "memory"); return x; }
 
+// mb.c's shape: one function with several loops, then a call loop. Its first
+// compile may not fit the JIT's buffer and be cut; before 53a3280 the cut region
+// never grew again and, in ~30% of fresh VMs, the call loop left it and came
+// back through chaining twice per iteration (3x slower). Bimodal: see "worst".
+__attribute__((noinline)) static uint64_t k_callmain(long n, uint64_t k) {
+	uint64_t s = k, t = 0;
+	for (long i = 0; i < n; i++) { s = s * 6364136223846793005ULL + 1442695040888963407ULL; s ^= s >> 17; s += i; }
+	t += s;
+	for (long i = 0; i < n; i++) s += arr[(i * 7) & 511];
+	for (long i = 0; i < n; i++) { arr[(i * 5) & 511] = s; s += i; }
+	for (long i = 0; i < n; i++) s = s * 31 + buf[i & 4095];
+	for (long i = 0; i < n; i++) s = (s << (i & 31)) ^ (s >> ((i + k) & 31)) ^ i;
+	for (long i = 0; i < n; i++) { if ((s ^ i) & 4) s += i; else s ^= i * 3; s = s * 5 + 1; }
+	t += s;
+	for (long i = 0; i < 4 * n; i++) s = leaf(s);
+	return s + t;
+}
+
 static const struct { const char *name; kern f; long iters; } T[] = {
 	{ "alu", k_alu, 20000000 }, { "load", k_load, 40000000 }, { "store", k_store, 40000000 },
 	{ "byte", k_byte, 20000000 }, { "shiftcl", k_shiftcl, 10000000 }, { "branch", k_branch, 20000000 },
 	{ "call", k_call, 10000000 }, { "icall", k_icall, 10000000 }, { "mulwide", k_mulwide, 5000000 },
 	{ "div", k_div, 5000000 }, { "decloop", k_decloop, 20000000 }, { "addloop", k_addloop, 40000000 },
 	{ "ifjoin", k_ifjoin, 10000000 }, { "callret", k_callret, 10000000 }, { "pushpop", k_pushpop, 10000000 },
+	{ "callmain", k_callmain, 5000000 },
 };
 
 int main(int argc, char **argv) {

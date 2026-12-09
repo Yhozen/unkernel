@@ -32,3 +32,17 @@ Known workloads (`known` in workloads.json) excuse only their structural limits:
 a timed regression against the baseline still fails. Checked on Dec 9: the 8a97d27 kernel (before the lastslot
 fix) against the 2e4156b baseline fails on ifjoin (30.6 ns against 6.8), after confirmation. That stuck state
 needs CoreMark JIT to run first in the same VM (the suite's order); without `--coremark` it does not appear.
+
+## State-dependent pathologies: `callmain`, `worst`, and a model
+
+Some stuck states appear only in some VMs (which blocks timer interrupts left warm when a function got hot).
+`callmain` (mb.c's shape: one function of loops, then a call loop) is judged by its worst round (`"worst": true`
+in workloads.json), so a stuck state of probability p is caught with probability 1 − (1 − p)^rounds; before
+53a3280 it was stuck in ~10% of fresh VMs here (115 ns against 62–67), so confirm a fix with long A/B runs too.
+
+`model/grow.py` is the deterministic complement: an explicit-state model of chainOut / noteExit / noteHot /
+install with the property "from every reachable state the callee can still join the loop's region" (what a
+TLA+ spec checked by TLC would state; Python because there is no Java here). The fixed protocol holds;
+`python3 model/grow.py entered` (x64/rv64 before 100a24b) and `python3 model/grow.py cutclose` (before
+53a3280) print the lasso they get stuck in, the first one exactly the measured ifjoin state (a leave to `run`
+at every iteration, noteExit returning early).

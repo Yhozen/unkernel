@@ -116,6 +116,13 @@
    "name": "pushpop",
    "kernel": true,
    "target": 0.8
+  },
+  {
+   "name": "callmain",
+   "kernel": true,
+   "target": 0.8,
+   "worst": true,
+   "note": "one function of loops, then a call loop; before 53a3280 a cut region left the call loop stuck (3x) in ~10-30% of fresh VMs: the gate takes the worst round, so it catches that with probability 1-(1-p)^rounds, not always"
   }
  ]
 }

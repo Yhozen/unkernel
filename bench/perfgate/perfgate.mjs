@@ -108,7 +108,8 @@ function evaluate(samples, baseline) {
 	for (const w of W) {
 		const s = samples[w.name];
 		const ratios = s.guest.map((g, i) => s.native[Math.min(i, s.native.length - 1)] / g);
-		const ratio = med(ratios);
+		// "worst": a bimodal pathology (a stuck state in some VMs only) does not move the median.
+		const ratio = w.worst ? Math.min(...ratios) : med(ratios);
 		const spread = Math.hypot(mad(s.native) / med(s.native), mad(s.guest) / med(s.guest));
 		const tol = Math.min(cfg.noise.max_tol ?? 1, Math.max(cfg.noise.min_tol, cfg.noise.mad_k * spread));
 		const base = baseline?.workloads?.[w.name]?.ratio;
@@ -118,7 +119,7 @@ function evaluate(samples, baseline) {
 		// a ratio below the baseline counts only if the guest's own time is also worse than the
 		// baseline's by more than its noise. A box that is slower as a whole moves both sides and
 		// fails neither check alone.
-		const guest = med(s.guest), gspread = mad(s.guest) / guest;
+		const guest = w.worst ? Math.max(...s.guest) : med(s.guest), gspread = mad(s.guest) / med(s.guest);
 		const bg = baseline?.workloads?.[w.name]?.guest_ns, bgs = baseline?.workloads?.[w.name]?.guest_spread ?? 0;
 		const gtol = Math.min(cfg.noise.max_tol ?? 1, Math.max(cfg.noise.min_tol, cfg.noise.mad_k * Math.max(gspread, bgs)));
 		const guestWorse = bg == null || guest > bg * (1 + gtol);

@@ -1,109 +1,115 @@
 {
  "schema": 1,
- "when": "2026-12-09T05:27:37.138Z",
- "kernel": "vmlinux32-rvls.wasm",
+ "when": "2026-12-09T07:22:22.449Z",
+ "kernel": "vmlinux32-prune4.wasm",
  "workloads": {
   "coremark-aot": {
-   "ratio": 0.9738,
-   "spread": 0.0131,
-   "guest_ns": 33066.6667,
-   "guest_spread": 0.004
+   "ratio": 0.9474,
+   "spread": 0.0464,
+   "guest_ns": 36400,
+   "guest_spread": 0.0311
   },
   "coremark-jit": {
-   "ratio": 0.0706,
-   "spread": 0.0137,
-   "guest_ns": 456000,
-   "guest_spread": 0.0117
+   "ratio": 0.0715,
+   "spread": 0.0582,
+   "guest_ns": 488666.6667,
+   "guest_spread": 0.0464
   },
   "alu": {
-   "ratio": 0.3725,
-   "spread": 0.0034,
-   "guest_ns": 4.7356,
-   "guest_spread": 0.003
+   "ratio": 0.3719,
+   "spread": 0.0405,
+   "guest_ns": 5.0595,
+   "guest_spread": 0.0379
   },
   "load": {
-   "ratio": 0.1642,
-   "spread": 0.0047,
-   "guest_ns": 1.5322,
-   "guest_spread": 0.0035
+   "ratio": 0.17,
+   "spread": 0.0328,
+   "guest_ns": 1.6047,
+   "guest_spread": 0.0264
   },
   "store": {
-   "ratio": 0.1525,
-   "spread": 0.0154,
-   "guest_ns": 1.7428,
-   "guest_spread": 0.0154
+   "ratio": 0.1621,
+   "spread": 0.0253,
+   "guest_ns": 1.7666,
+   "guest_spread": 0.0216
   },
   "byte": {
-   "ratio": 0.4115,
-   "spread": 0.0042,
-   "guest_ns": 1.8332,
-   "guest_spread": 0.0036
+   "ratio": 0.4224,
+   "spread": 0.0129,
+   "guest_ns": 1.9103,
+   "guest_spread": 0.0049
   },
   "shiftcl": {
-   "ratio": 0.1348,
-   "spread": 0.0426,
-   "guest_ns": 6.8226,
-   "guest_spread": 0.0027
+   "ratio": 0.1409,
+   "spread": 0.0468,
+   "guest_ns": 7.1949,
+   "guest_spread": 0.0134
   },
   "branch": {
-   "ratio": 1.0012,
-   "spread": 0.0067,
-   "guest_ns": 1.6204,
-   "guest_spread": 0.0017
+   "ratio": 0.9836,
+   "spread": 0.017,
+   "guest_ns": 1.699,
+   "guest_spread": 0.0075
   },
   "call": {
-   "ratio": 0.0991,
-   "spread": 0.0133,
-   "guest_ns": 10.9462,
-   "guest_spread": 0.0084
+   "ratio": 0.0939,
+   "spread": 0.0952,
+   "guest_ns": 10.1032,
+   "guest_spread": 0.0307
   },
   "icall": {
-   "ratio": 0.051,
-   "spread": 0.0216,
-   "guest_ns": 26.5534,
-   "guest_spread": 0.0037
+   "ratio": 0.0893,
+   "spread": 0.0435,
+   "guest_ns": 14.6486,
+   "guest_spread": 0.0361
   },
   "mulwide": {
-   "ratio": 0.0864,
-   "spread": 0.0062,
-   "guest_ns": 14.5529,
-   "guest_spread": 0.0047
+   "ratio": 0.0849,
+   "spread": 0.0181,
+   "guest_ns": 15.5481,
+   "guest_spread": 0.011
   },
   "div": {
-   "ratio": 0.1139,
-   "spread": 0.004,
-   "guest_ns": 13.2952,
-   "guest_spread": 0.0023
+   "ratio": 0.1147,
+   "spread": 0.0291,
+   "guest_ns": 14.4548,
+   "guest_spread": 0.027
   },
   "decloop": {
-   "ratio": 0.0726,
-   "spread": 0.0036,
-   "guest_ns": 3.4766,
-   "guest_spread": 0.0023
+   "ratio": 0.0708,
+   "spread": 0.0278,
+   "guest_ns": 3.7362,
+   "guest_spread": 0.0224
   },
   "addloop": {
-   "ratio": 0.608,
-   "spread": 0.0059,
-   "guest_ns": 0.4161,
-   "guest_spread": 0.0055
+   "ratio": 0.5868,
+   "spread": 0.0424,
+   "guest_ns": 0.4449,
+   "guest_spread": 0.0243
   },
   "ifjoin": {
-   "ratio": 0.1081,
-   "spread": 0.0996,
-   "guest_ns": 6.7698,
-   "guest_spread": 0.005
+   "ratio": 0.1141,
+   "spread": 0.0931,
+   "guest_ns": 7.319,
+   "guest_spread": 0.0587
   },
   "callret": {
-   "ratio": 0.1102,
-   "spread": 0.0057,
-   "guest_ns": 9.9147,
-   "guest_spread": 0.0018
+   "ratio": 0.0856,
+   "spread": 0.0636,
+   "guest_ns": 10.7273,
+   "guest_spread": 0.007
   },
   "pushpop": {
-   "ratio": 0.1959,
+   "ratio": 0.198,
+   "spread": 0.0939,
+   "guest_ns": 6.3947,
+   "guest_spread": 0.0109
+  },
+  "callmain": {
+   "ratio": 0.1227,
    "spread": 0.0262,
-   "guest_ns": 6.0865,
-   "guest_spread": 0.0005
+   "guest_ns": 73.5609,
+   "guest_spread": 0.023
   }
  }
 }
