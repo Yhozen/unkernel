@@ -706,6 +706,8 @@ pub const Cx = struct {
     pub const chained = 0;
     pub const chain_left = 1;
     pub const v2_xfer = 2;
+    /// Full regions pruned to the members reachable from the one left (`prune`).
+    pub const prunes = 3;
 };
 
 /// Exit reasons of Jx.next_by.
@@ -992,6 +994,10 @@ const page_closed: u64 = 1 << 63;
 // A virtual page number uses at most 52 bits. Keep a region's front end
 // separate from its page: A64 and x86 code may occupy the same virtual page.
 const page_x86: u64 = 1 << 62;
+/// State.page flag: the region's first compile did not fit the buffer and
+/// was cut (members found last dropped). It takes no member as it is, but
+/// its exits still count: `noteHot` may prune it (`prune`) and add one.
+const page_full: u64 = 1 << 61;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
@@ -1920,6 +1926,7 @@ pub fn Jit(comptime I: type) type {
             }
             rg.n = kept;
             var closed = false;
+            var cut = false;
             var limit: usize = b.n;
             const len = while (true) {
                 if (emitModule(cpu, b, if (rg.n > 1) rg else null, &limit)) |n| break n else |e| switch (e) {
@@ -1929,7 +1936,7 @@ pub fn Jit(comptime I: type) type {
                         return;
                     },
                     error.Overflow => {
-                        closed = true;
+                        cut = true;
                         if (grow) |g| {
                             st.page[g] |= page_closed;
                             return;
@@ -1973,7 +1980,7 @@ pub fn Jit(comptime I: type) type {
             // loop: 457 MIPS as a member, 540 on its own).
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
-            st.page[i] = page | isa_page | (if (closed) page_closed else 0);
+            st.page[i] = (page & ~page_full) | isa_page | (if (closed) page_closed else if (cut) page_full else 0);
             for (0..max_members) |m| {
                 st.members[i][m] = if (m < rg.n) @intCast(rg.idx[m] + 1) else 0;
                 if (m >= rg.n) continue;
@@ -2026,7 +2033,7 @@ pub fn Jit(comptime I: type) type {
             for (st.members[s]) |m| {
                 if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(&rg, m - 1);
             }
-            if (rg.n == 0 or rg.n >= limit) {
+            if (rg.n == 0 or ((rg.n >= limit or st.page[s] & page_full != 0) and !prune(cpu, &rg))) {
                 st.page[s] |= page_closed; // full: stop counting its exits
                 return false;
             }
@@ -2035,6 +2042,60 @@ pub fn Jit(comptime I: type) type {
             install(cpu, &rg, st.page[s], s);
             // Making room in the tenured ring may have dropped b's ops.
             return windowClose(cpu) or b.op == kwemu.op_gone;
+        }
+
+        /// A full region (`rg`, its usable members; full by count, or cut to fit
+        /// the buffer at its first compile: page_full) is left often towards a
+        /// block of another module: keep only the members reachable from the one that
+        /// left (`cur`) through its members' static targets (`I.targets`; an
+        /// indirect call's is its return), in their order. The others are code the program has left behind (a
+        /// function's earlier loops: mb's `call` loop ran at 39 ns instead of 11
+        /// once main's region was cut to fit with them in it); they lose their home and compile
+        /// again on their own when hot. False (close the region as before): no
+        /// member to drop, `cur` is not a member, or a reachable member ends in
+        /// a return or an indirect jump (it could reach members no static
+        /// target does).
+        fn prune(cpu: *Cpu, rg: *Region) bool {
+            const from: *const Block = @ptrFromInt(cpu.priv.jit.cur);
+            var seen: u32 = 0;
+            for (0..rg.n) |m| {
+                if (rg.block(m) == from) seen |= @as(u32, 1) << @intCast(m);
+            }
+            if (seen == 0) return false;
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (0..rg.n) |m| {
+                    if (seen & (@as(u32, 1) << @intCast(m)) == 0) continue;
+                    const mb = rg.block(m);
+                    const ops = I.ops(cpu, mb);
+                    // A return or an indirect jump: its targets are unknown.
+                    // (An indirect call returns to its static fall-through.)
+                    const last = ops[mb.n - 1];
+                    if (I.indirect(last) and I.targets(last, mb)[0] == null) return false;
+                    for (ops) |o| {
+                        for (I.targets(o, mb)) |t| {
+                            const pc = t orelse continue;
+                            const j = rg.memberAt(pc) orelse continue;
+                            const bit = @as(u32, 1) << @intCast(j);
+                            if (seen & bit == 0) {
+                                seen |= bit;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (@popCount(seen) == rg.n) return false;
+            var kept: usize = 0;
+            for (0..rg.n) |m| {
+                if (seen & (@as(u32, 1) << @intCast(m)) == 0) continue;
+                rg.idx[kept] = rg.idx[m];
+                kept += 1;
+            }
+            rg.n = kept;
+            if (kwemu.stats_on) cpu.priv.stats.jit.hb[Cx.base + Cx.prunes] += 1;
+            return true;
         }
 
         /// A decoded block that may be a region member: a self-loop only as a
