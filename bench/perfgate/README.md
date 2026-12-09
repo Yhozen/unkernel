@@ -11,7 +11,7 @@ Same static x86-64 binaries natively on this host and in the guest; `ratio = nat
    the lazy-flags helper, helper calls inside loops. Advisory (pattern-based).
 3. **Timed ratio to native**, interleaved round by round, median over rounds, spread = MAD/median of both
    sides. A workload fails on a wrong result (checksum / CoreMark CRC against the native run), under its
-   floor, or under `baseline × (1 − tol)` with `tol = clamp(3 × spread, 5 %, 15 %)`, confirmed by
+   floor, or under `baseline × (1 − tol)` with `tol = clamp(3 × spread, 5 %, 15 %)` and the guest's own time also worse than the baseline's by more than its noise (native-side noise alone does not fail), confirmed by
    `confirm_rounds` more rounds before it counts.
 
 ```sh

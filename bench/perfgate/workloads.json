@@ -37,7 +37,7 @@
     "max_entries_per_minsn": 1300,
     "max_chain_left_per_minsn": 1300
    },
-   "note": "~860-1000 run entries per Minsn today (Dec 9): mostly indirect returns and calls"
+   "note": "~780 run entries per Minsn after 100a24b (Dec 9): mostly indirect returns and calls"
   },
   {
    "name": "alu",
@@ -78,7 +78,7 @@
    "name": "icall",
    "kernel": true,
    "target": 0.8,
-   "known": "indirect calls leave compiled code: ~1300 entries from run per Minsn (Dec 9)"
+   "known": "indirect call targets join regions only by growth: ~195 run entries per Minsn after 100a24b (1300 before) (Dec 9)"
   },
   {
    "name": "mulwide",
@@ -105,7 +105,7 @@
    "name": "ifjoin",
    "kernel": true,
    "target": 0.8,
-   "known": "if-then join reached by a side exit: region growth threshold reached but never reset (noteExit same-slot path); ~1 run entry per iteration; state-dependent (Dec 9, JOURNAL.md)"
+   "known": "after the lastslot fix (100a24b): 6.8 ns, ~820 run entries per Minsn (was 245 000, 31.5 ns); still above the limit (Dec 9)"
   },
   {
    "name": "callret",

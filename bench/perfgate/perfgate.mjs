@@ -11,7 +11,8 @@
 // rounds and its spread (MAD / median, both sides combined) and fails when
 //   * the guest's output differs from the native one (checksum, CoreMark CRC), or
 //   * median ratio < floor (workloads.json), or
-//   * median ratio < baseline ratio * (1 - tol), tol = max(min_tol, mad_k * spread),
+//   * median ratio < baseline ratio * (1 - tol), tol = clamp(mad_k * spread, min_tol, max_tol),
+//     and the guest's median time > the baseline's * (1 + its own tol) (native noise alone does not fail),
 // re-measuring `confirm_rounds` more rounds before calling a regression (a loaded box fails once,
 // not twice). The structural check (with --stats-kernel, a kwemu-stats build) is deterministic:
 // per million guest instructions, entries from `run` into compiled code and chained exits that fell
@@ -24,7 +25,7 @@ import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, "../..");
+const root = process.env.PG_ROOT ?? path.resolve(here, "../..");
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, v) => (x.startsWith("--") ? [...a, [x.slice(2), v[i + 1] && !v[i + 1].startsWith("--") ? v[i + 1] : "1"]] : a), []));
 const cfg = JSON.parse(readFileSync(path.join(here, "workloads.json"), "utf8"));
 const kernelsBin = path.join(here, "out/pg-kernels");
@@ -113,8 +114,18 @@ function evaluate(samples, baseline) {
 		const base = baseline?.workloads?.[w.name]?.ratio;
 		const why = [...s.bad];
 		if (w.floor != null && ratio < w.floor) why.push(`ratio ${ratio.toFixed(3)} < floor ${w.floor}`);
-		if (base != null && ratio < base * (1 - tol)) why.push(`ratio ${ratio.toFixed(3)} < baseline ${base.toFixed(3)} - ${(100 * tol).toFixed(1)}%`);
-		rows.push({ name: w.name, native_ns: med(s.native), guest_ns: med(s.guest), ratio, spread, tol, base, target: w.target, n: ratios.length, fail: why });
+		// The native side can be the noisy one (a bimodal 0.85/1.28 ns loop with the guest steady to 1%):
+		// a ratio below the baseline counts only if the guest's own time is also worse than the
+		// baseline's by more than its noise. A box that is slower as a whole moves both sides and
+		// fails neither check alone.
+		const guest = med(s.guest), gspread = mad(s.guest) / guest;
+		const bg = baseline?.workloads?.[w.name]?.guest_ns, bgs = baseline?.workloads?.[w.name]?.guest_spread ?? 0;
+		const gtol = Math.min(cfg.noise.max_tol ?? 1, Math.max(cfg.noise.min_tol, cfg.noise.mad_k * Math.max(gspread, bgs)));
+		const guestWorse = bg == null || guest > bg * (1 + gtol);
+		if (base != null && ratio < base * (1 - tol) && guestWorse)
+			why.push(`ratio ${ratio.toFixed(3)} < baseline ${base.toFixed(3)} - ${(100 * tol).toFixed(1)}%` + (bg != null ? ` and guest ${guest.toFixed(3)} ns > ${bg.toFixed(3)} + ${(100 * gtol).toFixed(1)}%` : ""));
+		const nativeNoise = base != null && ratio < base * (1 - tol) && !guestWorse;
+		rows.push({ name: w.name, native_ns: med(s.native), guest_ns: guest, guest_spread: gspread, ratio, spread, tol, base, base_guest_ns: bg, target: w.target, n: ratios.length, fail: why, nativeNoise });
 	}
 	return rows;
 }
@@ -151,11 +162,11 @@ if (args["stats-kernel"]) {
 for (const r of rows) { const w = W.find((x) => x.name === r.name); if (w.known && r.fail.length && !r.fail.some((f) => f.startsWith("round"))) { r.known = w.known; r.knownFail = r.fail; r.fail = []; } }
 const pct = (x) => (100 * x).toFixed(1) + "%";
 const lines = ["| workload | native ns | guest ns | % of native | target | spread | baseline | verdict |", "|---|---:|---:|---:|---:|---:|---:|---|"];
-for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
+for (const r of rows) lines.push(`| ${r.name} | ${r.native_ns.toFixed(3)} | ${r.guest_ns.toFixed(3)} | ${pct(r.ratio)} | ${r.target ? pct(r.target) : ""} | ±${pct(r.spread)} | ${r.base != null ? pct(r.base) : "—"} | ${r.fail.length ? "FAIL: " + r.fail.join("; ") : r.nativeNoise ? "ok (ratio low, guest time unchanged: native noise)" : r.known ? "KNOWN" : r.target && r.ratio < r.target ? "ok (below target)" : "ok"}${r.structural ? ` · entries/Minsn ${r.structural.entries_per_minsn}, left/Minsn ${r.structural.chain_left_per_minsn}, compiled ${r.structural.compiled_pct}%` : ""} |`);
 console.log(lines.join("\n"));
 const report = { schema: 1, when: new Date().toISOString(), kernel: path.basename(args.kernel), rounds: rows[0]?.n, load: execFileSync("cat", ["/proc/loadavg"], { encoding: "utf8" }).trim(), workloads: Object.fromEntries(rows.map((r) => [r.name, r])) };
 if (args.out) writeFileSync(args.out, JSON.stringify(report, null, 1) + "\n");
-if (args["write-baseline"]) writeFileSync(args["write-baseline"], JSON.stringify({ schema: 1, when: report.when, kernel: report.kernel, workloads: Object.fromEntries(rows.map((r) => [r.name, { ratio: +r.ratio.toFixed(4), spread: +r.spread.toFixed(4) }])) }, null, 1) + "\n");
+if (args["write-baseline"]) writeFileSync(args["write-baseline"], JSON.stringify({ schema: 1, when: report.when, kernel: report.kernel, workloads: Object.fromEntries(rows.map((r) => [r.name, { ratio: +r.ratio.toFixed(4), spread: +r.spread.toFixed(4), guest_ns: +r.guest_ns.toFixed(4), guest_spread: +r.guest_spread.toFixed(4) }])) }, null, 1) + "\n");
 // Known pathologies (workloads.json "known") are reported, not failed, until fixed: as Horizon's gate
 // takes --known-failures for harnesses that already fail on the integration branch.
 const failed = rows.filter((r) => r.fail.length);
