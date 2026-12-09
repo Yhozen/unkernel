@@ -169,9 +169,16 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
 /// `now` is the number of instructions this CPU retired before it
 /// (kw_cpu.icount plus the current run's). The caller counts it as retired.
 pub fn finishCounter(s: c.St, now: u64) void {
-    c.setX(s, @intCast(s.h.trap_val), now);
+    c.setX(s, @intCast(s.h.trap_val), if (kw_cntvct_hook) |f| f() else now);
     s.r.pc +%= 4;
 }
+
+/// When the embedder sets it (the kernel, at boot), MRS CNTVCT_EL0 reads this
+/// instead of the retired-instruction count: a monotonic nanosecond clock
+/// shared by every CPU (CNTFRQ_EL0 says 1 GHz), so that guests that take
+/// CNTVCT_EL0 for time (Darwin's mach_absolute_time, timer deadlines) see
+/// time pass while they sleep.
+pub export var kw_cntvct_hook: ?*const fn () callconv(.c) u64 = null;
 
 /// DCZID_EL0: DC ZVA allowed (DZP = 0), 2^4 words = 64-byte blocks.
 pub const dczid: u64 = 4;
