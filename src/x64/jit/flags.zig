@@ -67,6 +67,22 @@ pub fn materialise(e: *Emit) void {
     e.close();
 }
 
+/// Only CF is needed (INC/DEC, ADC/SBB, RCL/RCR...): a deferred state that
+/// kept CF (keep_cf) left the right CF in l_rflags already, so the helper
+/// runs only for the others. Every caller writes the other flags itself.
+pub fn materialiseCf(e: *Emit) void {
+    std.debug.assert(e.x.flags.enabled);
+    e.get(cm.l_flag_kind);
+    e.k64(keep_cf);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    materialise(e);
+    e.op(W.@"else");
+    clear(e);
+    e.close();
+}
+
 /// Called only by f(cpu = 0), inside the host's compilation window.
 /// Its zero mode returns the first argument without reading any memory.
 pub fn warm(e: *Emit) void {
