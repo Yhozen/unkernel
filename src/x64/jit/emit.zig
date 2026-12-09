@@ -120,6 +120,12 @@ pub fn supported(o: Op) bool {
 }
 
 pub fn usage(o: Op) Use {
+    if (mulDivInline(o)) return .{
+        .read = cm.xbit(state.RAX) | cm.xbit(state.RDX) | cm.xbit(@intCast(o.e)),
+        .write = cm.xbit(state.RAX) | cm.xbit(state.RDX),
+        .flags_read = true,
+        .flags_write = true,
+    };
     return switch (family(o.h)) {
         .alu => alu.usage(o),
         .mem => mem.usage(o),
@@ -139,6 +145,14 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     if (@as(u32, o.off) + o.len > 4096) crossGuard(e, o, at);
     const is_simd_op = o.h == .load_v or o.h == .store_v or o.h == .vec_op;
     const fam = family(o.h);
+    if (fam == .none and e.table and mulDivInline(o) and at.k + 1 < at.b.n) {
+        if (e.x.stale) {
+            reload(e);
+            e.x.stale = false;
+        }
+        mulDiv(e, o, at, cur_raw_off);
+        return;
+    }
     if (fam == .none or (is_simd_op and !e.simd)) {
         if (e.table) {
             generic(e, o, at, cur_raw_off);
@@ -187,6 +201,299 @@ fn crossGuard(e: *Emit, o: Op, at: At) void {
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
     e.close();
+}
+
+/// MUL, IMUL, DIV and IDIV with a 32- or 64-bit register operand (F7 /4../7,
+/// the muldiv helper) run inline instead of through jitGeneric (which spills
+/// and reloads every register). MUL and IMUL cannot fault; DIV and IDIV run
+/// inline when the quotient fits and nothing traps, and otherwise call the
+/// helper as before (#DE and its exact state stay the interpreter's).
+fn mulDivInline(o: Op) bool {
+    return o.h == .helper and O.helperKind(o) == .muldiv and (o.aux & 0x80) == 0 and (o.sz == 32 or o.sz == 64);
+}
+
+fn mulDiv(e: *Emit, o: Op, at: At, raw_off: u16) void {
+    const sub: u3 = @truncate(o.imm >> 32);
+    const wide = o.sz == 64;
+    const rax = cm.localGpr(state.RAX);
+    const rdx = cm.localGpr(state.RDX);
+    const a = cm.l_t + 1;
+    const v = cm.l_t + 2;
+    const t3 = cm.l_t + 3;
+    const t4 = cm.l_t + 4;
+    const t5 = cm.l_t + 5;
+    const t6 = cm.l_t + 6;
+    const t7 = cm.l_t + 7;
+    const m32: u64 = 0xffff_ffff;
+    // Both paths leave the flags exact (the helper's does too).
+    alu.exactNow(e);
+    e.x.vec.mxcsr_cached = false;
+    e.get(rax);
+    e.set(a);
+    e.get(cm.localGpr(@intCast(o.e)));
+    e.set(v);
+    if (sub == 4 or sub == 5) {
+        const signed = sub == 5;
+        if (!wide) {
+            // 32 x 32 -> 64 in one i64 multiply.
+            for ([_]u32{ a, v }) |l| {
+                e.get(l);
+                if (signed) {
+                    e.k64(32);
+                    e.op(W.i64_shl);
+                    e.k64(32);
+                    e.op(W.i64_shr_s);
+                } else {
+                    e.k64(m32);
+                    e.op(W.i64_and);
+                }
+            }
+            e.op(W.i64_mul);
+            e.set(t3);
+            e.get(t3);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.set(rax);
+            e.get(t3);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.set(rdx);
+            // CF = OF = the product does not fit in 32 bits (as the helper).
+            e.get(t3);
+            if (signed) {
+                e.k64(32);
+                e.op(W.i64_shl);
+                e.k64(32);
+                e.op(W.i64_shr_s);
+                e.get(t3);
+                e.op(W.i64_ne);
+            } else {
+                e.k64(32);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
+            }
+        } else {
+            // 64 x 64 -> 128 from 32-bit halves: hi = a1 b1 + (a0 b1 >> 32)
+            // + (a1 b0 >> 32) + (mid >> 32), mid = (a0 b0 >> 32)
+            // + (a0 b1 & m) + (a1 b0 & m); signed: hi -= (a < 0 ? v : 0) + (v < 0 ? a : 0).
+            e.get(a);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.set(t3); // a0
+            e.get(a);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.set(t4); // a1
+            e.get(v);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.set(t5); // b0
+            e.get(v);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.set(t6); // b1
+            e.get(t3);
+            e.get(t6);
+            e.op(W.i64_mul);
+            e.set(t7); // a0 b1
+            e.get(t4);
+            e.get(t5);
+            e.op(W.i64_mul);
+            e.set(t5); // a1 b0
+            e.get(t3);
+            e.get(v);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.op(W.i64_mul);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.get(t7);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.op(W.i64_add);
+            e.get(t5);
+            e.k64(m32);
+            e.op(W.i64_and);
+            e.op(W.i64_add);
+            e.set(t3); // mid
+            e.get(t4);
+            e.get(t6);
+            e.op(W.i64_mul);
+            e.get(t7);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.op(W.i64_add);
+            e.get(t5);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.op(W.i64_add);
+            e.get(t3);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.op(W.i64_add);
+            if (signed) {
+                e.get(v);
+                e.k64(0);
+                e.get(a);
+                e.k64(0);
+                e.op(W.i64_lt_s); // a < 0
+                e.op(W.select);
+                e.op(W.i64_sub);
+                e.get(a);
+                e.k64(0);
+                e.get(v);
+                e.k64(0);
+                e.op(W.i64_lt_s); // v < 0
+                e.op(W.select);
+                e.op(W.i64_sub);
+            }
+            e.set(t4); // hi
+            e.get(a);
+            e.get(v);
+            e.op(W.i64_mul);
+            e.set(rax);
+            e.get(t4);
+            e.set(rdx);
+            // CF = OF: unsigned hi != 0; signed hi != sign of lo.
+            e.get(t4);
+            if (signed) {
+                e.get(rax);
+                e.k64(63);
+                e.op(W.i64_shr_s);
+                e.op(W.i64_ne);
+            } else {
+                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
+            }
+        }
+        // rflags = rflags & ~(CF|OF) | (truncated ? CF|OF : 0)
+        e.op(W.i64_ext_u);
+        e.k64(0x801);
+        e.op(W.i64_mul);
+        e.get(cm.l_rflags);
+        e.k64(~@as(u64, 0x801));
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(cm.l_rflags);
+        return;
+    }
+
+    // DIV / IDIV: ok = the helper would not raise #DE. The divisor used is 1
+    // when not ok, so the wasm division cannot trap either.
+    const signed = sub == 7;
+    // t3 = dividend (64-bit form: rax; 32-bit form: edx:eax), t4 = divisor
+    if (wide) {
+        e.get(a);
+        e.set(t3);
+        e.get(v);
+        e.set(t4);
+    } else {
+        e.get(rdx);
+        e.k64(32);
+        e.op(W.i64_shl);
+        e.get(a);
+        e.k64(m32);
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(t3);
+        e.get(v);
+        if (signed) {
+            e.k64(32);
+            e.op(W.i64_shl);
+            e.k64(32);
+            e.op(W.i64_shr_s);
+        } else {
+            e.k64(m32);
+            e.op(W.i64_and);
+        }
+        e.set(t4);
+    }
+    // ok (i32) into t5 as i64
+    e.get(t4);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz); // divisor != 0
+    if (wide and !signed) {
+        e.get(rdx);
+        e.op(W.i64_eqz);
+        e.op(W.i32_and);
+    } else if (wide and signed) {
+        e.get(rdx);
+        e.get(a);
+        e.k64(63);
+        e.op(W.i64_shr_s);
+        e.op(W.i64_eq);
+        e.op(W.i32_and);
+    } else if (!signed) {
+        // quotient < 2^32 iff edx < divisor
+        e.get(rdx);
+        e.k64(m32);
+        e.op(W.i64_and);
+        e.get(t4);
+        e.op(W.i64_lt_u);
+        e.op(W.i32_and);
+    }
+    if (signed) {
+        // not (dividend == min and divisor == -1)
+        e.get(t3);
+        e.k64(@as(u64, 1) << 63);
+        e.op(W.i64_ne);
+        e.get(t4);
+        e.k64(~@as(u64, 0));
+        e.op(W.i64_ne);
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+    }
+    e.op(W.i64_ext_u);
+    e.set(t5);
+    // t4 = ok ? divisor : 1
+    e.get(t4);
+    e.k64(1);
+    e.get(t5);
+    e.op(W.i32_wrap);
+    e.op(W.select);
+    e.set(t4);
+    e.get(t3);
+    e.get(t4);
+    e.op(if (signed) W.i64_div_s else W.i64_div_u);
+    e.set(t6); // quotient
+    if (!wide and signed) {
+        // the quotient must fit in 32 bits (signed)
+        e.get(t5);
+        e.get(t6);
+        e.k64(32);
+        e.op(W.i64_shl);
+        e.k64(32);
+        e.op(W.i64_shr_s);
+        e.get(t6);
+        e.op(W.i64_eq);
+        e.op(W.i64_ext_u);
+        e.op(W.i64_and);
+        e.set(t5);
+    }
+    e.get(t5);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.get(t3);
+    e.get(t4);
+    e.op(if (signed) W.i64_rem_s else W.i64_rem_u);
+    if (!wide) {
+        e.k64(m32);
+        e.op(W.i64_and);
+    }
+    e.set(rdx);
+    e.get(t6);
+    if (!wide) {
+        e.k64(m32);
+        e.op(W.i64_and);
+    }
+    e.set(rax);
+    e.op(W.@"else");
+    generic(e, o, at, raw_off);
+    reload(e);
+    e.x.stale = false;
+    e.close();
+    e.x.vec.mxcsr_cached = false;
 }
 
 fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
