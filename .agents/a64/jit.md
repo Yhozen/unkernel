@@ -294,10 +294,13 @@ FNMUL, FDIV, FSQRT, FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB
 (S, D), SCVTF, UCVTF (W/X, also fixed point, or S/D as the scalar AdvSIMD
 form, to S/D), FCVTZS, FCVTZU (S/D to W/X, also fixed point, or to S/D),
 FCVTNS/NU, FCVTPS/PU, FCVTMS/MU, FCVTAS/AU (S/D to W/X), FRINTN, FRINTP,
-FRINTM, FRINTZ, FRINTA, FRINTX, FRINTI (S, D), FCVT (S to D, D to S) inline,
+FRINTM, FRINTZ, FRINTA, FRINTX, FRINTI (S, D), FCVT (S to D, D to S, H to
+S and D) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
-arithmetic fast path needs FPCR.RMode = nearest. Contiguous scalar FCVT
+arithmetic fast path needs FPCR.RMode = nearest. FCVT
+from half takes a zero or normal half (exact under any FPCR, no flags) with
+integer ops and calls on subnormals and exponent 31. Contiguous scalar FCVT
 and min/max operations can stay in binary32 when their inputs are signed
 zeros or in-range normals exactly representable in that precision. The
 emitter restores the final S or D width of each destination. With FZ set, it also
@@ -475,10 +478,11 @@ exactly that meaning.
   when every rounded lane is in the integer range, and OR in IXC where a
   lane was not integral. SCVTF/UCVTF on D lanes convert lane by lane: exact
   for integers of at most 53 significant bits, else with RMode nearest and
-  IXC ORed in. FCVTL(2) (S to D) needs no NaN (FZ: denormal) lane; FCVTN(2)
+  IXC ORed in. FCVTL(2) (S to D) needs no NaN (FZ: denormal) lane, FCVTL(2)
+  (H to S) every lane a zero or normal half (as scalar FCVT from half); FCVTN(2)
   (D to S) needs RMode nearest and every result a normal single with
   biased exponent 2..253 or a zero from a zero, and ORs in IXC unless the
-  round trip is exact. Half-precision FCVTN/FCVTL, FCVTXN, FMULX, the
+  round trip is exact. FCVTN to half, FCVTXN, FMULX, the
   estimates and steps and the fixed-point conversions are calls.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitFp` without
