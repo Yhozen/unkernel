@@ -132,6 +132,9 @@ export interface BlockStats {
 	async: number;
 	bytesRead: number;
 	bytesWritten: number;
+	/** Async requests not yet completed, and completed ones the kernel has not reaped (stats() only). */
+	inflight?: number;
+	done?: number;
 }
 
 /** Copy a contiguous buffer into a list of memory views (scatter). */

@@ -122,6 +122,8 @@ export interface BlobDiskSpec extends SpecCommon {
 	/** Bytes per read from the Blob, default 1 MiB; this many chunks (default 64) are kept. */
 	chunkSize?: number;
 	cacheChunks?: number;
+	/** Read synchronously with FileReaderSync where the kernel's thread has it (a dedicated worker; default true): no async request completion. */
+	sync?: boolean;
 }
 
 /** DiskBase over a Blob: chunked Blob.slice().arrayBuffer() reads with a small LRU of chunks. */
@@ -130,8 +132,21 @@ export class BlobBase {
 	readonly zero = false;
 	#blob: Blob; #chunk: number; #max: number;
 	#cache = new Map<number, Promise<Uint8Array>>();
-	constructor(blob: Blob, chunkSize = 1 << 20, cacheChunks = 64) {
+	#reader: { readAsArrayBuffer(b: Blob): ArrayBuffer } | null = null;
+	#sync = new Map<number, Uint8Array>();
+	constructor(blob: Blob, chunkSize = 1 << 20, cacheChunks = 64, sync = true) {
 		this.#blob = blob; this.size = blob.size; this.#chunk = chunkSize; this.#max = cacheChunks;
+		const FRS = (globalThis as { FileReaderSync?: new () => { readAsArrayBuffer(b: Blob): ArrayBuffer } }).FileReaderSync;
+		if (sync && FRS) this.#reader = new FRS();
+	}
+	#getSync(i: number): Uint8Array {
+		let c = this.#sync.get(i);
+		if (c) { this.#sync.delete(i); this.#sync.set(i, c); return c; }
+		const a = i * this.#chunk;
+		c = new Uint8Array(this.#reader!.readAsArrayBuffer(this.#blob.slice(a, Math.min(this.size, a + this.#chunk))));
+		this.#sync.set(i, c);
+		while (this.#sync.size > this.#max) this.#sync.delete(this.#sync.keys().next().value as number);
+		return c;
 	}
 	#get(i: number): Promise<Uint8Array> {
 		let p = this.#cache.get(i);
@@ -143,7 +158,19 @@ export class BlobBase {
 		while (this.#cache.size > this.#max) this.#cache.delete(this.#cache.keys().next().value as number);
 		return p;
 	}
-	async read(off: number, len: number): Promise<Uint8Array> {
+	read(off: number, len: number): Uint8Array | Promise<Uint8Array> {
+		if (!this.#reader) return this.#readAsync(off, len);
+		const out = new Uint8Array(len);
+		const end = Math.min(off + len, this.size);
+		for (let pos = off; pos < end;) {
+			const i = Math.floor(pos / this.#chunk), c = this.#getSync(i), o = pos - i * this.#chunk;
+			const n = Math.min(c.length - o, end - pos);
+			if (n <= 0) break;
+			out.set(c.subarray(o, o + n), pos - off); pos += n;
+		}
+		return out;
+	}
+	async #readAsync(off: number, len: number): Promise<Uint8Array> {
 		const out = new Uint8Array(len);
 		const end = Math.min(off + len, this.size);
 		for (let pos = off; pos < end;) {
@@ -251,7 +278,7 @@ export const coreDevices: DeviceRegistry = {
 			return new CowDisk(base, { log: ctx.log });
 		},
 		blob(spec: BlobDiskSpec) {
-			return new BaseDisk(new BlobBase(spec.blob, spec.chunkSize, spec.cacheChunks) as unknown as DiskBase);
+			return new BaseDisk(new BlobBase(spec.blob, spec.chunkSize, spec.cacheChunks, spec.sync ?? true) as unknown as DiskBase);
 		},
 	},
 	backends: {
