@@ -23,7 +23,7 @@ const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
 pub const abi_version: u32 = 4;
-pub const cpu_size: usize = 9 << 20;
+pub const cpu_size: usize = 17 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -143,7 +143,7 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024 - dtlb_extra_ops;
+const nops = 896 * 1024 - dtlb_extra_ops;
 /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
 /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
 /// KW_CPU_SIZE stays. The nursery shrinks by as much.
@@ -154,7 +154,7 @@ const dtlb_extra_ops = blk: {
 /// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
-pub const ten_default = 128 * 1024;
+pub const ten_default = 512 * 1024;
 /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
 /// ring position is that number modulo the ring's size, `opIndex`), so a
 /// number names one copy and a module's member check (jitcore.zig,
