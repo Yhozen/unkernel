@@ -56,6 +56,8 @@ import { isZeroBlock, kwsparseHeader } from "./kwsparse.ts";
 const BLOCK = 4096;
 /** The extent size of a new disk. */
 export const OPFS_EXTENT = 8 * 1048576;
+/** How long an extent open may stay pending before OpfsDisk tries it again (ms). */
+const OPEN_RETRY_MS = 5000;
 const SLOT = 4096;
 const MAGIC = "KWOPFSH1";
 const META = "meta";
@@ -160,6 +162,8 @@ export interface OpfsDiskStats {
 	/** Header writes (generations, grows, formats). */
 	headerWrites: number;
 	errors: number;
+	/** Extent opens tried again after hanging (#openRetrying). */
+	openRetries?: number;
 }
 
 // Not crypto.randomUUID(): that needs a secure context.
@@ -269,6 +273,10 @@ export class OpfsDisk implements BlockDevice {
 	#dirty = new Set<number>();
 	/** Extent -> the tail of the requests waiting on it (never rejects). */
 	#tails = new Map<number, Promise<void>>();
+	/** Diagnostics: when each pending extent open and each extent's wait chain started (watchdog logs ones older than 10 s). */
+	#opening = new Map<number, number>();
+	#tailSince = new Map<number, number>();
+	#watchdog: ReturnType<typeof setInterval> | null = null;
 	/** The next write starts a new generation. */
 	#sealed = true;
 
@@ -415,9 +423,11 @@ export class OpfsDisk implements BlockDevice {
 		if (r instanceof Promise) {
 			// Gone in the reaction that settles it, registered before the caller's: once BlockHost
 			// completes the request, nothing is left waiting on the extent (snapshotSeal() checks).
-			const done = () => { if (this.#tails.get(x) === t) this.#tails.delete(x); };
+			const done = () => { if (this.#tails.get(x) === t) { this.#tails.delete(x); this.#tailSince.delete(x); } };
 			const t: Promise<void> = r.then(done, done);
+			if (!this.#tailSince.has(x)) this.#tailSince.set(x, Date.now());
 			this.#tails.set(x, t);
+			this.#watch();
 		}
 		return r;
 	}
@@ -442,9 +452,14 @@ export class OpfsDisk implements BlockDevice {
 	async #openExtent(x: number, create: boolean): Promise<OpfsSyncFile | null> {
 		const had = this.#present.has(x);
 		let f: OpfsSyncFile;
+		this.#opening.set(x, Date.now());
+		// Room first: the handles open plus those being opened stay within maxOpen.
+		this.#evict(1);
 		try {
-			f = await this.dir.open(extentName(x), create);
+			f = await this.#openRetrying(x, create);
+			this.#opening.delete(x);
 		} catch (e) {
+			this.#opening.delete(x);
 			if (!create && (e as Error)?.name === "NotFoundError") {
 				this.#present.delete(x);
 				this.#sizes.delete(x);
@@ -466,11 +481,58 @@ export class OpfsDisk implements BlockDevice {
 		return f;
 	}
 
+	/**
+	 * dir.open() for extent x, tried again when it neither opens nor fails within OPEN_RETRY_MS: Chrome
+	 * was seen to leave a createSyncAccessHandle() pending for good (one extent of ~1500, 8 CPUs writing),
+	 * which stalled the guest. A late handle from an abandoned try is closed; "in use" while an abandoned
+	 * try may hold the lock is retried after a pause.
+	 */
+	async #openRetrying(x: number, create: boolean): Promise<OpfsSyncFile> {
+		const name = extentName(x);
+		let abandoned = 0;
+		for (let tries = 1; ; tries++) {
+			const p = this.dir.open(name, create);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const r = await Promise.race([
+				p.then((f) => ({ f }), (e: unknown) => ({ e })),
+				new Promise<null>((res) => { timer = setTimeout(() => res(null), OPEN_RETRY_MS); }),
+			]);
+			clearTimeout(timer);
+			if (r === null) {
+				abandoned++;
+				this.stats.openRetries = (this.stats.openRetries ?? 0) + 1;
+				this.log(`[opfs] ${this.name}: extent ${x} open pending ${OPEN_RETRY_MS} ms (try ${tries}): trying again`);
+				p.then((late) => { try { late.close(); } catch {} this.log(`[opfs] ${this.name}: extent ${x}: a late handle from an abandoned open closed`); }, () => {});
+				continue;
+			}
+			if ("f" in r) {
+				if (tries > 1) this.log(`[opfs] ${this.name}: extent ${x} opened on try ${tries}`);
+				return r.f;
+			}
+			if (abandoned && tries < 200 && ((r.e as Error)?.name === "DiskInUseError" || (r.e as Error)?.name === "NoModificationAllowedError")) {
+				await new Promise((res) => setTimeout(res, 250));
+				continue;
+			}
+			throw r.e;
+		}
+	}
+
+	#watch(): void {
+		if (this.#watchdog || typeof setInterval !== "function") return;
+		this.#watchdog = setInterval(() => {
+			const now = Date.now(), old = (m: Map<number, number>) => [...m].filter(([, t]) => now - t > 10000).map(([x, t]) => `${x}:${Math.round((now - t) / 1000)}s`);
+			const o = old(this.#opening), t = old(this.#tailSince);
+			if (o.length || t.length) this.log?.(`[opfs] ${this.name}: stuck opens [${o.join(" ")}] waits [${t.join(" ")}] open=${this.#open.size} tails=${this.#tails.size} opens=${this.stats.opens} evictions=${this.stats.evictions}`);
+			if (!this.#tails.size && !this.#opening.size) { clearInterval(this.#watchdog!); this.#watchdog = null; }
+		}, 10000);
+	}
+
 	/** Close the least recently used handles with nothing waiting on them, to stay under maxOpen. */
-	#evict(): void {
-		if (this.#open.size < this.maxOpen) return;
+	#evict(reserve = 0): void {
+		const limit = Math.max(1, this.maxOpen - reserve - (reserve ? this.#opening.size - 1 : 0));
+		if (this.#open.size < limit) return;
 		for (const [x, f] of this.#open) {
-			if (this.#open.size < this.maxOpen) break;
+			if (this.#open.size < limit) break;
 			if (this.#tails.has(x)) continue;
 			if (this.#dirty.has(x)) {
 				f.flush();
