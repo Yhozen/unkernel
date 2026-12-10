@@ -3996,7 +3996,7 @@ fn ldst1(e: *Emit, v: V, at: At) void {
     const load = v.k == .ld1;
     cm.get(e, v.n);
     e.set(cm.l_va);
-    e.tlbCheck(at.k, at.pc, if (load) jc.tlb_r_off else jc.tlb_w_off, per * v.sh);
+    if (load) e.tlbCheckSplit(at.k, at.pc, per * v.sh) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, per * v.sh);
     if (e.mem32) e.op(W.i64_ext_u);
     e.set(lu);
     for (0..v.sh) |j| {
@@ -4035,7 +4035,7 @@ fn ldstN(e: *Emit, v: V, at: At) void {
     const load = v.k == .ldn;
     cm.get(e, v.n);
     e.set(cm.l_va);
-    e.tlbCheck(at.k, at.pc, if (load) jc.tlb_r_off else jc.tlb_w_off, total);
+    if (load) e.tlbCheckSplit(at.k, at.pc, total) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, total);
     if (e.mem32) e.op(W.i64_ext_u);
     e.set(lu);
     if (load) {
@@ -4199,7 +4199,7 @@ fn pairEmit(e: *Emit, v: V, at: At) void {
         e.op(W.i64_add);
     }
     e.set(cm.l_va);
-    e.tlbCheck(at.k, at.pc, if (load) jc.tlb_r_off else jc.tlb_w_off, 2 * n);
+    if (load) e.tlbCheckSplit(at.k, at.pc, 2 * n) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, 2 * n);
     if (e.mem32) e.op(W.i64_ext_u);
     e.set(lu);
     for (0..2) |j| {
@@ -4240,7 +4240,7 @@ fn ldstSingle(e: *Emit, v: V, at: At) void {
     const n: u64 = @as(u64, 1) << v.size;
     cm.get(e, v.n);
     e.set(cm.l_va);
-    e.tlbCheck(at.k, at.pc, if (v.k == .st1s) jc.tlb_w_off else jc.tlb_r_off, n);
+    if (v.k == .st1s) e.tlbCheck(at.k, at.pc, jc.tlb_w_off, n) else e.tlbCheckSplit(at.k, at.pc, n);
     switch (v.k) {
         .ld1s => {
             get(e, v.d);

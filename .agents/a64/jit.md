@@ -133,6 +133,9 @@ What `emit` may do, with the core's `Emit` (jitcore.zig):
   stack or hands the op back on a miss (unmapped, straddling the page end,
   a page holding decoded code: `code_flag` in the write TLB), which keeps
   faults and SMC exact. One check covers a pair or Q access in one page.
+  A load into V registers takes `e.tlbCheckSplit(at.k, at.pc, size)`
+  instead: the same check, but an access that crosses a page end runs on
+  (Memory, below).
 - Leave: `e.exit(target, jc.code_done)` (a terminator; in a region it
   continues at a member through `memberTail`), side exits
   `e.exit(target, jc.code_side + at.k)` + `e.brExit()` or, in a region
@@ -241,6 +244,19 @@ memory changes nothing: the tier's fast path uses plain accesses too.
   no permission, not in the TLB yet, a straddle, one that wraps past
   2^64), an LDP/STP Q whose 32 bytes cross a page end, and stores into a
   page holding decoded code (the interpreter stores and tracks them).
+- Except loads into V registers (LDR B/H/S/D/Q in every addressing mode,
+  LDP Q here; LDP S/D/Q, LD1-4 and LD1 one lane/LD1R in vec.zig) that
+  cross a page end: on the miss `tlbCheckSplit` calls `Cpu.jitLoadSplit`
+  (through env.table; 4 i64 in, i64 out), which reads both pages through
+  the TLB (filling it), copies the bytes to `priv.split` (64 bytes per
+  CPU) and returns its address; the access then loads from there and the
+  code runs on. An in-page miss or a fault returns 0, and the op is handed
+  back as before. Unaligned vector loops (ggml's Q8_0 rows, 34-byte
+  blocks) cross a page every few dozen iterations, and each hand-back
+  cost them about 1.3 us. Integer loads and stores stay as they were;
+  filling the TLB and running on after any miss made perl and python
+  10-30% slower when tried (2026-12-05). The call site adds about 25
+  module bytes.
 - Register writes keep the reference's order (writeback, Rt, Rt2). Past
   the check nothing can fail, so only coinciding registers matter: a
   writeback whose base is also a loaded register is left out, Rt2 is
@@ -495,7 +511,8 @@ exactly that meaning.
   (swizzle gives 0 from 16 on, TBL's rule), TBX a bitselect.
 - **Loads and stores.** LD1-4/ST1-4 (multiple structures, 1-4 registers),
   LD1/ST1 (one lane), LD1R, LDP/STP/LDNP/STNP of S, D and Q: one TLB check
-  over the whole access (else handed back), then v128 loads and stores
+  over the whole access (else handed back; a load across a page end runs
+  on, Memory), then v128 loads and stores
   (with byte shuffles for LD2-4/ST2-4), writeback last. LD2-4/ST2-4 single
   lane and replicate are calls.
 - **AES.** Table lookups in `jc.AesTab` (cpu-relative, filled from core.aes
