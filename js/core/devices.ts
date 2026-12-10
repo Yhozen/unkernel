@@ -31,7 +31,7 @@
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
-import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
+import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats, type DiskBase } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { RemapBase } from "./remap.ts";
 import { BootError } from "./load.ts";
@@ -111,7 +111,52 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
-export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
+/**
+ * A read-only disk over a Blob or File (browsers: a file the visitor picked), read in place with
+ * Blob.slice() in the kernel's worker: nothing is copied or uploaded. Its size is the Blob's,
+ * rounded down to 512 bytes (pad the Blob to keep a tail).
+ */
+export interface BlobDiskSpec extends SpecCommon {
+	kind: "blob";
+	blob: Blob;
+	/** Bytes per read from the Blob, default 1 MiB; this many chunks (default 64) are kept. */
+	chunkSize?: number;
+	cacheChunks?: number;
+}
+
+/** DiskBase over a Blob: chunked Blob.slice().arrayBuffer() reads with a small LRU of chunks. */
+export class BlobBase {
+	readonly size: number;
+	readonly zero = false;
+	#blob: Blob; #chunk: number; #max: number;
+	#cache = new Map<number, Promise<Uint8Array>>();
+	constructor(blob: Blob, chunkSize = 1 << 20, cacheChunks = 64) {
+		this.#blob = blob; this.size = blob.size; this.#chunk = chunkSize; this.#max = cacheChunks;
+	}
+	#get(i: number): Promise<Uint8Array> {
+		let p = this.#cache.get(i);
+		if (p) { this.#cache.delete(i); this.#cache.set(i, p); return p; }
+		const a = i * this.#chunk;
+		p = this.#blob.slice(a, Math.min(this.size, a + this.#chunk)).arrayBuffer().then((b) => new Uint8Array(b));
+		p.catch(() => this.#cache.delete(i));
+		this.#cache.set(i, p);
+		while (this.#cache.size > this.#max) this.#cache.delete(this.#cache.keys().next().value as number);
+		return p;
+	}
+	async read(off: number, len: number): Promise<Uint8Array> {
+		const out = new Uint8Array(len);
+		const end = Math.min(off + len, this.size);
+		for (let pos = off; pos < end;) {
+			const i = Math.floor(pos / this.#chunk), c = await this.#get(i), o = pos - i * this.#chunk;
+			const n = Math.min(c.length - o, end - pos);
+			if (n <= 0) break;
+			out.set(c.subarray(o, o + n), pos - off); pos += n;
+		}
+		return out;
+	}
+}
+
+export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | BlobDiskSpec;
 
 /** The network device: a NetStack over a backend. */
 export interface NetSpec extends SpecCommon {
@@ -204,6 +249,9 @@ export const coreDevices: DeviceRegistry = {
 			const base = spec.remap ? new RemapBase(http, { chunkSize: spec.remap.chunkSize, served: Uint32Array.from(spec.remap.served) }) : http;
 			if (spec.readOnly) return new BaseDisk(base);
 			return new CowDisk(base, { log: ctx.log });
+		},
+		blob(spec: BlobDiskSpec) {
+			return new BaseDisk(new BlobBase(spec.blob, spec.chunkSize, spec.cacheChunks) as unknown as DiskBase);
 		},
 	},
 	backends: {
