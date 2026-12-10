@@ -98,6 +98,7 @@
 #                  Default 1
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
+#   KWEMU_EXTRA_FLAGS=...  more zig build options for the kwemu libraries (e.g. -Dkwemu-jit-threshold=2048)
 #   JOBS=n         parallelism (default: nproc)
 #   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
 #   KW_EXTRA_CONFIG="f..."  more fragments from arch/wasm/configs, merged after the kernel's
@@ -252,7 +253,7 @@ kwemu_obj() {
 		# Always run it: zig build is incremental and keeps libkwemu.a current
 		# (also after a `zig build` or `zig build test` without the JIT option).
 		need_zig
-		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "${flags[@]}" --prefix "$prefix" >&2) || return 1
+		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "${flags[@]}" ${KWEMU_EXTRA_FLAGS:-} --prefix "$prefix" >&2) || return 1
 		k="$prefix/lib/libkwemu.a"
 	fi
 	if [ ! -f "$k" ]; then
