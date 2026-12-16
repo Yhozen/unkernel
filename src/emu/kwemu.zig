@@ -145,7 +145,9 @@ const nblocks = block_ways * nsets;
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
 // wasmdroid: 896K ops (iOS's code thrashed the 128K ring); upstream's transfer cache takes its ops from these.
-const nops = 896 * 1024 - dtlb_extra_ops - xfer_extra_ops;
+const nops = 896 * 1024 - dtlb_extra_ops - xfer_extra_ops - pool_extra_ops;
+/// Ops given up for JIT slots beyond 1024 (-Dkwemu-jit-pool), in steps of 1024 ops, so KW_CPU_SIZE stays.
+const pool_extra_ops = if (jc.enabled and jc.npool > 1024) ((jc.npool - 1024) * jc.slot_bytes + 16 * 1024 - 1) / (16 * 1024) * 1024 else 0;
 /// Ops given up for the JIT transfer cache (jc.xfer_n 16-byte entries + log + page filter)
 /// so KW_CPU_SIZE stays unchanged.
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;

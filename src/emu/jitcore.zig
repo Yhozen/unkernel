@@ -72,7 +72,9 @@ const Block = kwemu.Block;
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Table slots (stub functions) owned by kwemu.
-pub const npool = 1024;
+pub const npool: comptime_int = options.jit_pool;
+/// Bytes of State per slot (slot_off, owner, members, member_op, page, size), for the op arena to give up (kwemu.zig).
+pub const slot_bytes: comptime_int = 2 + 4 + 2 * max_members + 2 * max_members + 8 + 2;
 /// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
 pub const xfer_sets = 1024;
 pub const xfer_ways = 2;
