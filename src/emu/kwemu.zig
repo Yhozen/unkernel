@@ -36,7 +36,7 @@ const page_shift = 12;
 const page_size: u64 = 1 << page_shift;
 const page_mask: u64 = page_size - 1;
 /// Exec TLB sets.
-const tlb_bits = 8;
+const tlb_bits = 10; // rev23: 1024 exec-TLB sets (UniOS xtlb.patch)
 const tlb_n = 1 << tlb_bits;
 /// Data TLB entries (read and write each). The JIT derives its index mask
 /// from the array length.
@@ -145,7 +145,9 @@ const nblocks = block_ways * nsets;
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
 // wasmdroid: 896K ops (iOS's code thrashed the 128K ring); upstream's transfer cache takes its ops from these.
-const nops = 896 * 1024 - dtlb_extra_ops - xfer_extra_ops - pool_extra_ops;
+const nops = 896 * 1024 - dtlb_extra_ops - xfer_extra_ops - pool_extra_ops - xtlb_extra_ops;
+/// Ops given up for the exec TLB sets beyond 256 (rev23 xtlb), so KW_CPU_SIZE stays.
+const xtlb_extra_ops = 2 * (tlb_n - 256) * @sizeOf(XTlb) / @sizeOf(Slot);
 /// Ops given up for JIT slots beyond 1024 (-Dkwemu-jit-pool), in steps of 1024 ops, so KW_CPU_SIZE stays.
 const pool_extra_ops = if (jc.enabled and jc.npool > 1024) ((jc.npool - 1024) * jc.slot_bytes + 16 * 1024 - 1) / (16 * 1024) * 1024 else 0;
 /// Ops given up for the JIT transfer cache (jc.xfer_n 16-byte entries + log + page filter)
@@ -456,7 +458,7 @@ pub const Cpu = extern struct {
         if (end <= start) return;
         const first = start >> page_shift;
         const last = (end - 1) >> page_shift;
-        if (last - first >= tlb_n) return self.flushAll();
+        if (last - first >= 256) return self.flushAll(); // keep the range flush cutoff
         var vpn = first;
         var xhit = false;
         while (true) : (vpn += 1) {
