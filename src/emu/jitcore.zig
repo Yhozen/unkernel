@@ -713,11 +713,12 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const s = b.jx.st;
     b.jx.st = s | ref_bit; // referenced (clock)
     const slot = s & slot_mask;
+    const m: u64 = (s >> member_shift) & 0xff;
     const st = &cpu.priv.jit;
     const tidx: u64 = @as(u64, st.slot_base) + st.slot_off[slot];
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
-    if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
-        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+    if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256 and slot < (1 << 10) and m < (1 << 6)) {
+        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (m << 42) | (tidx << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
         if (set[0].pc == b.pc) {
@@ -740,7 +741,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     st.cur = @intFromPtr(b);
     st.cur_slot = slot;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
-    return pool[slot](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
+    return pool[slot](@intFromPtr(x), @intFromPtr(cpu), irqp, jl | (m << v2_pos_shift));
 }
 
 /// Pool entry of the module whose code returned from `enter` (the entered
@@ -1242,6 +1243,20 @@ pub fn Jit(comptime I: type) type {
         const Op = I.Op;
         const Use = I.Use;
 
+        const SlotPatches = struct {
+            at: [128]u16 = undefined,
+            n: usize = 0,
+            fn add(p: *SlotPatches, e: *Emit, off: usize) void {
+                if (p.n < p.at.len and off <= std.math.maxInt(u16)) {
+                    p.at[p.n] = @intCast(off);
+                    p.n += 1;
+                } else e.ok = false;
+            }
+            fn patch(p: *const SlotPatches, buf: *[buf_size]u8, slot: u32) void {
+                for (p.at[0..p.n]) |off| Emit.patchSleb32(buf, off, @bitCast(slot));
+            }
+        };
+
         pub const Emit = struct {
             buf: *[buf_size]u8,
             pos: usize = 0,
@@ -1284,8 +1299,10 @@ pub fn Jit(comptime I: type) type {
             hint_len: usize = 0,
             /// Region exit-grow threshold per KiB, baked into `chainOut`.
             grow_thresh: u32 = 0,
+            /// Patch sites for this module's pool slot (`own_slot`), filled in `install()` after `allocSlot`.
+            slot_patches: ?*SlotPatches = null,
 
-            fn init(st: *State, region: ?*Region) Emit {
+            fn init(st: *State, region: ?*Region, sp: ?*SlotPatches) Emit {
                 return .{
                     .buf = &st.buf,
                     .mem32 = st.caps & cap_mem32 != 0,
@@ -1297,7 +1314,27 @@ pub fn Jit(comptime I: type) type {
                     .chain = st.chain,
                     .slot_base = st.slot_base,
                     .grow_thresh = st.grow_threshold,
+                    .slot_patches = sp,
                 };
+            }
+
+            /// Push this module's pool slot index as a patched i64.const.
+            fn ownSlotConst(e: *Emit) void {
+                e.op(W.i64_const);
+                const at = e.reserve();
+                if (e.ok) {
+                    Emit.patchSleb32(e.buf, at, 0);
+                    if (e.slot_patches) |sp| sp.add(e, at);
+                }
+            }
+
+            /// Store this module's pool slot index into cpu.priv.jit.cur_slot (return-to-run path).
+            fn storeOwnSlot(e: *Emit) void {
+                if (!e.chain) return;
+                e.get(l_cpu);
+                e.addr();
+                e.ownSlotConst();
+                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
             }
 
             pub fn op(e: *Emit, b: u8) void {
@@ -1773,6 +1810,7 @@ pub fn Jit(comptime I: type) type {
                 e.k64(npc);
                 e.mem(W.i64_store, 3, 32 * 8);
                 e.curV2(rg);
+                e.storeOwnSlot();
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -1891,7 +1929,7 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_load, 3, xfer_off + 24);
                 e.set(lt);
                 e.close(); // hit
-                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
+                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:10 | m:6 | tidx:16)
                 e.get(lt);
                 e.k64(24);
                 e.op(W.i64_shr_u);
@@ -1901,16 +1939,14 @@ pub fn Jit(comptime I: type) type {
                 // Open regions count exit-growth hits on targets of another slot.
                 if (can_grow) {
                     const own = l_next;
-                    const h = l_cur;
+                    const h = l_g; // keep l_cur intact for regionExit on return-to-run
                     const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
-                    e.get(l_cpu);
-                    e.addr();
-                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
+                    e.ownSlotConst();
                     e.set(own);
                     e.get(lt);
                     e.k64(32);
                     e.op(W.i64_shr_u);
-                    e.k64(0xffff);
+                    e.k64(0x3ff);
                     e.op(W.i64_and);
                     e.get(own);
                     e.op(W.i64_ne);
@@ -1961,27 +1997,20 @@ pub fn Jit(comptime I: type) type {
                 I.poll(e);
                 e.op(W.br_if);
                 e.uleb(0);
-                // charge, cur, cur_slot, tail-call target table slot
+                // charge, pack target member m into jl >> v2_pos_shift, tail-call target table slot
+                // (cur and cur_slot are written only when a function returns to `run`).
                 e.get(l_jl);
                 e.get(I.l_va);
                 e.op(W.i64_sub);
-                e.set(l_jl);
-                e.get(l_cpu);
-                e.addr();
-                e.get(l_cpu);
                 e.get(lt);
-                e.k64(0xffffff);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
-                e.get(l_cpu);
-                e.addr();
-                e.get(lt);
-                e.k64(32);
+                e.k64(42);
                 e.op(W.i64_shr_u);
-                e.k64(0xffff);
+                e.k64(0x3f);
                 e.op(W.i64_and);
-                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
+                e.k64(v2_pos_shift);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+                e.set(l_jl);
                 e.statCx(Cx.chained);
                 e.get(l_x);
                 e.get(l_cpu);
@@ -2089,13 +2118,15 @@ pub fn Jit(comptime I: type) type {
             const cut = false;
             var limit: usize = b.n;
             var len: usize = 0;
+            var slot_patches: SlotPatches = .{};
             while (true) {
                 const saved_idx = rg.idx;
                 len = while (true) {
                     var work_rg = rg.*;
                     if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
                     const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
-                    if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
+                    slot_patches.n = 0;
+                    if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed, &slot_patches)) |n| {
                         if (work_rg.n > 1) {
                             rg.idx = work_rg.idx;
                             rg.op_patch = work_rg.op_patch;
@@ -2165,6 +2196,7 @@ pub fn Jit(comptime I: type) type {
             if (!home) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             st.size[i] = @intCast(len - @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len);
+            slot_patches.patch(&st.buf, @intCast(i));
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);
             if (r < 0) {
                 if (hot) b.jx.st = never;
@@ -2436,20 +2468,20 @@ pub fn Jit(comptime I: type) type {
         /// returns its length. On error.Overflow, `limit.*` is the number of ops of
         /// b that were emitted.
         pub fn emitModule(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize) Error!usize {
-            return emitModuleClosed(cpu, b, rg, limit, false);
+            return emitModuleClosed(cpu, b, rg, limit, false, null);
         }
 
         /// A fresh Emit in cpu.priv.emit: the emission state (with the
         /// ISA's planner scratch) stays off the kernel stack. One module is
         /// emitted at a time per CPU, as in `buf`.
-        fn newEmit(cpu: *Cpu, rg: ?*Region) *Emit {
+        fn newEmit(cpu: *Cpu, rg: ?*Region, sp: ?*SlotPatches) *Emit {
             comptime std.debug.assert(@sizeOf(Emit) <= emit_size and @alignOf(Emit) <= 8);
             const e: *Emit = @ptrCast(&cpu.priv.emit);
-            e.* = Emit.init(&cpu.priv.jit, rg);
+            e.* = Emit.init(&cpu.priv.jit, rg, sp);
             return e;
         }
 
-        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
+        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool, sp: ?*SlotPatches) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
             const lim = if (rg != null) all.len else limit.*;
@@ -2458,13 +2490,13 @@ pub fn Jit(comptime I: type) type {
             limit.* = u;
             const max_m = @min(cpu.priv.jit.region_max, max_members);
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
-                if (try emitRegionV2(cpu, r, closed or r.n >= max_m)) |len| return len;
+                if (try emitRegionV2(cpu, r, closed or r.n >= max_m, sp)) |len| return len;
             };
             const full = u == all.len;
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
             const can_grow = !closed and !self_loop and (if (rg) |r| r.n < max_m else max_m > 1);
 
-            const e = newEmit(cpu, rg);
+            const e = newEmit(cpu, rg, sp);
             // b's per-member state (a region's members set their own).
             I.beginMember(e, all[0..u]);
             // A region's prologue and epilogue cover the union over its members:
@@ -2544,14 +2576,24 @@ pub fn Jit(comptime I: type) type {
             }
             e.close();
 
-            // epilogue: write back, pc, return (jl << 8) | code
+            // epilogue: write back, pc, chain if hot, else record cur/cur_slot and return (jl << 8) | code
             I.epilogue(e, use);
             e.get(l_x);
             e.addr();
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
-            if (rg != null) regionExit(e);
             e.chainOut(if (rg == null) b.ninsn else null, can_grow);
+            if (rg != null) {
+                regionExit(e);
+            } else if (e.chain) {
+                e.get(l_cpu);
+                e.addr();
+                e.get(l_cpu);
+                e.k64(@intFromPtr(b) - @intFromPtr(cpu));
+                e.op(W.i64_add);
+                e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+            }
+            e.storeOwnSlot();
             e.get(l_jl);
             e.k64(8);
             e.op(W.i64_shl);
@@ -2584,7 +2626,7 @@ pub fn Jit(comptime I: type) type {
         /// function (`transferV2`), which enters the member through its
         /// checked entry; jl carries the member's position (`v2_pos_shift`).
         /// A region that is a single cluster is emitted as v1 (null).
-        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
+        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool, sp: ?*SlotPatches) Error!?usize {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits).
             var reach: [max_members]u32 = undefined;
@@ -2630,7 +2672,7 @@ pub fn Jit(comptime I: type) type {
             }
             if (nc == 1) return null;
 
-            const e = newEmit(cpu, rg);
+            const e = newEmit(cpu, rg, sp);
             e.v2 = true;
             e.tail = cpu.priv.jit.caps & cap_tail != 0;
 
@@ -2684,16 +2726,11 @@ pub fn Jit(comptime I: type) type {
                     e.gset();
                 }
                 for (0..n) |_| e.open(W.block, W.void_t);
-                // the entered member: (cur.st >> member_shift) & 0xff
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                e.addr();
-                e.mem(W.i32_load, 2, jst_off);
-                e.k32(member_shift);
-                e.op(W.i32_shr_u);
-                e.k32(0xff);
-                e.op(W.i32_and);
+                // the entered member: unpacked from jl >> v2_pos_shift
+                e.get(l_jl);
+                e.k64(v2_pos_shift);
+                e.op(W.i64_shr_u);
+                e.op(W.i32_wrap);
                 e.op(W.br_table);
                 e.uleb(n);
                 for (0..n) |i| e.uleb(i);
@@ -2704,6 +2741,8 @@ pub fn Jit(comptime I: type) type {
                     e.get(l_cpu);
                     e.get(l_irq);
                     e.get(l_jl);
+                    e.k64(max_jl);
+                    e.op(W.i64_and);
                     // unchecked, at its position
                     e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
                     e.op(W.i64_or);
@@ -2788,8 +2827,9 @@ pub fn Jit(comptime I: type) type {
                 e.addr();
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
-                regionExit(e);
                 e.chainOut(null, !closed);
+                regionExit(e);
+                e.storeOwnSlot();
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -3008,18 +3048,12 @@ pub fn Jit(comptime I: type) type {
                 }
             }
             rg.poll_mask = pm;
-            // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
-            // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
-            e.get(l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            e.tee(l_cur);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.k64(member_shift);
+            // Unpack entered member m from jl >> v2_pos_shift (zero memory loads),
+            // mask jl back to max_jl, set l_g = 1 << m (already validated by run/xfer),
+            // and l_next = 2 * m + 1. (Each emitMember sets l_cur to its own block.)
+            e.get(l_jl);
+            e.k64(v2_pos_shift);
             e.op(W.i64_shr_u);
-            e.k64(0xff);
-            e.op(W.i64_and);
             e.tee(l_next);
             e.k64(1);
             e.get(l_next);
@@ -3030,6 +3064,10 @@ pub fn Jit(comptime I: type) type {
             e.k64(1);
             e.op(W.i64_or);
             e.set(l_next);
+            e.get(l_jl);
+            e.k64(max_jl);
+            e.op(W.i64_and);
+            e.set(l_jl);
             var all: [max_members]u8 = undefined;
             for (0..rg.n) |m| all[m] = @intCast(m);
             emitMembersOf(e, cpu, rg, all[0..rg.n]);
@@ -3199,6 +3237,8 @@ pub fn Jit(comptime I: type) type {
 }
 
 comptime {
+    std.debug.assert(npool <= (1 << 10));
+    std.debug.assert(max_members <= (1 << 6));
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
     // count, and read and write TLBs of the same length. On a memory32 kernel
     // `tlbTag` takes it from the low half of va, so the mask ends below bit 24.
