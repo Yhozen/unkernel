@@ -1279,6 +1279,8 @@ pub fn Jit(comptime I: type) type {
             body: usize = 0,
             nhints: usize = 0,
             hint_len: usize = 0,
+            /// Region exit-grow threshold per KiB, baked into `chainOut`.
+            grow_thresh: u32 = 0,
 
             fn init(st: *State, region: ?*Region) Emit {
                 return .{
@@ -1291,6 +1293,7 @@ pub fn Jit(comptime I: type) type {
                     .rg = region,
                     .chain = st.chain,
                     .slot_base = st.slot_base,
+                    .grow_thresh = st.grow_threshold,
                 };
             }
 
@@ -1931,30 +1934,10 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_add);
                     e.set(h);
                     e.get(h);
-                    e.get(l_cpu);
-                    e.addr();
-                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                    // max(1, size >> 10)
-                    e.get(l_cpu);
-                    e.get(own);
-                    e.k64(1);
-                    e.op(W.i64_shl);
-                    e.op(W.i64_add);
-                    e.addr();
-                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
-                    e.k64(10);
-                    e.op(W.i64_shr_u);
-                    e.set(own);
-                    e.k64(1);
-                    e.get(own);
-                    e.get(own);
-                    e.op(W.i64_eqz);
-                    e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
-                    e.op(W.i64_mul);
-                    if (chain_grow_shift != 0) {
-                        e.k64(chain_grow_shift);
-                        e.op(W.i64_shl);
-                    }
+                    // Bake grow_threshold * max(1, size >> 10) << chain_grow_shift as a constant.
+                    const kib: u64 = @max(1, e.pos >> 10);
+                    const need_hits: u64 = (@as(u64, e.grow_thresh) * kib) << chain_grow_shift;
+                    e.k64(need_hits);
                     e.op(W.i64_ge_u);
                     e.op(W.br_if);
                     e.uleb(2); // leave
