@@ -198,7 +198,9 @@ pub const Block = extern struct {
     end_pc: u64,
     op: u32,
     /// Ops (incl. a trailing `goto` when the block does not end in a jump).
-    n: u16,
+    n: u8,
+    /// ISA-private flags (A64: bit 0 = block contains a followed B/BL).
+    flags: u8 = 0,
     /// Guest instructions.
     ninsn: u16,
     /// 64-byte chunks of the page the block's instructions occupy.

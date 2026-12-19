@@ -48,11 +48,28 @@ pub const Blocks = struct {
 
     /// Same raw words at the same pcs (pc, host address: checked by the caller).
     pub fn validate(cpu: *Cpu, b: *const Block) bool {
-        const page = b.host & ~page_mask;
         const arena = cpu.opArena(Op);
         const at = cpu.opIndex(b.op);
-        const o = arena[at..][0..b.ninsn];
         const raw: [*]const u32 = @ptrCast(arena + at + b.n);
+        const n: usize = b.ninsn;
+        if (b.flags == 0) {
+            // Linear block (no followed B/BL): instructions lie contiguously
+            // at b.host in one page. Skip touching the Op array and compare
+            // 2 instructions (64 bits) per step.
+            var h = b.host;
+            var k: usize = 0;
+            while (k + 2 <= n) : (k += 2) {
+                const exp: *const u64 = @ptrCast(@alignCast(raw + k));
+                if (Cpu.hostRead(u64, h) != exp.*) return false;
+                h += 8;
+            }
+            if (k < n) {
+                if (Cpu.hostRead(u32, h) != raw[k]) return false;
+            }
+            return true;
+        }
+        const page = b.host & ~page_mask;
+        const o = arena[at..][0..n];
         var pc = b.pc;
         for (o, 0..) |op, k| {
             if (Cpu.hostRead(u32, page + (pc & page_mask)) != raw[k]) return false;
@@ -72,6 +89,7 @@ pub const Blocks = struct {
         var cur = pc;
         var end = false;
         var mask: u64 = 0;
+        var non_linear: u8 = 0;
         while (n < max_block) {
             const inst = Cpu.hostRead(u32, page + (cur & page_mask));
             var d = ops.decode(inst, cur);
@@ -98,6 +116,7 @@ pub const Blocks = struct {
                             d.lo = ops.opLo(.bl_f, 0, 0, 0, @truncate(link), @truncate(link >> 8), 0, 0);
                         } else d.lo = @intFromEnum(ops.H.b_f);
                         cur = t;
+                        non_linear = 1;
                         end = false;
                     }
                 }
@@ -125,6 +144,7 @@ pub const Blocks = struct {
             .end_pc = cur,
             .op = start,
             .n = @intCast(n),
+            .flags = non_linear,
             .ninsn = @intCast(ninsn),
             .mask = mask,
         };
