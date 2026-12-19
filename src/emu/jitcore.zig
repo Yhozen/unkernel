@@ -1664,6 +1664,7 @@ pub fn Jit(comptime I: type) type {
             /// test, and continues in the member's own loop.
             pub fn toMember(e: *Emit, rg: *Region, t: usize) void {
                 if (t == rg.cur) {
+                    std.debug.assert(rg.self != 0);
                     const b = rg.block(t);
                     I.poll(e);
                     e.get(l_jl);
@@ -3038,8 +3039,30 @@ pub fn Jit(comptime I: type) type {
             // back to its start through `backEdge`, as in that module.
             const self_loop = u == all.len and I.selfLoop(all[all.len - 1], b);
             if (self_loop and @hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
-            e.open(W.loop, W.void_t);
-            rg.self = e.nest;
+            // Only wrap the member in a wasm `loop` when some path inside it can
+            // actually branch back to `rg.self` via `toMember(rg, rg.cur)`.
+            var need_loop = self_loop;
+            if (!need_loop) {
+                var spc = b.pc;
+                for (all[0..u]) |o| {
+                    if (I.indirect(o) or spc +% 4 == b.pc) {
+                        need_loop = true;
+                        break;
+                    }
+                    const ts = I.targets(o, b);
+                    if (ts[0] == b.pc or ts[1] == b.pc) {
+                        need_loop = true;
+                        break;
+                    }
+                    spc = I.nextPc(o, spc);
+                }
+            }
+            if (need_loop) {
+                e.open(W.loop, W.void_t);
+                rg.self = e.nest;
+            } else {
+                rg.self = 0;
+            }
             var pc = b.pc;
             for (all[0..u], 0..) |o, k| {
                 I.emitOp(e, o, k, pc, b, self_loop);
@@ -3055,7 +3078,7 @@ pub fn Jit(comptime I: type) type {
                     e.brExit();
                 }
             }
-            e.close();
+            if (need_loop) e.close();
         }
 
         /// Member m's checked entry (see above): checks, charge, then fall through
