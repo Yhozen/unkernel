@@ -2217,7 +2217,7 @@ pub fn Jit(comptime I: type) type {
             const set = kwemu.blockSet(t);
             for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
-                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
+                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or (selfLoop(cpu, c) and !tinySelfLoop(cpu, c))) return null;
                 return @intCast(i);
             }
             return null;
@@ -2349,7 +2349,7 @@ pub fn Jit(comptime I: type) type {
         /// guest (compiled in its own module).
         fn usable(cpu: *Cpu, b: *const Block) bool {
             return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and I.supported(I.ops(cpu, b)[0]) and
-                (b.jx.st >= compiled or !selfLoop(cpu, b));
+                (b.jx.st >= compiled or !selfLoop(cpu, b) or tinySelfLoop(cpu, b));
         }
 
         /// A pass through `b` is about to run: whether it runs compiled. Counts the
@@ -2804,17 +2804,26 @@ pub fn Jit(comptime I: type) type {
             return e.pos;
         }
 
+        fn tinySelfLoop(cpu: *Cpu, b: *const Block) bool {
+            if (b.n > 12 or !selfLoop(cpu, b)) return false;
+            for (I.ops(cpu, b)) |o| {
+                if (!I.supported(o)) return false;
+            }
+            return true;
+        }
+
         /// Index of the decoded block at pc t that may join b's region: valid under
         /// the current fill of its page (on b's page: also on b's host page), not
-        /// compiled, compilable, no self-loop.
-        fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
+        /// compiled, compilable, no large self-loop.
+        fn candidate(cpu: *Cpu, b: *const Block, t: u64, allow_tiny_loop: bool) ?u32 {
             const set = kwemu.blockSet(t);
             for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
                     if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
                 } else if (!current(cpu, c)) continue;
-                if (c.jx.st == never or c.jx.st >= compiled or !I.supported(I.ops(cpu, c)[0]) or selfLoop(cpu, c)) return null;
+                if (c.jx.st == never or c.jx.st >= compiled or !I.supported(I.ops(cpu, c)[0])) return null;
+                if (selfLoop(cpu, c) and (!allow_tiny_loop or !tinySelfLoop(cpu, c))) return null;
                 return @intCast(i);
             }
             return null;
@@ -2850,7 +2859,7 @@ pub fn Jit(comptime I: type) type {
                 for (I.ops(cpu, m)) |o| {
                     for (I.targets(o, m)) |t| {
                         if (rg.n == limit) return;
-                        if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
+                        if (t) |pc| if (candidate(cpu, b, pc, true)) |i| addMember(rg, i);
                     }
                 }
             }
@@ -2867,7 +2876,7 @@ pub fn Jit(comptime I: type) type {
             const base = b.pc & ~@as(u64, 0xfff);
             var pc = base;
             while (pc < base + 4096 and rg.n < limit) : (pc += 4) {
-                const i = candidate(cpu, b, pc) orelse continue;
+                const i = candidate(cpu, b, pc, false) orelse continue;
                 if (heatOf(cpu, &cpu.priv.blocks[i]) >= min) addMember(rg, i);
             }
         }
