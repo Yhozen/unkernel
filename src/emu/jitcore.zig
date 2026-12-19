@@ -1116,6 +1116,9 @@ pub const Region = struct {
     /// Byte offset in `State.buf` of each member's 5-byte padded `b.op`
     /// i32.const in `checkedEntry`, patched after `tenure` succeeds.
     op_patch: [max_members]usize = undefined,
+    /// Bit m = 1 iff member m may be reached by a back-edge (u >= m) and
+    /// therefore must poll interrupts/code_epoch in `checkedEntry`.
+    poll_mask: u32 = std.math.maxInt(u32),
 
     pub fn block(rg: *const Region, m: usize) *const Block {
         return &rg.cpu.priv.blocks[rg.idx[m]];
@@ -2973,6 +2976,29 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
+            // Compute back-edge target mask: members reached only by forward
+            // intra-region edges (u < m) cannot form a cycle without passing
+            // through a back-edge target, so they can skip `I.poll` in
+            // `checkedEntry` while keeping exact budget and validation checks.
+            var pm: u32 = 0;
+            for (0..rg.n) |u| {
+                const b = rg.block(u);
+                const all = I.ops(cpu, b);
+                var lim: usize = 0;
+                while (lim < all.len and I.supported(all[lim])) lim += 1;
+                for (all[0..lim]) |o| {
+                    if (I.indirect(o)) {
+                        pm |= (@as(u32, 1) << @intCast(u + 1)) - 1;
+                    } else {
+                        for (I.targets(o, b)) |t| {
+                            if (t) |pc| if (rg.memberAt(pc)) |m| {
+                                if (m <= u) pm |= @as(u32, 1) << @intCast(m);
+                            };
+                        }
+                    }
+                }
+            }
+            rg.poll_mask = pm;
             // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
             // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
             e.get(l_cpu);
@@ -3088,12 +3114,13 @@ pub fn Jit(comptime I: type) type {
             const b = rg.block(m);
             const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);
-            // At every entry: nothing stops it, the budget covers it.
-            I.poll(e);
+            // At every entry: budget covers it, and back-edge targets poll interrupts/epoch.
+            const need_poll = e.v2 or (rg.poll_mask & (@as(u32, 1) << @intCast(m))) != 0;
+            if (need_poll) I.poll(e);
             e.get(l_jl);
             e.k64(b.ninsn);
             e.op(W.i64_lt_u);
-            e.op(W.i32_or);
+            if (need_poll) e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
             e.statInc(Jx.region_stop);
             e.exit(b.pc, code_done_stop);
