@@ -179,8 +179,14 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &code_epoch.v).*;
 }
 
+/// Static linear-memory address of `code_epoch.v`, constant for the lifetime
+/// of a kernel instance (used by compiled SMP `poll()` outside unit tests).
+pub inline fn epochAddr() u64 {
+    return @intFromPtr(&code_epoch.v);
+}
+
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
-/// so far; compiled code finds the epoch through a64.epoch_ptr.
+/// so far; unit tests redirect `a64.epoch_ptr` to a fake epoch.
 pub fn epochInit(cpu: *Cpu) void {
     if (!multi_cpu) return;
     cpu.priv.a64.seen_epoch = epochNow();

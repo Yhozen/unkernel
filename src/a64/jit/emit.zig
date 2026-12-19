@@ -33,6 +33,7 @@
 //! has the locals, slot access and Use helpers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const O = @import("../ops.zig");
 const state = @import("../state.zig");
 const kwemu = @import("../../emu/kwemu.zig");
@@ -510,12 +511,21 @@ const a64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64");
 pub fn poll(e: *Emit) void {
     e.irqWord();
     if (!tier.multi_cpu) return;
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "epoch_ptr"));
-    e.addr();
-    // A plain load on a shared memory too (tier.epochNow says why).
-    e.mem(W.i64_load, 3, 0);
+    if (builtin.is_test) {
+        // Unit tests redirect `a64.epoch_ptr` after compilation to inject a fake epoch.
+        e.get(jc.l_cpu);
+        e.addr();
+        e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "epoch_ptr"));
+        e.addr();
+        e.mem(W.i64_load, 3, 0);
+    } else if (e.mem32) {
+        // A plain load on a shared memory too (tier.epochNow says why).
+        e.k32(0);
+        e.mem(W.i64_load, 3, tier.epochAddr());
+    } else {
+        e.k64(tier.epochAddr());
+        e.mem(W.i64_load, 3, 0);
+    }
     e.get(jc.l_cpu);
     e.addr();
     e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "seen_epoch"));

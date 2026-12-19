@@ -67,9 +67,9 @@ but SVC, UDF and unallocated space) are handed back without a call.
 - Compiled code polls (`emit.zig` `poll`) at every self-loop back edge and
   checked member entry: `*irqp` (`i32.atomic.load` on shared memory) and,
   where several CPUs exist (`tier.multi_cpu`: atomics builds and the unit
-  tests), the code epoch: `*a64.epoch_ptr` (the address of tier.zig's
-  `code_epoch`, stored by kw_cpu_init and kw_host_reset, since compiled
-  code addresses memory only cpu-relative) against `a64.seen_epoch`.
+  tests), the code epoch: the constant address of tier.zig's `code_epoch`
+  (`tier.epochAddr()`, or `*a64.epoch_ptr` in unit tests so tests can point
+  at a fake epoch after compilation) against `a64.seen_epoch`.
   Either stops the code at the block's start (`code_done_stop`). So a
   compiled loop on one CPU sees another CPU's IC IVAU within one pass. A
   UP kernel's modules have no epoch poll.
@@ -256,6 +256,19 @@ address (further elements by offset immediates; with SIMD Q forms are
 back to i64 on a memory32 kernel, where `tlbCheck` leaves an i32. Shared
 memory changes nothing: the tier's fast path uses plain accesses too.
 
+On a memory32 kernel `tlbCheck` and `tlbCheckSplit` sum the TLB entry's
+address and the host address as i32, from the low halves of their
+operands: the same addresses as the wrapped i64 sums, but V8 zero-extends
+a wrapped i64 sum in an instruction of its own (`mov r32, r32` on x86-64)
+before it uses it as an address. The i32 sums save two such instructions
+per check, one of them between the load of the entry's `add` and the
+access, where a chain of dependent loads waits for it (2026-12-19, V8
+13.6 on x86-64, 5 boots each: 12.3 instead of 14.1 instructions per check
+in the kbench modules; kbench `interp` -13%, `int` -7%, `matvec` -5%, no
+row slower; `openssl speed` with `OPENSSL_armcap=0` +11% on aes-128-cbc and
++5 to +8% on the other AES rows over 10 boots; `mj_step` and compiles
+within their spread, the work-bench sums -2 to -3% on 2 CPUs).
+
 - Handed back before anything is written: every data-TLB miss (unmapped,
   no permission, not in the TLB yet, a straddle, one that wraps past
   2^64), an LDP/STP Q whose 32 bytes cross a page end, and stores into a
@@ -279,7 +292,8 @@ memory changes nothing: the tier's fast path uses plain accesses too.
   written after Rt (LDP with Rt == Rt2), store data is read before the
   writeback (`STR Xn, [Xn], #8` stores the old base).
 - About 70 module bytes per single access (address 8, `tlbCheck` 55 with
-  its hand-back, the access 5), about 12 more per further element.
+  its hand-back, the access 5; 3 or 4 more for the i32 sums of a memory32
+  kernel), about 12 more per further element.
 
 **Fewer checks** (`planMember`, `beginRegion`, `loopPreheader`). A
 forward pass tracks each register as a symbolic root plus a constant

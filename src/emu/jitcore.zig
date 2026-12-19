@@ -1276,6 +1276,9 @@ pub fn Jit(comptime I: type) type {
             chain: bool = false,
             /// Base index in `__indirect_function_table` (constant for this CPU instance).
             slot_base: u32 = 0,
+            body: usize = 0,
+            nhints: usize = 0,
+            hint_len: usize = 0,
 
             fn init(st: *State, region: ?*Region) Emit {
                 return .{
@@ -1467,22 +1470,104 @@ pub fn Jit(comptime I: type) type {
                 e.brExit();
             }
 
+            /// Push the tag of the data-TLB entry for the address in `I.l_va`
+            /// (TLB at `tlb_off`) and keep the entry's address in `I.l_e`. On
+            /// a memory32 kernel the address is summed as i32: the same
+            /// address as the wrapped i64 sum, but V8 zero-extends that one
+            /// in an instruction of its own before it loads from it.
+            fn tlbTag(e: *Emit, tlb_off: u64) void {
+                if (e.mem32) {
+                    e.get(l_cpu);
+                    e.op(W.i32_wrap);
+                    e.get(I.l_va);
+                    e.op(W.i32_wrap);
+                    e.k32(8);
+                    e.op(W.i32_shr_u);
+                    e.k32(@intCast(dtlb_mask));
+                    e.op(W.i32_and);
+                    e.op(W.i32_add);
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.get(l_cpu);
+                    e.get(I.l_va);
+                    e.k64(8);
+                    e.op(W.i64_shr_u);
+                    e.k64(dtlb_mask);
+                    e.op(W.i64_and);
+                    e.op(W.i64_add);
+                }
+                e.tee(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, tlb_off);
+            }
+            /// After the tag of the entry in `I.l_e` matched: push the host
+            /// address of `I.l_va` as a memory operand. On a memory32 kernel
+            /// it is the i32 sum of the low halves of the entry's `add` and
+            /// of the address, as in `tlbTag`.
+            fn tlbHost(e: *Emit, tlb_off: u64) void {
+                e.get(I.l_e);
+                e.addr();
+                if (e.mem32) {
+                    e.mem(W.i32_load, 2, tlb_off + 8);
+                    e.get(I.l_va);
+                    e.op(W.i32_wrap);
+                    e.op(W.i32_add);
+                } else {
+                    e.mem(W.i64_load, 3, tlb_off + 8);
+                    e.get(I.l_va);
+                    e.op(W.i64_add);
+                }
+            }
+
+            fn hintUnlikely(e: *Emit) void {
+                comptime std.debug.assert(buf_size <= 1 << 16);
+                if (e.body == 0) return;
+                const at = buf_size - 2 * (e.nhints + 1);
+                if (at < e.pos) return;
+                std.mem.writeInt(u16, e.buf[at..][0..2], @intCast(e.pos - e.body), .little);
+                e.nhints += 1;
+            }
+            fn hint(e: *const Emit, i: usize) usize {
+                return std.mem.readInt(u16, e.buf[buf_size - 2 * (i + 1) ..][0..2], .little);
+            }
+            fn hintSection(e: *Emit, code_at: usize) usize {
+                const name = "metadata.code.branch_hint";
+                const n = e.nhints;
+                const room = buf_size - 2 * n;
+                if (n == 0 or e.pos > room) return 0;
+                var payload: usize = 1 + name.len + 1 + 1 + ulebLen(n);
+                for (0..n) |i| payload += ulebLen(e.hint(i)) + 2;
+                const len = 1 + ulebLen(payload) + payload;
+                if (e.pos + len > room) return 0;
+                std.mem.copyBackwards(u8, e.buf[code_at + len .. e.pos + len], e.buf[code_at..e.pos]);
+                const end = e.pos + len;
+                e.pos = code_at;
+                e.op(0x00);
+                e.uleb(payload);
+                e.op(name.len);
+                e.ops(name);
+                e.ops(&.{ 0x01, 0x00 });
+                e.uleb(n);
+                for (0..n) |i| {
+                    e.uleb(e.hint(i));
+                    e.ops(&.{ 0x01, 0x00 });
+                }
+                std.debug.assert(e.pos == code_at + len);
+                e.pos = end;
+                e.hint_len = len;
+                return len;
+            }
+            fn ulebLen(v: usize) usize {
+                return if (v < 1 << 7) 1 else if (v < 1 << 14) 2 else 3;
+            }
+
             /// Inline data-TLB lookup for an access of `size` bytes at the
             /// address in local `I.l_va`: leaves the host address on the stack
             /// (as a memory operand), or hands op k (at pc) back on a miss
             /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
             /// `tlb_off`: tlb_r_off or tlb_w_off.
             pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
-                e.get(l_cpu);
-                e.get(I.l_va);
-                e.k64(8);
-                e.op(W.i64_shr_u);
-                e.k64(dtlb_mask);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.tee(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, tlb_off); // tag
+                e.tlbTag(tlb_off);
                 e.get(I.l_va);
                 if (size > 1) {
                     e.k64(size - 1);
@@ -1491,15 +1576,11 @@ pub fn Jit(comptime I: type) type {
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_ne);
+                e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 e.handBack(k, pc);
                 e.close();
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, tlb_off + 8); // add
-                e.get(I.l_va);
-                e.op(W.i64_add);
-                e.addr();
+                e.tlbHost(tlb_off);
             }
 
             /// `tlbCheck` for a load of `size` bytes (at most `split_max`)
@@ -1510,23 +1591,15 @@ pub fn Jit(comptime I: type) type {
             pub fn tlbCheckSplit(e: *Emit, k: usize, pc: u64, size: u64) void {
                 std.debug.assert(size <= split_max);
                 if (!e.table or size < 2) return e.tlbCheck(k, pc, tlb_r_off, size);
-                e.get(l_cpu);
-                e.get(I.l_va);
-                e.k64(8);
-                e.op(W.i64_shr_u);
-                e.k64(dtlb_mask);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.tee(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, tlb_r_off); // tag
+                e.tlbTag(tlb_r_off);
                 e.get(I.l_va);
                 e.k64(size - 1);
                 e.op(W.i64_add);
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_ne);
-                e.open(W.@"if", W.i64_t);
+                e.hintUnlikely();
+                e.open(W.@"if", if (e.mem32) W.i32_t else W.i64_t);
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(I.l_va);
@@ -1538,14 +1611,10 @@ pub fn Jit(comptime I: type) type {
                 e.handBack(k, pc);
                 e.close();
                 e.get(I.l_e);
+                e.addr();
                 e.op(W.@"else");
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load, 3, tlb_r_off + 8); // add
-                e.get(I.l_va);
-                e.op(W.i64_add);
+                e.tlbHost(tlb_r_off);
                 e.close();
-                e.addr();
             }
 
             /// Self-loop back edge: stop (pc = block start, done) when `I.poll`
@@ -2108,7 +2177,7 @@ pub fn Jit(comptime I: type) type {
             for (rg.idx[0..rg.n]) |x| home = home or cpu.priv.blocks[x].jx.st < compiled;
             if (!home) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
-            st.size[i] = @intCast(len);
+            st.size[i] = @intCast(len - @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len);
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);
             if (r < 0) {
                 if (hot) b.jx.st = never;
@@ -2448,10 +2517,12 @@ pub fn Jit(comptime I: type) type {
             if (nfn > 1) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
             // export "f"
             e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
+            const code_at = e.pos;
             e.op(0x0a);
             const code_sec = e.reserve();
             e.uleb(nfn);
             const body = e.reserve();
+            e.body = e.pos;
             I.locals(e, rg != null);
 
             // cpu == 0 (never from `run`): return at once. The host calls f so
@@ -2501,9 +2572,14 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i64_or);
             e.op(W.end);
             e.patch(body);
+            e.body = 0;
             I.emitHelpers(e);
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
+            const moved = e.hintSection(code_at);
+            if (rg) |r| for (r.op_patch[0..r.n]) |*at| {
+                at.* += moved;
+            };
             return e.pos;
         }
 
@@ -3082,7 +3158,9 @@ pub fn Jit(comptime I: type) type {
 
 comptime {
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
-    // count, and read and write TLBs of the same length.
+    // count, and read and write TLBs of the same length. On a memory32 kernel
+    // `tlbTag` takes it from the low half of va, so the mask ends below bit 24.
+    std.debug.assert(dtlb_mask >> 24 == 0);
     std.debug.assert(@sizeOf(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.child) == 16);
     std.debug.assert(std.math.isPowerOfTwo(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len));
     std.debug.assert(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len ==
