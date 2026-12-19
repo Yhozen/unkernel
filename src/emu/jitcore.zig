@@ -1252,8 +1252,8 @@ pub fn Jit(comptime I: type) type {
                     p.n += 1;
                 } else e.ok = false;
             }
-            fn patch(p: *const SlotPatches, buf: *[buf_size]u8, slot: u32) void {
-                for (p.at[0..p.n]) |off| Emit.patchSleb32(buf, off, @bitCast(slot));
+            fn patch(p: *const SlotPatches, buf: *[buf_size]u8, shift: usize, slot: u32) void {
+                for (p.at[0..p.n]) |off| Emit.patchSleb32(buf, @as(usize, off) + shift, @bitCast(slot));
             }
         };
 
@@ -2195,8 +2195,9 @@ pub fn Jit(comptime I: type) type {
             for (rg.idx[0..rg.n]) |x| home = home or cpu.priv.blocks[x].jx.st < compiled;
             if (!home) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
-            st.size[i] = @intCast(len - @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len);
-            slot_patches.patch(&st.buf, @intCast(i));
+            const hint_len = @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len;
+            st.size[i] = @intCast(len - hint_len);
+            slot_patches.patch(&st.buf, hint_len, @intCast(i));
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);
             if (r < 0) {
                 if (hot) b.jx.st = never;
