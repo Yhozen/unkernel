@@ -556,6 +556,10 @@ fn dpReg(inst: u32, pc: u64) Decoded {
                 if (rd == 31) return nop();
                 return mk(.rev1, xz(rd), xz(rn), 0, @intCast(opc), w32(sf), 0, 0, 0);
             }
+            if (bit(inst, 30) and !bit(inst, 29) and sf and bits(inst, 20, 16) == 1) { // FEAT_PAuth 1-source, keys off (dp_reg.zig pacOne)
+                const opc = bits(inst, 15, 10);
+                if (opc <= 7 or (opc <= 15 and rn == 31)) return nop();
+            }
             if (bit(inst, 30) or bit(inst, 29)) return generic(inst, pc, false); // PAC, reserved
             const h: H = switch (bits(inst, 15, 10)) {
                 2 => .udiv,
@@ -620,7 +624,7 @@ fn branch(inst: u32, pc: u64) Decoded {
             return switch (bits(inst, 24, 21)) {
                 0 => if (m == 31) ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
                 1 => if (m == 31) ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
-                2 => if (m == 31 and c.rn(inst) == 31) ends(mk(.br, 0, xz(30), 0, 0, 0, 0, 0, 0)) else generic(inst, pc, true),
+                2 => if (m == 31 and c.rn(inst) == 31) ends(mk(.br, 0, xz(30), 0, 1, 0, 0, 0, 0)) else generic(inst, pc, true),
                 8 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
                 9 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
                 else => generic(inst, pc, true),

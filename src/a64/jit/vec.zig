@@ -4240,6 +4240,7 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
             e.set(t1);
             e.get(t1);
             e.get(t1);
+            e.get(t1);
             shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
             e.vop(cm.S.f64x2_add);
             e.set(t1); // lane 0 = exact f64(a0 + a1)
