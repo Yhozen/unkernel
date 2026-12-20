@@ -243,6 +243,7 @@ pub const S = struct {
     pub const i8x16_ge_u = 0x2c;
     pub const i16x8_eq = 0x2d;
     pub const i32x4_eq = 0x37;
+    pub const i32x4_ne = 0x38;
     pub const i32x4_lt_u = 0x3a;
     pub const f32x4_eq = 0x41;
     pub const f32x4_ne = 0x42;

@@ -90,6 +90,12 @@ pub const Kind = enum(u8) {
     fcvt,
     /// Sd = Hn (h 0) or Dd = Hn (h 1) (FCVT from half)
     fcvth,
+    /// FCVT Hd, Sn (h 0)
+    fcvt_to_h,
+    /// Scalar FP16 2-source (FADD/FSUB/FMUL/FMAXNM/FMINNM)
+    fp16_bin,
+    /// Scalar FCVTZS Wd/Xd, Hn
+    fp16_cvtz,
     /// Sd/Dd = Sn/Dn rounded to an integral value (FRINTN, FRINTP, FRINTM,
     /// FRINTZ, FRINTA, FRINTX, FRINTI: `rnd` = opcode<2:0>, 0 N, 1 P, 2 M,
     /// 3 Z, 4 A, 6 X, 7 I; X and I round as FPCR.RMode says, X raises IXC)
@@ -215,9 +221,12 @@ pub fn decode(raw: u32) ?Fast {
             else => {},
         }
     }
-    // FCMP, FCMPE (single, double; register or #0.0)
+    // FCMP, FCMPE (single, double, half; register or #0.0)
     if (raw & 0xffa0_fc07 == 0x1e20_2000) {
         return .{ .kind = .fcmp, .n = n, .m = m, .h = @intCast(bits(raw, 22, 22)), .zero = raw & 8 != 0 };
+    }
+    if (raw & 0xffe0_fc07 == 0x1ee0_2000) {
+        return .{ .kind = .fcmp, .n = n, .m = m, .h = 2, .zero = raw & 8 != 0 };
     }
     return decodeFp(raw, d, n, m);
 }
@@ -254,6 +263,18 @@ fn decodeFp(raw: u32, d: u8, n: u8, m: u8) ?Fast {
     }
     // FCVT Sd, Hn / Dd, Hn: ftype 11, opcode 00010 opc<0>
     if (raw & 0xffff_7c00 == 0x1ee2_4000) return .{ .kind = .fcvth, .d = d, .n = n, .h = @intCast(bits(raw, 15, 15)), .raw = raw };
+    // FCVT Hd, Sn: ftype 00, opcode 000111
+    if (raw & 0xffff_fc00 == 0x1e23_c000) return .{ .kind = .fcvt_to_h, .d = d, .n = n, .raw = raw };
+    // Scalar FP16 FCSEL Hd, Hn, Hm, cond (ftype 11)
+    if (raw & 0xffe0_0c00 == 0x1ee0_0c00) return .{ .kind = .fcsel, .d = d, .n = n, .m = m, .h = 2, .k = ops.condMask(@intCast(bits(raw, 15, 12))), .raw = raw };
+    // Scalar FP16 2-source: FMUL (0), FADD (2), FSUB (3), FMAXNM (6), FMINNM (7)
+    if (raw & 0xffe0_0c00 == 0x1ee0_0800) {
+        const opc: u8 = @intCast(bits(raw, 15, 12));
+        if (opc == 0 or opc == 2 or opc == 3 or opc == 6 or opc == 7)
+            return .{ .kind = .fp16_bin, .d = d, .n = n, .m = m, .op = opc, .raw = raw };
+    }
+    // Scalar FCVTZS Wd/Xd, Hn (ftype 11, rmode 11, opcode 000)
+    if (raw & 0x7fff_fc00 == 0x1ef8_0000) return .{ .kind = .fp16_cvtz, .d = d, .n = n, .q = (raw >> 31) != 0, .raw = raw };
     // ftype 00 or 01 (bit 23 clear), M = S = 0, bit 21 set
     if (raw & 0x7fa0_0000 != 0x1e20_0000) return null;
     const sf = raw >> 31 != 0;
@@ -321,9 +342,10 @@ pub fn usage(f: Fast) Use {
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
         .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
-        .farith, .fminmax => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
+        .farith, .fminmax, .fp16_bin => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
         .fmadd => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.rd(vlo(f.a))).with(cm.wr(vlo(f.d))),
-        .fsqrt, .fmov1, .fcvt, .fcvth, .frint => cm.rd(vlo(f.n)).with(cm.wr(vlo(f.d))),
+        .fsqrt, .fmov1, .fcvt, .fcvth, .fcvt_to_h, .frint => cm.rd(vlo(f.n)).with(cm.wr(vlo(f.d))),
+        .fp16_cvtz => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))),
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
         .cvtf => cm.rd(if (f.vr) vlo(f.n) else xs(f.n)).with(cm.wr(vlo(f.d))),
@@ -473,6 +495,10 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.set(e, xs(f.d));
         },
         .fcmp, .fccmp => {
+            if (f.h == 2) {
+                emitFcmpHalf(e, f, at);
+                return;
+            }
             if (f.kind == .fccmp) {
                 alu.cond(e, @intCast(f.k));
                 e.open(W.@"if", W.void_t);
@@ -517,6 +543,9 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         },
         .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fmadd, .cvtr => fpFast(e, f, at),
         .fcvth => fcvtFromHalf(e, f, at),
+        .fcvt_to_h => emitFcvtToHalf(e, f, at),
+        .fp16_bin => emitFp16Bin(e, f, at),
+        .fp16_cvtz => emitFp16Cvtz(e, f, at),
         .frint => frint(e, f, at),
         .fmov1 => {
             const sign: u64 = if (f.h == 1) 1 << 63 else 1 << 31;
@@ -537,7 +566,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.setScalar(e, vlo(f.d));
         },
         .fcsel => {
-            const m: u64 = if (f.h == 1) ~@as(u64, 0) else 0xffff_ffff;
+            const m: u64 = if (f.h == 1) ~@as(u64, 0) else if (f.h == 2) 0xffff else 0xffff_ffff;
             cm.get(e, vlo(f.n));
             andMask(e, m);
             cm.get(e, vlo(f.m));
@@ -923,6 +952,217 @@ fn fcvtFromHalf(e: *Emit, f: Fast, at: At) void {
     e.close();
 }
 
+
+/// Widen scalar half in V reg r into i64 local dst (low 32 bits = f32 bits),
+/// pushing i32 1 if zero or normal half, 0 otherwise. Clobbers t0, t1.
+fn widenScalarHalf(e: *Emit, r: u8, dst: u32, t0: u32, t1: u32) void {
+    cm.get(e, vlo(r));
+    andMask(e, 0xffff);
+    e.tee(t0);
+    andMask(e, 0x7fff);
+    e.tee(t1);
+    e.k64(0x400);
+    e.op(W.i64_sub);
+    e.k64(0x7800);
+    e.op(W.i64_lt_u);
+    e.get(t1);
+    e.op(W.i64_eqz);
+    e.op(W.i32_or);
+    e.get(t0);
+    e.get(t1);
+    e.op(W.i64_xor);
+    e.k64(16);
+    e.op(W.i64_shl);
+    e.get(t1);
+    e.k64((127 - 15) << 10);
+    e.op(W.i64_add);
+    e.k64(13);
+    e.op(W.i64_shl);
+    e.k64(0);
+    e.get(t1);
+    e.op(W.i32_wrap);
+    e.op(W.select);
+    e.op(W.i64_or);
+    e.set(dst);
+}
+
+/// Narrow f32 bits in i64 local src (low 32 bits) to half in Vd, updating FPSR.IXC,
+/// if zero or normal f16 and FPCR.RMode == 0 (and AHP == 0 when check_ahp).
+fn narrowScalarHalfOrSlow(e: *Emit, f: Fast, at: At, src: u32, check_ahp: bool, set_ixc: bool) void {
+    const t0 = cm.l_t;
+    e.get(src);
+    andMask(e, 0x7fff_ffff);
+    e.tee(t0);
+    e.k64(0x3880_0000);
+    e.op(W.i64_sub);
+    e.k64(0x0eff_f000);
+    e.op(W.i64_lt_u);
+    e.get(t0);
+    e.op(W.i64_eqz);
+    e.op(W.i32_or);
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpcr_off);
+    e.k32(@bitCast(@as(u32, (3 << c.FPCR_RMODE_SHIFT) | (if (check_ahp) c.FPCR_AHP else 0))));
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.get(src);
+    e.k64(16);
+    e.op(W.i64_shr_u);
+    andMask(e, 0x8000);
+    e.get(t0);
+    e.k64(0x3800_0000);
+    e.op(W.i64_sub);
+    e.get(t0);
+    e.k64(13);
+    e.op(W.i64_shr_u);
+    andMask(e, 1);
+    e.k64(0x0fff);
+    e.op(W.i64_add);
+    e.op(W.i64_add);
+    e.k64(13);
+    e.op(W.i64_shr_u);
+    e.k64(0);
+    e.get(t0);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.op(W.select);
+    e.op(W.i64_or);
+    cm.setScalar(e, vlo(f.d));
+    if (set_ixc) {
+        e.get(t0);
+        andMask(e, 0x1fff);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+        e.get(jc.l_x);
+        e.addr();
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i32_load, 2, fpcr_off + 4);
+        e.k32(@bitCast(fa.IXC));
+        e.op(W.i32_or);
+        e.mem(W.i32_store, 2, fpcr_off + 4);
+        e.close();
+    }
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+}
+
+fn emitFcmpHalf(e: *Emit, f: Fast, at: At) void {
+    const a_loc = cm.l_u;
+    const b_loc = cm.l_u + 1;
+    widenScalarHalf(e, f.n, a_loc, cm.l_t, cm.l_t + 1);
+    if (!f.zero) {
+        widenScalarHalf(e, f.m, b_loc, cm.l_t, cm.l_t + 1);
+        e.op(W.i32_and);
+    }
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.k64(c.N);
+    e.k64(c.Z | c.C);
+    e.k64(c.C);
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    if (f.zero) fzero(e, false) else {
+        e.get(b_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+    }
+    e.op(W.f32_eq);
+    e.op(W.select);
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    if (f.zero) fzero(e, false) else {
+        e.get(b_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+    }
+    e.op(W.f32_lt);
+    e.op(W.select);
+    e.set(cm.l_nzcv);
+    alu.exactNow(e);
+}
+
+fn emitFcvtToHalf(e: *Emit, f: Fast, at: At) void {
+    const src = cm.l_u;
+    cm.get(e, vlo(f.n));
+    andMask(e, 0xffff_ffff);
+    e.set(src);
+    narrowScalarHalfOrSlow(e, f, at, src, true, true);
+}
+
+fn emitFp16Bin(e: *Emit, f: Fast, at: At) void {
+    const a_loc = cm.l_u;
+    const b_loc = cm.l_u + 1;
+    const r_loc = cm.l_u + 2;
+    widenScalarHalf(e, f.n, a_loc, cm.l_t, cm.l_t + 1);
+    widenScalarHalf(e, f.m, b_loc, cm.l_t, cm.l_t + 1);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    e.get(b_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    switch (f.op) {
+        0 => e.op(0x94),
+        2 => e.op(0x92),
+        3 => e.op(0x93),
+        6 => e.op(0x97),
+        7 => e.op(0x96),
+        else => unreachable,
+    }
+    e.op(0xbc);
+    e.op(0xad);
+    e.set(r_loc);
+    narrowScalarHalfOrSlow(e, f, at, r_loc, false, f.op != 6 and f.op != 7);
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+}
+
+fn emitFp16Cvtz(e: *Emit, f: Fast, at: At) void {
+    const a_loc = cm.l_u;
+    widenScalarHalf(e, f.n, a_loc, cm.l_t, cm.l_t + 1);
+    e.open(W.@"if", W.void_t);
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    e.op(0xa8);
+    e.op(if (f.q) 0xac else 0xad);
+    cm.set(e, xs(f.d));
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    e.op(0x8f);
+    e.get(a_loc);
+    e.op(W.i32_wrap);
+    e.op(0xbe);
+    e.op(0x5c);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_x);
+    e.addr();
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpcr_off + 4);
+    e.k32(@bitCast(fa.IXC));
+    e.op(W.i32_or);
+    e.mem(W.i32_store, 2, fpcr_off + 4);
+    e.close();
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+}
+
 /// The slow path: the interpreter runs the word (it cannot fault or trap,
 /// and touches only Vn/Vm/Xn, Vd/Xd and FPSR): what it reads is written to
 /// memory first, what it writes loaded after.
@@ -933,7 +1173,7 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     }
     const reads: [3]u8 = switch (f.kind) {
         .cvtf => .{ if (f.vr) vlo(f.n) else xs(f.n), ops.zr, ops.zr },
-        .farith, .fminmax => .{ vlo(f.n), vlo(f.m), ops.zr },
+        .farith, .fminmax, .fp16_bin => .{ vlo(f.n), vlo(f.m), ops.zr },
         .fmadd => .{ vlo(f.n), vlo(f.m), vlo(f.a) },
         else => .{ vlo(f.n), ops.zr, ops.zr },
     };
@@ -950,7 +1190,7 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     e.k64(at.pc);
     e.callTable(@intFromPtr(&opexec.jitFp));
     e.op(W.drop);
-    if ((f.kind != .cvtz and f.kind != .cvta and f.kind != .cvtr) or f.vr) return cm.loadV(e, f.d);
+    if ((f.kind != .cvtz and f.kind != .cvta and f.kind != .cvtr and f.kind != .fp16_cvtz) or f.vr) return cm.loadV(e, f.d);
     if (xs(f.d) == ops.zr) return;
     e.get(jc.l_x);
     e.addr();

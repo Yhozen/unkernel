@@ -243,6 +243,13 @@ pub const Kind = enum(u8) {
     fp_cvtn,
     /// FMAXV, FMINV, FMAXNMV, FMINNMV (4S): code over the lanes
     fp_across,
+    /// FP16 unary FABS (x 0) / FNEG (x 1) on .4H/.8H
+    fp_h_un,
+    /// FP16 binary (.4H/.8H, by-element, scalar FADDP .2H when sh=1):
+    /// x: 0 add, 1 sub, 2 mul, 3 maxnm, 4 minnm, 5 mla, 6 mls, 7 rsqrts, 8 recps, 9 addp_sc
+    fp_h_bin,
+    /// FRSQRTE (.2S/.4S/.2D/.4H/.8H, scalar): thin vecFpSlow wrapper (avoids full register spill)
+    fp_rsqrte,
 };
 
 pub const V = struct {
@@ -378,6 +385,8 @@ fn arith(raw: u32) ?V {
         if (raw & 0xdf80_0400 == 0x5f00_0400) return shiftImm(raw, true);
         if (raw & 0xdf3e_0c00 == 0x5e20_0800) return scalarMiscFp(raw);
         if (raw & 0xdf00_0400 == 0x5f00_0000) return scalarByElemFp(raw);
+        if (raw & 0xdf60_c400 == 0x5e40_0400) return threeSameH(raw, true);
+        if (raw & 0xdf7e_0c00 == 0x5e78_0800) return miscH(raw, true);
         return null;
     }
     if (raw & 0x9f20_0400 == 0x0e20_0400) return threeSame(raw, false);
@@ -386,6 +395,8 @@ fn arith(raw: u32) ?V {
     if (raw & 0x9f20_0c00 == 0x0e20_0000) return threeDiff(raw);
     if (raw & 0x9f80_0400 == 0x0f00_0400) return shiftImm(raw, false);
     if (raw & 0x9f00_0400 == 0x0f00_0000) return byElem(raw);
+    if (raw & 0x9f60_c400 == 0x0e40_0400) return threeSameH(raw, false);
+    if (raw & 0x9f7e_0c00 == 0x0e78_0800) return miscH(raw, false);
     return null;
 }
 
@@ -400,7 +411,23 @@ fn byElem(raw: u32) ?V {
     const h: u8 = @intFromBool(bit(raw, 11));
     const l: u8 = @intFromBool(bit(raw, 21));
     if (opcode == 0b0001 or opcode == 0b0101 or opcode == 0b1001) {
-        if (u or !bit(raw, 23)) return null;
+        if (u) return null;
+        if (!bit(raw, 23)) {
+            if (bit(raw, 22)) return null; // size 01 invalid
+            const idx: u8 = (h << 2) | (l << 1) | @intFromBool(bit(raw, 20));
+            v.m = @intCast(bits(raw, 19, 16));
+            v.imm = raw;
+            v.size = 1;
+            v.bc = true;
+            for (0..16) |i| v.bidx[i] = idx * 2 + (@as(u8, @intCast(i)) & 1);
+            v.k = .fp_h_bin;
+            v.x = switch (opcode) {
+                0b1001 => 2, // FMUL
+                0b0001 => 5, // FMLA
+                else => 6, // FMLS
+            };
+            return v;
+        }
         const dbl = bit(raw, 22);
         if (dbl and (l != 0 or !v.q)) return null;
         const index: u8 = if (dbl) h else (h << 1) | l;
@@ -552,6 +579,11 @@ fn threeSameFp(raw: u32) ?V {
     v.size = if (dbl) 3 else 2;
     const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | bits(raw, 15, 11);
     switch (k) {
+        0b0_0_11111, 0b0_1_11111 => {
+            if (!jc.fma_ok) return null;
+            v.k = .fp_bin;
+            v.x = if (a) 6 else 5;
+        },
         0b0_0_11010 => {
             v.x = 0;
             v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
@@ -624,6 +656,11 @@ fn scalarThreeSameFp(raw: u32) ?V {
     v.size = if (dbl) 3 else 2;
     const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | bits(raw, 15, 11);
     switch (k) {
+        0b0_0_11111, 0b0_1_11111 => {
+            if (!jc.fma_ok) return null;
+            v.k = .fp_bin;
+            v.x = if (a) 6 else 5;
+        },
         0b0_0_11100 => v.code = if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq,
         0b1_0_11100 => v.code = if (dbl) cm.S.f64x2_ge else cm.S.f32x4_ge,
         0b1_1_11100 => v.code = if (dbl) cm.S.f64x2_gt else cm.S.f32x4_gt,
@@ -694,7 +731,17 @@ fn scalarByElemFp(raw: u32) ?V {
 /// simd_fp.scalarPairwise: FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP (scalar, S
 /// from 2S, D from 2D) as fp_bin / fp_minmax of lane 0 and lane 1 of Vn.
 fn scalarPairFp(raw: u32) ?V {
-    if (!bit(raw, 29)) return null; // U = 0: FEAT_FP16
+    if (!bit(raw, 29)) { // U = 0: FEAT_FP16
+        if (bit(raw, 23) or bit(raw, 22) or bits(raw, 16, 12) != 0b01101) return null;
+        var v = regs3(raw, .fp_h_bin);
+        v.m = v.n;
+        v.q = false;
+        v.sh = 1;
+        v.x = 9;
+        v.imm = raw;
+        v.size = 1;
+        return v;
+    }
     const a = bit(raw, 23);
     const dbl = bit(raw, 22);
     var v = regs3(raw, .fp_minmax);
@@ -735,11 +782,66 @@ fn acrossFp(raw: u32) ?V {
 fn fpCvtNarrowLong(raw: u32) ?V {
     if (bit(raw, 29) or bit(raw, 23)) return null;
     const long = bits(raw, 16, 12) == 0b10111;
-    if (!long and !bit(raw, 22)) return null;
     var v = regs3(raw, if (long) .fp_cvtl else .fp_cvtn);
     v.imm = raw;
     v.size = if (bit(raw, 22)) 3 else 2;
     return v;
+}
+
+/// FEAT_FP16 threeSameH: vector (.4H/.8H) and scalar (FRSQRTS/FRECPS).
+fn threeSameH(raw: u32, sc: bool) ?V {
+    const u = bit(raw, 29);
+    const a = bit(raw, 23);
+    const op3 = bits(raw, 13, 11);
+    const k = (@as(u32, @intFromBool(u)) << 4) | (@as(u32, @intFromBool(a)) << 3) | op3;
+    var v = regs3(raw, .fp_h_bin);
+    v.imm = raw;
+    v.size = 1;
+    if (sc) {
+        v.q = false;
+        v.sh = 1;
+        v.x = switch (k) {
+            0b0_1_111 => 7, // FRSQRTS H
+            0b0_0_111 => 8, // FRECPS H
+            else => return null,
+        };
+        return v;
+    }
+    v.x = switch (k) {
+        0b0_0_010 => 0, // FADD
+        0b0_1_010 => 1, // FSUB
+        0b1_0_011 => 2, // FMUL
+        0b0_0_000 => 3, // FMAXNM
+        0b0_1_000 => 4, // FMINNM
+        0b0_0_001 => 5, // FMLA
+        0b0_1_001 => 6, // FMLS
+        0b0_1_111 => 7, // FRSQRTS
+        0b0_0_111 => 8, // FRECPS
+        else => return null,
+    };
+    return v;
+}
+
+/// FEAT_FP16 miscH: FABS/FNEG (.4H/.8H) and FRSQRTE (.4H/.8H, scalar H).
+fn miscH(raw: u32, sc: bool) ?V {
+    const u = bit(raw, 29);
+    const a = bit(raw, 23);
+    const opcode = bits(raw, 16, 12);
+    const k = (@as(u32, @intFromBool(u)) << 6) | (@as(u32, @intFromBool(a)) << 5) | opcode;
+    if (!sc and (k == 0b0_1_01111 or k == 0b1_1_01111)) {
+        var v = regs3(raw, .fp_h_un);
+        v.x = @intFromBool(u); // 0 = FABS, 1 = FNEG
+        v.size = 1;
+        return v;
+    }
+    if (k == 0b1_1_11101) { // FRSQRTE H
+        var v = regs3(raw, .fp_rsqrte);
+        if (sc) v.q = false;
+        v.imm = raw;
+        v.size = 1;
+        return v;
+    }
+    return null;
 }
 
 /// USHL/SSHL lane by lane (simd_int.shlReg without rounding or
@@ -1005,6 +1107,7 @@ fn miscFp(raw: u32) ?V {
                 else => rnd_a,
             };
         },
+        0b1_1_11101 => v.k = .fp_rsqrte,
         else => return null,
     }
     return v;
@@ -1703,7 +1806,8 @@ pub fn usage(v: V) Use {
         .qnarrow => (if (v.q) vr(v.n).with(vr(v.d)) else vr(v.n)).with(vw(v.d)),
         .qdmull => (if (v.x != 0) nm.with(vr(v.d)) else nm).with(vw(v.d)),
         .eor3, .bcax => nm.with(vr(v.sh)).with(vw(v.d)),
-        .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_across => vr(v.n).with(vw(v.d)),
+        .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_across, .fp_h_un, .fp_rsqrte => vr(v.n).with(vw(v.d)),
+        .fp_h_bin => (if (v.x == 9) vr(v.n) else if (v.x == 5 or v.x == 6) nm.with(vr(v.d)) else nm).with(vw(v.d)),
         .fp_cvtn => (if (v.q) vr(v.n).with(vr(v.d)) else vr(v.n)).with(vw(v.d)),
         .smov => vr(v.n).with(cm.wr(xs(v.d))),
         .insx => cm.rd(xs(v.n)).with(vr(v.d)).with(vw(v.d)),
@@ -2208,6 +2312,9 @@ pub fn emit(e: *Emit, v: V, at: At) void {
         .fp_cvtl => emitFpCvtl(e, v, at),
         .fp_cvtn => emitFpCvtn(e, v, at),
         .fp_across => emitFpAcross(e, v, at),
+        .fp_h_un => emitFpHalfUn(e, v),
+        .fp_h_bin => emitFpHalfBin(e, v, at),
+        .fp_rsqrte => vecFpSlow(e, v, at),
         .qaddsub => emitQaddsub(e, v),
         .qdmulh => emitQdmulh(e, v),
         .qabsneg => emitQabsneg(e, v),
@@ -2854,9 +2961,10 @@ fn vecFpSlow(e: *Emit, v: V, at: At) void {
     cm.storeV(e, v.n);
     switch (v.k) {
         .fp_bin, .fp_addp, .fp_minmax, .fp_mla, .fp_cmp => if (v.m != v.n) cm.storeV(e, v.m),
+        .fp_h_bin => if (v.x != 9 and v.m != v.n) cm.storeV(e, v.m),
         else => {},
     }
-    if (v.k == .fp_mla and v.d != v.n and v.d != v.m) cm.storeV(e, v.d);
+    if ((v.k == .fp_mla or (v.k == .fp_h_bin and (v.x == 5 or v.x == 6))) and v.d != v.n and v.d != v.m) cm.storeV(e, v.d);
     if (v.k == .fp_cvtn and v.q and v.d != v.n) cm.storeV(e, v.d);
     e.get(jc.l_x);
     e.get(jc.l_cpu);
@@ -3013,20 +3121,32 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     e.set(b_loc);
     e.get(a_loc);
     e.get(b_loc);
-    vop(e, v.code);
-    e.set(r_loc);
-    inRangeMask(e, r_loc, dbl);
-    isZeroMask(e, r_loc, dbl);
-    if (v.x == 2) {
-        isZeroMask(e, a_loc, dbl);
-        isZeroMask(e, b_loc, dbl);
+    if (v.x >= 5) {
+        const half = v.x == 6;
+        if (dbl) k64x2(e, if (half) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000) else k32x4(e, if (half) 0x4040_0000 else 0x4000_0000);
+        e.vop(if (dbl) cm.S.f64x2_relaxed_nmadd else cm.S.f32x4_relaxed_nmadd);
+        if (half) {
+            if (dbl) k64x2(e, 0x3fe0_0000_0000_0000) else k32x4(e, 0x3f00_0000);
+            e.vop(if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul);
+        }
+        e.set(r_loc);
+        inRangeMask(e, r_loc, dbl);
+    } else {
+        vop(e, v.code);
+        e.set(r_loc);
+        inRangeMask(e, r_loc, dbl);
+        isZeroMask(e, r_loc, dbl);
+        if (v.x == 2) {
+            isZeroMask(e, a_loc, dbl);
+            isZeroMask(e, b_loc, dbl);
+            e.vop(v128_or);
+            e.vop(v128_and);
+        } else if (v.x == 3) {
+            isZeroMask(e, a_loc, dbl);
+            e.vop(v128_and);
+        }
         e.vop(v128_or);
-        e.vop(v128_and);
-    } else if (v.x == 3) {
-        isZeroMask(e, a_loc, dbl);
-        e.vop(v128_and);
     }
-    e.vop(v128_or);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
     fpcrFast(e);
     e.op(W.i32_and);
@@ -3904,6 +4024,7 @@ fn emitFpCvtlHalf(e: *Emit, v: V, at: At) void {
 /// single with biased exponent 2..253 (not tiny, no overflow) or a zero
 /// from a zero input; IXC where it does not convert back exactly.
 fn emitFpCvtn(e: *Emit, v: V, at: At) void {
+    if (v.size == 2) return emitFpCvtnHalf(e, v, at);
     const a_loc = lq;
     const r_loc = lq + 1;
     get(e, v.n);
@@ -3940,6 +4061,349 @@ fn emitFpCvtn(e: *Emit, v: V, at: At) void {
     e.vop(v128_any_true);
     orIxcV(e);
     e.op(W.@"else");
+    vecFpSlow(e, v, at);
+    e.close();
+}
+
+
+/// FCVTN, FCVTN2 (S to H): FPCR.RMode nearest and AHP = 0; each lane zero or
+/// normal f16 after tie-to-even rounding (0x38800000 <= |u| < 0x477ff000).
+fn emitFpCvtnHalf(e: *Emit, v: V, at: At) void {
+    const a_loc = lq;
+    const abs_loc = lq + 1;
+    const z_loc = lq + 2;
+    get(e, v.n);
+    e.tee(a_loc);
+    k32x4(e, 0x7fff_ffff);
+    e.vop(v128_and);
+    e.tee(abs_loc);
+    k32x4(e, 0x3880_0000);
+    e.vop(cm.S.i32x4_sub);
+    k32x4(e, 0x0eff_f000);
+    e.vop(cm.S.i32x4_lt_u);
+    e.get(abs_loc);
+    k32x4(e, 0);
+    e.vop(cm.S.i32x4_eq);
+    e.tee(z_loc);
+    e.vop(v128_or);
+    e.vop(cm.S.i32x4_all_true);
+    // FPCR.RMode == 0 and FPCR.AHP == 0
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpcr_off);
+    e.k32(@bitCast(@as(u32, (3 << c.FPCR_RMODE_SHIFT) | c.FPCR_AHP)));
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    // sign16 = (a >> 16) & 0x8000
+    e.get(a_loc);
+    e.k32(16);
+    e.vop(cm.S.i32x4_shr_u);
+    k32x4(e, 0x8000);
+    e.vop(v128_and);
+    // h_mag = ((abs - 0x38000000) + 0x0fff + ((abs >> 13) & 1)) >> 13
+    e.get(abs_loc);
+    k32x4(e, 0x3800_0000);
+    e.vop(cm.S.i32x4_sub);
+    e.get(abs_loc);
+    e.k32(13);
+    e.vop(cm.S.i32x4_shr_u);
+    k32x4(e, 1);
+    e.vop(v128_and);
+    k32x4(e, 0x0fff);
+    e.vop(cm.S.i32x4_add);
+    e.vop(cm.S.i32x4_add);
+    e.k32(13);
+    e.vop(cm.S.i32x4_shr_u);
+    e.get(z_loc);
+    e.vop(v128_andnot);
+    e.vop(v128_or);
+    if (v.q) {
+        e.set(a_loc);
+        get(e, v.d);
+        e.get(a_loc);
+        shuffle(e, .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 20, 21, 24, 25, 28, 29 });
+        cm.setV(e, v.d);
+    } else {
+        k128(e, 0, 0);
+        shuffle(e, .{ 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23 });
+        cm.setV(e, v.d);
+    }
+    e.get(abs_loc);
+    k32x4(e, 0x1fff);
+    e.vop(v128_and);
+    e.vop(v128_any_true);
+    orIxcV(e);
+    e.op(W.@"else");
+    vecFpSlow(e, v, at);
+    e.close();
+}
+
+/// FABS (x=0) and FNEG (x=1) on .4H/.8H: pure bit ops, never fault or set FPSR.
+fn emitFpHalfUn(e: *Emit, v: V) void {
+    get(e, v.n);
+    if (v.x == 0) {
+        k32x4(e, 0x7fff_7fff);
+        e.vop(v128_and);
+    } else {
+        k32x4(e, 0x8000_8000);
+        e.vop(v128_xor);
+    }
+    cm.setVq(e, v.d, v.q);
+}
+
+/// Widen 4x f16 from the low (or high) half of src_v into dst_f32, leaving
+/// an i32x4 mask of valid (zero or normal f16) lanes on the stack.
+/// Clobbers tmp1, tmp2.
+fn widenHalf4ToF32(e: *Emit, src_v: u32, high: bool, dst_f32: u32, tmp1: u32, tmp2: u32) void {
+    e.get(src_v);
+    e.vop(if (high) cm.S.i32x4_extend_high_i16x8_u else cm.S.i32x4_extend_low_i16x8_u);
+    e.tee(tmp1);
+    k32x4(e, 0x7fff);
+    e.vop(v128_and);
+    e.tee(tmp2);
+    k32x4(e, 0x400);
+    e.vop(cm.S.i32x4_sub);
+    k32x4(e, 0x7800);
+    e.vop(cm.S.i32x4_lt_u);
+    e.get(tmp2);
+    k32x4(e, 0);
+    e.vop(cm.S.i32x4_eq);
+    e.tee(dst_f32); // temporary z_mask
+    e.vop(v128_or); // leaves ok_mask on stack
+    // f32 = sign32 | ((m + ((127-15)<<10)) << 13) & ~z_mask
+    e.get(tmp1);
+    e.get(tmp2);
+    e.vop(v128_xor);
+    e.k32(16);
+    e.vop(cm.S.i32x4_shl);
+    e.get(tmp2);
+    k32x4(e, (127 - 15) << 10);
+    e.vop(cm.S.i32x4_add);
+    e.k32(13);
+    e.vop(cm.S.i32x4_shl);
+    e.get(dst_f32);
+    e.vop(v128_andnot);
+    e.vop(v128_or);
+    e.set(dst_f32);
+}
+
+/// FP16 binary ops on .4H (and scalar FADDP .2H / scalar FRSQRTS / FRECPS):
+/// widen zero/normal f16 inputs to f32x4 (or f64x2 for fused ops), compute,
+/// check result is zero/normal f16 (and not an f64->f32->f16 midpoint for fused),
+/// narrow tie-to-even to 4x u16, update FPSR.IXC.
+/// For .8H (v.q == true), fall back to thin vecFpSlow.
+fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
+    if (v.q) return vecFpSlow(e, v, at);
+    const a_loc = lq;
+    const b_loc = lq + 1;
+    const d_loc = lq + 2;
+    const r_loc = lq + 3;
+    const t1 = lq + 4;
+    const t2 = lq + 5;
+    const fused = (v.x >= 5 and v.x <= 8);
+    get(e, v.n);
+    e.set(r_loc);
+    widenHalf4ToF32(e, r_loc, false, a_loc, t1, t2); // pushes ok_a
+    if (v.x == 9) {
+        // Scalar FADDP Hd, Vn.2H: lane 0 = a[0] + a[1]; mask lanes 2..3 as valid
+        k128(e, 0, ~@as(u64, 0));
+        e.vop(v128_or);
+        e.vop(cm.S.i32x4_all_true);
+    } else {
+        getM(e, v);
+        e.set(r_loc);
+        widenHalf4ToF32(e, r_loc, false, b_loc, t1, t2); // pushes ok_b
+        e.vop(v128_and);
+        if (v.x == 5 or v.x == 6) {
+            get(e, v.d);
+            e.set(r_loc);
+            widenHalf4ToF32(e, r_loc, false, d_loc, t1, t2); // pushes ok_d
+            e.vop(v128_and);
+        }
+        if (isSc(v)) {
+            // Scalar: only lane 0 matters
+            k128(e, 0xffff_ffff_0000_0000, ~@as(u64, 0));
+            e.vop(v128_or);
+        }
+        e.vop(cm.S.i32x4_all_true);
+    }
+    fpcrFast(e);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.i32_t); // returns 1 if fast path succeeded, 0 -> vecFpSlow
+    {
+        if (v.x == 9) {
+            // FADDP: a_loc has [a0, a1, ?, ?]; shift a1 into lane 0, add, zero lanes 1..3
+            e.get(a_loc);
+            e.get(a_loc);
+            shuffle(e, .{ 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7 });
+            e.vop(cm.S.f32x4_add);
+            k128(e, 0, 0);
+            shuffle(e, .{ 0, 1, 2, 3, 16, 17, 18, 19, 16, 17, 18, 19, 16, 17, 18, 19 });
+            e.set(r_loc);
+            e.k32(0);
+            e.set(lw); // extra ixc = 0
+        } else if (!fused) {
+            e.get(a_loc);
+            e.get(b_loc);
+            switch (v.x) {
+                0 => e.vop(cm.S.f32x4_add),
+                1 => e.vop(cm.S.f32x4_sub),
+                2 => e.vop(cm.S.f32x4_mul),
+                3 => e.vop(cm.S.f32x4_max),
+                4 => e.vop(cm.S.f32x4_min),
+                else => unreachable,
+            }
+            e.set(r_loc);
+            e.k32(0);
+            e.set(lw); // extra ixc = 0
+        } else {
+            // Fused in f64x2 (53-bit significand is exact for 11-bit*11-bit + 11-bit)
+            inline for (0..2) |half_i| {
+                const dst64 = if (half_i == 0) t1 else t2;
+                e.get(a_loc);
+                if (half_i == 1) {
+                    e.get(a_loc);
+                    shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+                }
+                e.vop(cm.S.f64x2_promote_low_f32x4);
+                e.get(b_loc);
+                if (half_i == 1) {
+                    e.get(b_loc);
+                    shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+                }
+                e.vop(cm.S.f64x2_promote_low_f32x4);
+                e.vop(cm.S.f64x2_mul);
+                if (v.x == 5 or v.x == 6) {
+                    e.set(dst64);
+                    e.get(d_loc);
+                    if (half_i == 1) {
+                        e.get(d_loc);
+                        shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+                    }
+                    e.vop(cm.S.f64x2_promote_low_f32x4);
+                    e.get(dst64);
+                    e.vop(if (v.x == 5) cm.S.f64x2_add else cm.S.f64x2_sub);
+                } else {
+                    e.set(dst64);
+                    k64x2(e, if (v.x == 7) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000);
+                    e.get(dst64);
+                    e.vop(cm.S.f64x2_sub);
+                    if (v.x == 7) {
+                        k64x2(e, 0x3fe0_0000_0000_0000);
+                        e.vop(cm.S.f64x2_mul);
+                    }
+                }
+                e.set(dst64);
+            }
+            e.get(t1);
+            e.vop(cm.S.f32x4_demote_f64x2_zero);
+            e.tee(a_loc);
+            e.vop(cm.S.f64x2_promote_low_f32x4);
+            e.get(t1);
+            e.vop(cm.S.f64x2_ne);
+            if (isSc(v)) {
+                k128(e, ~@as(u64, 0), 0);
+                e.vop(v128_and);
+            }
+            e.vop(v128_any_true);
+            e.set(lw);
+            if (isSc(v)) {
+                e.get(a_loc);
+                k128(e, 0, 0);
+                shuffle(e, .{ 0, 1, 2, 3, 16, 17, 18, 19, 16, 17, 18, 19, 16, 17, 18, 19 });
+                e.set(r_loc);
+            } else {
+                e.get(t2);
+                e.vop(cm.S.f32x4_demote_f64x2_zero);
+                e.tee(b_loc);
+                e.vop(cm.S.f64x2_promote_low_f32x4);
+                e.get(t2);
+                e.vop(cm.S.f64x2_ne);
+                e.vop(v128_any_true);
+                e.get(lw);
+                e.op(W.i32_or);
+                e.set(lw);
+                e.get(a_loc);
+                e.get(b_loc);
+                shuffle(e, .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+                e.set(r_loc);
+            }
+        }
+        // Check r_loc lanes are zero or normal f16 (and not f64->f32->f16 midpoint if fused)
+        e.get(r_loc);
+        k32x4(e, 0x7fff_ffff);
+        e.vop(v128_and);
+        e.tee(t1); // abs32
+        k32x4(e, 0x3880_0000);
+        e.vop(cm.S.i32x4_sub);
+        k32x4(e, 0x0eff_f000);
+        e.vop(cm.S.i32x4_lt_u);
+        e.get(t1);
+        k32x4(e, 0);
+        e.vop(cm.S.i32x4_eq);
+        e.tee(t2); // z_mask
+        e.vop(v128_or);
+        if (fused) {
+            e.get(t1);
+            k32x4(e, 0x1fff);
+            e.vop(v128_and);
+            k32x4(e, 0x1000);
+            e.vop(cm.S.i32x4_ne);
+            e.vop(v128_and);
+        }
+        e.vop(cm.S.i32x4_all_true);
+        e.open(W.@"if", W.i32_t);
+        {
+            e.get(r_loc);
+            e.k32(16);
+            e.vop(cm.S.i32x4_shr_u);
+            k32x4(e, 0x8000);
+            e.vop(v128_and);
+            e.get(t1);
+            k32x4(e, 0x3800_0000);
+            e.vop(cm.S.i32x4_sub);
+            e.get(t1);
+            e.k32(13);
+            e.vop(cm.S.i32x4_shr_u);
+            k32x4(e, 1);
+            e.vop(v128_and);
+            k32x4(e, 0x0fff);
+            e.vop(cm.S.i32x4_add);
+            e.vop(cm.S.i32x4_add);
+            e.k32(13);
+            e.vop(cm.S.i32x4_shr_u);
+            e.get(t2);
+            e.vop(v128_andnot);
+            e.vop(v128_or);
+            k128(e, 0, 0);
+            if (isSc(v) or v.x == 9) {
+                shuffle(e, .{ 0, 1, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17 });
+            } else {
+                shuffle(e, .{ 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23 });
+            }
+            cm.setV(e, v.d);
+            if (v.x != 3 and v.x != 4) {
+                e.get(t1);
+                k32x4(e, 0x1fff);
+                e.vop(v128_and);
+                e.vop(v128_any_true);
+                e.get(lw);
+                e.op(W.i32_or);
+                orIxcV(e);
+            }
+            e.k32(1);
+        }
+        e.op(W.@"else");
+        e.k32(0);
+        e.close();
+    }
+    e.op(W.@"else");
+    e.k32(0);
+    e.close();
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
     vecFpSlow(e, v, at);
     e.close();
 }
@@ -6148,3 +6612,102 @@ test "a64 jit vec: SHA3 runs inline only while the CPU has it" {
         if (!on) try std.testing.expectEqual(@as(u128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210), m.regs.v[0]);
     };
 }
+
+
+test "a64 jit vec: FP16, FCVTN, FRSQRTS, FRSQRTE match runRef" {
+    const mach = @import("../machine.zig");
+    const run_mod = @import("../run.zig");
+    const words = [_]u32{
+        0x0e216820, // fcvtn v0.4h, v1.4s
+        0x4e216820, // fcvtn2 v0.8h, v1.4s
+        0x2ef8f820, // fneg v0.4h, v1.4h
+        0x0ef8f820, // fabs v0.4h, v1.4h
+        0x0e421420, // fadd v0.4h, v1.4h, v2.4h
+        0x0ec21420, // fsub v0.4h, v1.4h, v2.4h
+        0x2e421c20, // fmul v0.4h, v1.4h, v2.4h
+        0x0e420420, // fmaxnm v0.4h, v1.4h, v2.4h
+        0x0ec20420, // fminnm v0.4h, v1.4h, v2.4h
+        0x0e420c20, // fmla v0.4h, v1.4h, v2.4h
+        0x0ec20c20, // fmls v0.4h, v1.4h, v2.4h
+        0x0ec23c20, // frsqrts v0.4h, v1.4h, v2.4h
+        0x0e423c20, // frecps v0.4h, v1.4h, v2.4h
+        0x0f029020, // fmul v0.4h, v1.4h, v2.h[0]
+        0x0f021020, // fmla v0.4h, v1.4h, v2.h[0]
+        0x0f025020, // fmls v0.4h, v1.4h, v2.h[0]
+        0x5e30d820, // faddp h0, v1.2h
+        0x0ea2fc20, // frsqrts v0.2s, v1.2s, v2.2s
+        0x4ea2fc20, // frsqrts v0.4s, v1.4s, v2.4s
+        0x2ea1d820, // frsqrte v0.2s, v1.2s
+        0x2ef9d820, // frsqrte v0.4h, v1.4h
+        0x1ee22020, // fcmp h1, h2
+        0x1ee24c20, // fcsel h0, h1, h2, mi
+        0x1e23c020, // fcvt h0, s1
+        0x1ee20820, // fmul h0, h1, h2
+        0x1ee22820, // fadd h0, h1, h2
+        0x1ee23820, // fsub h0, h1, h2
+        0x1ee26820, // fmaxnm h0, h1, h2
+        0x1ee27820, // fminnm h0, h1, h2
+        0x1ef80020, // fcvtzs w0, h1
+        0x9ef80020, // fcvtzs x0, h1
+    };
+    const hvals = [_]u16{
+        0x0000, 0x8000, 0x3c00, 0xbc00, 0x4000, 0x3555, 0x3800, 0x0400,
+        0x7bff, 0x0001, 0x03ff, 0x7c00, 0xfc00, 0x7e00, 0x5123, 0xd456,
+    };
+    const fvals = [_]u32{
+        0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000,
+        0x3f80_1000, 0x3f80_3000, 0x3880_0000, 0x477f_e000,
+        0x477f_efff, 0x477f_f000, 0x3800_0000, 0x7f80_0000, 0x7fc0_0000,
+    };
+    var rng = std.Random.DefaultPrng.init(0x2026_1220);
+    const r = rng.random();
+    var m_jit = try mach.Machine.init(std.testing.allocator);
+    defer m_jit.deinit();
+    var m_ref = try mach.Machine.init(std.testing.allocator);
+    defer m_ref.deinit();
+    for (words) |w| {
+        m_jit.code(0x10000, &.{ w, mach.svc0 });
+        m_ref.code(0x10000, &.{ w, mach.svc0 });
+        m_jit.cpu.flushAll();
+        for (0..40) |case_i| {
+            var v0: u128 = 0;
+            var v1: u128 = 0;
+            var v2: u128 = 0;
+            if (w == 0x0e216820 or w == 0x4e216820 or w == 0x0ea2fc20 or w == 0x4ea2fc20 or w == 0x2ea1d820 or w == 0x1e23c020) {
+                for (0..4) |l| {
+                    const a: u128 = fvals[r.uintLessThan(usize, fvals.len)];
+                    const b: u128 = fvals[r.uintLessThan(usize, fvals.len)];
+                    v1 |= a << @intCast(l * 32);
+                    v2 |= b << @intCast(l * 32);
+                    v0 |= @as(u128, hvals[r.uintLessThan(usize, hvals.len)]) << @intCast(l * 16);
+                }
+            } else {
+                for (0..8) |l| {
+                    v0 |= @as(u128, hvals[r.uintLessThan(usize, hvals.len)]) << @intCast(l * 16);
+                    v1 |= @as(u128, hvals[r.uintLessThan(usize, hvals.len)]) << @intCast(l * 16);
+                    v2 |= @as(u128, hvals[r.uintLessThan(usize, hvals.len)]) << @intCast(l * 16);
+                }
+            }
+            const fc: u32 = if (case_i % 10 == 0) (1 << c.FPCR_RMODE_SHIFT) else if (case_i % 10 == 1) c.FPCR_AHP else 0;
+            const nz: u32 = if (case_i & 1 != 0) c.N else 0;
+            for ([_]*mach.Machine{ &m_jit, &m_ref }) |m| {
+                m.regs = std.mem.zeroes(c.Regs);
+                m.regs.pc = 0x10000;
+                m.regs.v[0] = v0;
+                m.regs.v[1] = v1;
+                m.regs.v[2] = v2;
+                m.regs.fpcr = fc;
+                m.regs.nzcv = nz;
+                m.cpu.budget = 100;
+            }
+            // Force JIT compile on first pass by running enough times or threshold=0 via kt
+            _ = run_mod.runRef(m_ref.cpu, &m_ref.regs);
+            _ = m_jit.run(100);
+            try std.testing.expectEqual(m_ref.regs.v[0], m_jit.regs.v[0]);
+            try std.testing.expectEqual(m_ref.regs.x[0], m_jit.regs.x[0]);
+            try std.testing.expectEqual(m_ref.regs.nzcv, m_jit.regs.nzcv);
+            try std.testing.expectEqual(m_ref.regs.fpsr, m_jit.regs.fpsr);
+        }
+    }
+}
+
