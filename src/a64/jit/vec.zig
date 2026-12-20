@@ -4202,7 +4202,7 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
     const r_loc = lq + 3;
     const t1 = lq + 4;
     const t2 = lq + 5;
-    const fused = (v.x >= 5 and v.x <= 8);
+    const fused = (v.x == 0 or v.x == 1 or (v.x >= 5 and v.x <= 8));
     get(e, v.n);
     e.set(r_loc);
     widenHalf4ToF32(e, r_loc, false, a_loc, t1, t2); // pushes ok_a
@@ -4234,16 +4234,29 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
     e.open(W.@"if", W.i32_t); // returns 1 if fast path succeeded, 0 -> vecFpSlow
     {
         if (v.x == 9) {
-            // FADDP: a_loc has [a0, a1, ?, ?]; shift a1 into lane 0, add, zero lanes 1..3
+            // FADDP: a_loc has [a0, a1, ?, ?]; compute a0 + a1 in f64x2 (exact for f16)
             e.get(a_loc);
-            e.get(a_loc);
-            shuffle(e, .{ 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7 });
-            e.vop(cm.S.f32x4_add);
+            e.vop(cm.S.f64x2_promote_low_f32x4);
+            e.set(t1);
+            e.get(t1);
+            e.get(t1);
+            shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+            e.vop(cm.S.f64x2_add);
+            e.set(t1); // lane 0 = exact f64(a0 + a1)
+            e.get(t1);
+            e.vop(cm.S.f32x4_demote_f64x2_zero);
             k128(e, 0, 0);
             shuffle(e, .{ 0, 1, 2, 3, 16, 17, 18, 19, 16, 17, 18, 19, 16, 17, 18, 19 });
             e.set(r_loc);
-            e.k32(0);
-            e.set(lw); // extra ixc = 0
+            // extra ixc = (f64_promote_low(r_loc)[0] != t1[0])
+            e.get(r_loc);
+            e.vop(cm.S.f64x2_promote_low_f32x4);
+            e.get(t1);
+            e.vop(cm.S.f64x2_ne);
+            k128(e, 0xffff_ffff_ffff_ffff, 0);
+            e.vop(v128_and);
+            e.vop(cm.S.v128_any_true);
+            e.set(lw);
         } else if (!fused) {
             e.get(a_loc);
             e.get(b_loc);
@@ -4274,25 +4287,29 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
                     shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
                 }
                 e.vop(cm.S.f64x2_promote_low_f32x4);
-                e.vop(cm.S.f64x2_mul);
-                if (v.x == 5 or v.x == 6) {
-                    e.set(dst64);
-                    e.get(d_loc);
-                    if (half_i == 1) {
-                        e.get(d_loc);
-                        shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
-                    }
-                    e.vop(cm.S.f64x2_promote_low_f32x4);
-                    e.get(dst64);
-                    e.vop(if (v.x == 5) cm.S.f64x2_add else cm.S.f64x2_sub);
+                if (v.x == 0 or v.x == 1) {
+                    e.vop(if (v.x == 0) cm.S.f64x2_add else cm.S.f64x2_sub);
                 } else {
-                    e.set(dst64);
-                    k64x2(e, if (v.x == 7) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000);
-                    e.get(dst64);
-                    e.vop(cm.S.f64x2_sub);
-                    if (v.x == 7) {
-                        k64x2(e, 0x3fe0_0000_0000_0000);
-                        e.vop(cm.S.f64x2_mul);
+                    e.vop(cm.S.f64x2_mul);
+                    if (v.x == 5 or v.x == 6) {
+                        e.set(dst64);
+                        e.get(d_loc);
+                        if (half_i == 1) {
+                            e.get(d_loc);
+                            shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+                        }
+                        e.vop(cm.S.f64x2_promote_low_f32x4);
+                        e.get(dst64);
+                        e.vop(if (v.x == 5) cm.S.f64x2_add else cm.S.f64x2_sub);
+                    } else {
+                        e.set(dst64);
+                        k64x2(e, if (v.x == 7) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000);
+                        e.get(dst64);
+                        e.vop(cm.S.f64x2_sub);
+                        if (v.x == 7) {
+                            k64x2(e, 0x3fe0_0000_0000_0000);
+                            e.vop(cm.S.f64x2_mul);
+                        }
                     }
                 }
                 e.set(dst64);

@@ -1107,24 +1107,57 @@ fn emitFp16Bin(e: *Emit, f: Fast, at: At) void {
     widenScalarHalf(e, f.m, b_loc, cm.l_t, cm.l_t + 1);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
-    e.get(a_loc);
-    e.op(W.i32_wrap);
-    e.op(0xbe);
-    e.get(b_loc);
-    e.op(W.i32_wrap);
-    e.op(0xbe);
-    switch (f.op) {
-        0 => e.op(0x94),
-        2 => e.op(0x92),
-        3 => e.op(0x93),
-        6 => e.op(0x97),
-        7 => e.op(0x96),
-        else => unreachable,
+    if (f.op == 2 or f.op == 3) {
+        // Compute FADD/FSUB in f64 (53-bit significand is exact for all normal f16 pairs)
+        e.get(a_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe); // f32.reinterpret_i32
+        e.op(0xbb); // f64.promote_f32
+        e.get(b_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+        e.op(0xbb); // f64.promote_f32
+        e.op(if (f.op == 2) 0xa0 else 0xa1); // f64.add / f64.sub
+        e.op(0xbd); // i64.reinterpret_f64
+        e.set(cm.l_t); // exact f64 bits
+        e.get(cm.l_t);
+        e.op(0xbf); // f64.reinterpret_i64
+        e.op(0xb6); // f32.demote_f64
+        e.op(0xbc); // i32.reinterpret_f32
+        e.op(0xad); // i64.extend_i32_u
+        e.set(r_loc);
+        // Check if f32 demotion lost bits (e.g., |exp(a)-exp(b)| >= 24)
+        e.get(r_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+        e.op(0xbb); // f64.promote_f32
+        e.get(cm.l_t);
+        e.op(0xbf); // f64.reinterpret_i64
+        e.op(0x62); // f64.ne -> i32 (1 if f32 lost bits)
+        e.open(W.@"if", W.void_t);
+        // Midpoint/exactness guard: if demotion lost bits, fall back to fpSlow (rare, guarantees exact IXC + no double rounding)
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        narrowScalarHalfOrSlow(e, f, at, r_loc, false, true);
+        e.close();
+    } else {
+        e.get(a_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+        e.get(b_loc);
+        e.op(W.i32_wrap);
+        e.op(0xbe);
+        switch (f.op) {
+            0 => e.op(0x94),
+            6 => e.op(0x97),
+            7 => e.op(0x96),
+            else => unreachable,
+        }
+        e.op(0xbc);
+        e.op(0xad);
+        e.set(r_loc);
+        narrowScalarHalfOrSlow(e, f, at, r_loc, false, f.op != 6 and f.op != 7);
     }
-    e.op(0xbc);
-    e.op(0xad);
-    e.set(r_loc);
-    narrowScalarHalfOrSlow(e, f, at, r_loc, false, f.op != 6 and f.op != 7);
     e.op(W.@"else");
     fpSlow(e, f, at);
     e.close();
