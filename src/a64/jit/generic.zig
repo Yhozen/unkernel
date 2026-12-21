@@ -54,6 +54,8 @@ pub const Kind = enum(u8) {
     mrs_nzcv,
     /// Xt = the constant k (MRS DCZID_EL0, CTR_EL0, CNTFRQ_EL0)
     mrs_k,
+    /// XPACI (h 0) / XPACD (h 1): strip PAC bits from Xd (keys off)
+    xpac,
     /// NZCV = compare of Sn/Dn with Sm/Dm or +0 (FCMP, FCMPE)
     fcmp,
     /// FCCMP/FCCMPE: compare when condition k holds, otherwise install NZCV from d.
@@ -166,6 +168,10 @@ pub fn decode(raw: u32) ?Fast {
         0xd53b_4200 => return .{ .kind = .mrs_nzcv, .d = d },
         0xd53b_00e0 => return .{ .kind = .mrs_k, .d = d, .k = branch.dczid },
         else => {},
+    }
+    // XPACI (opc 16) / XPACD (opc 17), rn = 31 (FEAT_PAuth, keys off)
+    if (raw & 0xffff_fbe0 == 0xdac1_43e0) {
+        return .{ .kind = .xpac, .d = d, .h = @intFromBool(raw & (1 << 10) != 0) };
     }
     // AdvSIMD modified immediate: MOVI, MVNI (not ORR/BIC, not FMOV half)
     if (raw & 0x9ff8_0c00 == 0x0f00_0400) {
@@ -339,6 +345,7 @@ pub fn usage(f: Fast) Use {
         .logic => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
         .dup => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
         .mrs_fp, .mrs_k => cm.wr(xs(f.d)),
+        .xpac => cm.rd(xs(f.d)).with(cm.wr(xs(f.d))),
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
         .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
@@ -492,6 +499,23 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         },
         .mrs_k => {
             e.k64(f.k);
+            cm.set(e, xs(f.d));
+        },
+        .xpac => {
+            // Strip PAC bits (63..48 for XPACI, 55..48 for XPACD) by sign-extending bit 55.
+            const hi: u64 = if (f.h == 0) 0xffff_0000_0000_0000 else 0x00ff_0000_0000_0000;
+            cm.get(e, xs(f.d));
+            e.tee(cm.l_va);
+            e.k64(~hi);
+            e.op(W.i64_and);
+            e.get(cm.l_va);
+            e.k64(8);
+            e.op(W.i64_shl);
+            e.k64(63);
+            e.op(W.i64_shr_s);
+            e.k64(hi);
+            e.op(W.i64_and);
+            e.op(W.i64_or);
             cm.set(e, xs(f.d));
         },
         .fcmp, .fccmp => {

@@ -320,11 +320,23 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, zva);
             if (e.mem32) e.op(W.i64_ext_u);
             e.set(l_host);
-            var off: u64 = 0;
-            while (off < zva) : (off += 8) {
-                host(e);
-                e.k64(0);
-                e.mem(W.i64_store, 3, off);
+            if (e.simd) {
+                var off: u32 = 0;
+                while (off < zva) : (off += 16) {
+                    host(e);
+                    e.vop(cm.S.v128_const);
+                    for (0..16) |_| e.op(0);
+                    e.vop(cm.S.v128_store);
+                    e.uleb(0);
+                    e.uleb(off);
+                }
+            } else {
+                var off: u64 = 0;
+                while (off < zva) : (off += 8) {
+                    host(e);
+                    e.k64(0);
+                    e.mem(W.i64_store, 3, off);
+                }
             }
         },
         .ldar => {

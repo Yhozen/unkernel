@@ -607,7 +607,7 @@ fn genGeneric(r: std.Random, out: []u32, pc: u64) usize {
             i += 1;
         },
         1 => { // b.cond over one word after
-            out[i] = 0x5400_0040 | r.uintLessThan(u32, 14);
+            out[i] = 0x5400_0040 | r.uintLessThan(u32, 15);
             out[i + 1] = kt.movi(r);
             i += 2;
         },
@@ -658,6 +658,7 @@ fn genFast(r: std.Random, out: []u32, pc: u64) usize {
             2 => 0xd53b_4200,
             else => 0xd53b_00e0,
         }) | d,
+        13 => 0xdac1_43e0 | (r.uintLessThan(u32, 2) << 10) | d, // XPACI / XPACD
         else => 0xd51b_4400 | n, // msr fpcr, xN
     };
     var i: usize = 1;
