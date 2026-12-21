@@ -56,6 +56,8 @@ pub const Kind = enum(u8) {
     mrs_k,
     /// XPACI (h 0) / XPACD (h 1): strip PAC bits from Xd (keys off)
     xpac,
+    /// LDP/LDNP S/D (q: 1=D 0=S; d=Rt, m=Rt2, n=Rn|SP; h bit0=wb bit1=pre; k=off)
+    ldp_sd,
     /// NZCV = compare of Sn/Dn with Sm/Dm or +0 (FCMP, FCMPE)
     fcmp,
     /// FCCMP/FCCMPE: compare when condition k holds, otherwise install NZCV from d.
@@ -172,6 +174,24 @@ pub fn decode(raw: u32) ?Fast {
     // XPACI (opc 16) / XPACD (opc 17), rn = 31 (FEAT_PAuth, keys off)
     if (raw & 0xffff_fbe0 == 0xdac1_43e0) {
         return .{ .kind = .xpac, .d = d, .h = @intFromBool(raw & (1 << 10) != 0) };
+    }
+    // LDP / LDNP S (opc=0) / D (opc=1): V=1, L=1, idx in 0..3
+    if (raw & 0xbe40_0000 == 0x2c40_0000) {
+        const is_d = (raw & (1 << 30)) != 0;
+        const idx = bits(raw, 25, 23);
+        const wb: u8 = @intFromBool(idx == 1 or idx == 3);
+        const pre: u8 = @intFromBool(idx != 1);
+        const scale: u6 = if (is_d) 3 else 2;
+        const off = c.sextN(bits(raw, 21, 15), 7) << scale;
+        return .{
+            .kind = .ldp_sd,
+            .d = d,
+            .n = n,
+            .m = @intCast(bits(raw, 14, 10)),
+            .h = wb | (pre << 1),
+            .q = is_d,
+            .k = off,
+        };
     }
     // AdvSIMD modified immediate: MOVI, MVNI (not ORR/BIC, not FMOV half)
     if (raw & 0x9ff8_0c00 == 0x0f00_0400) {
@@ -332,6 +352,9 @@ fn decodeFp(raw: u32, d: u8, n: u8, m: u8) ?Fast {
 fn xs(r: u8) u8 {
     return if (r == 31) ops.zr else r;
 }
+fn xsp(r: u8) u8 {
+    return if (r == 31) ops.sp else r;
+}
 fn vlo(r: u8) u8 {
     return ops.v0_slot + 2 * r;
 }
@@ -346,6 +369,11 @@ pub fn usage(f: Fast) Use {
         .dup => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
         .mrs_fp, .mrs_k => cm.wr(xs(f.d)),
         .xpac => cm.rd(xs(f.d)).with(cm.wr(xs(f.d))),
+        .ldp_sd => blk: {
+            const base = xsp(f.n);
+            const u = cm.rd(base).with(cm.wr(vlo(f.d))).with(cm.wr(vlo(f.m)));
+            break :blk if (f.h & 1 != 0) u.with(cm.wr(base)) else u;
+        },
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
         .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
@@ -500,6 +528,59 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         .mrs_k => {
             e.k64(f.k);
             cm.set(e, xs(f.d));
+        },
+        .ldp_sd => {
+            const base = xsp(f.n);
+            const is_d = f.q;
+            const elem: u32 = if (is_d) 8 else 4;
+            const wb = f.h & 1 != 0;
+            const pre = f.h & 2 != 0;
+            cm.get(e, base);
+            if (pre and f.k != 0) {
+                e.k64(f.k);
+                e.op(W.i64_add);
+            }
+            e.set(cm.l_va);
+            // Checks TLB + page boundary for the full 2*elem pair before mutating any reg.
+            e.tlbCheck(at.k, at.pc, jc.tlb_r_off, @as(u64, elem) * 2);
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.set(cm.l_mem);
+            if (e.simd) {
+                const vop: u16 = if (is_d) cm.S.v128_load64_zero else cm.S.v128_load32_zero;
+                // Rt, then Rt2: Rt2 wins when Rt == Rt2.
+                e.get(cm.l_mem);
+                e.addr();
+                e.vop(vop);
+                e.uleb(0);
+                e.uleb(0);
+                cm.setV(e, f.d);
+                e.get(cm.l_mem);
+                e.addr();
+                e.vop(vop);
+                e.uleb(0);
+                e.uleb(elem);
+                cm.setV(e, f.m);
+            } else {
+                const lop: u8 = if (is_d) W.i64_load else W.i64_load32_u;
+                e.get(cm.l_mem);
+                e.addr();
+                e.mem(lop, 0, 0);
+                cm.set(e, vlo(f.d));
+                e.k64(0);
+                cm.set(e, vlo(f.d) + 1);
+                e.get(cm.l_mem);
+                e.addr();
+                e.mem(lop, 0, elem);
+                cm.set(e, vlo(f.m));
+                e.k64(0);
+                cm.set(e, vlo(f.m) + 1);
+            }
+            if (wb) {
+                cm.get(e, base);
+                e.k64(f.k);
+                e.op(W.i64_add);
+                cm.set(e, base);
+            }
         },
         .xpac => {
             // Strip PAC bits (63..48 for XPACI, 55..48 for XPACD) by sign-extending bit 55.
