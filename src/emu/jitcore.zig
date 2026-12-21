@@ -287,6 +287,7 @@ pub const State = if (enabled) extern struct {
     /// CRC tables the compiled CRC32/CRC32C ops read cpu-relative
     /// (`CrcTab`; A64's CRC32B/H/W/X, CRC32CB/CH/CW/CX).
     crc: CrcTab,
+    rsqrt: [256]u8,
     buf: [buf_size]u8,
 } else extern struct {};
 
@@ -495,6 +496,20 @@ pub fn init(cpu: *Cpu) void {
             ct.t[p][k][b] = ct.t[p][0][v & 0xff] ^ (v >> 8);
         };
     }
+    const rsqrt_lut = comptime blk: {
+        @setEvalBranchQuota(500000);
+        var lut: [256]u8 = undefined;
+        for (0..256) |i| {
+            const a: u32 = if (i < 128) (256 | (@as(u32, @intCast(i)) << 1)) else @intCast(i);
+            const x: u64 = if (a < 256) a * 2 + 1 else (((a >> 1) << 1) + 1) * 2;
+            var b: u64 = 512;
+            while (x * (b + 1) * (b + 1) < (1 << 28)) b += 1;
+            lut[i] = @intCast(((b + 1) / 2) & 0xff);
+        }
+        break :blk lut;
+    };
+    const rt: *volatile [256]u8 = &st.rsqrt;
+    for (0..256) |i| rt[i] = rsqrt_lut[i];
 }
 
 /// Initial JIT state of a newly decoded block.

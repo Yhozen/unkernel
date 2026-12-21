@@ -836,7 +836,7 @@ fn miscH(raw: u32, sc: bool) ?V {
     }
     if (k == 0b1_1_11101) { // FRSQRTE H
         var v = regs3(raw, .fp_rsqrte);
-        if (sc) v.q = false;
+        if (sc) { v.q = false; v.sh = 1; }
         v.imm = raw;
         v.size = 1;
         return v;
@@ -2314,7 +2314,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
         .fp_across => emitFpAcross(e, v, at),
         .fp_h_un => emitFpHalfUn(e, v),
         .fp_h_bin => emitFpHalfBin(e, v, at),
-        .fp_rsqrte => vecFpSlow(e, v, at),
+        .fp_rsqrte => emitFpRsqrte(e, v, at),
         .qaddsub => emitQaddsub(e, v),
         .qdmulh => emitQdmulh(e, v),
         .qabsneg => emitQabsneg(e, v),
@@ -3024,6 +3024,21 @@ fn isZeroMask(e: *Emit, l: u32, dbl: bool) void {
     e.vop(if (dbl) cm.S.i64x2_eq else cm.S.i32x4_eq);
 }
 
+fn isInfMask(e: *Emit, l: u32, dbl: bool) void {
+    e.get(l);
+    if (dbl) {
+        k64x2(e, 0x7fff_ffff_ffff_ffff);
+        e.vop(v128_and);
+        k64x2(e, 0x7ff0_0000_0000_0000);
+        e.vop(cm.S.i64x2_eq);
+    } else {
+        k32x4(e, 0x7fff_ffff);
+        e.vop(v128_and);
+        k32x4(e, 0x7f80_0000);
+        e.vop(cm.S.i32x4_eq);
+    }
+}
+
 fn emitFpSingle(e: *Emit, v: V, at: At) void {
     if (v.k == .fp_mla) emitFpMla(e, v, at) else emitFpBin(e, v, at);
 }
@@ -3130,6 +3145,20 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
             e.vop(if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul);
         }
         e.set(r_loc);
+        if (half) {
+            // FRSQRTS(+/-0, +/-Inf) = 1.5 with no FPSR flags
+            if (dbl) k64x2(e, 0x3ff8_0000_0000_0000) else k32x4(e, 0x3fc0_0000);
+            e.get(r_loc);
+            isZeroMask(e, a_loc, dbl);
+            isInfMask(e, b_loc, dbl);
+            e.vop(v128_and);
+            isInfMask(e, a_loc, dbl);
+            isZeroMask(e, b_loc, dbl);
+            e.vop(v128_and);
+            e.vop(v128_or);
+            e.vop(v128_bitselect);
+            e.set(r_loc);
+        }
         inRangeMask(e, r_loc, dbl);
     } else {
         vop(e, v.code);
@@ -3139,6 +3168,13 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
         if (v.x == 2) {
             isZeroMask(e, a_loc, dbl);
             isZeroMask(e, b_loc, dbl);
+            e.vop(v128_or);
+            e.vop(v128_and);
+            e.vop(v128_or);
+            // FMUL(+/-Inf, finite_nonzero or +/-Inf) = +/-Inf with no FPSR flags
+            isInfMask(e, r_loc, dbl);
+            isInfMask(e, a_loc, dbl);
+            isInfMask(e, b_loc, dbl);
             e.vop(v128_or);
             e.vop(v128_and);
         } else if (v.x == 3) {
@@ -4140,6 +4176,119 @@ fn emitFpCvtnHalf(e: *Emit, v: V, at: At) void {
     e.close();
 }
 
+const rsqrt_off: u64 = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit") + @offsetOf(jc.State, "rsqrt");
+
+/// FRSQRTE (.4H/.8H, .2S/.4S, scalar H/S): inline fast path for positive normal
+/// and +/-0.0 lanes via the 256-byte cpu-relative rsqrt LUT; falls back to
+/// vecFpSlow for .2D/scalar D or any negative/subnormal/Inf/NaN lane.
+fn emitFpRsqrte(e: *Emit, v: V, at: At) void {
+    if (v.size == 3) return vecFpSlow(e, v, at);
+    const is_h = v.size == 1;
+    const lanes: u8 = if (isSc(v)) 1 else if (is_h) (if (v.q) 8 else 4) else (if (v.q) 4 else 2);
+    get(e, v.n);
+    e.set(lq);
+    if (is_h) {
+        e.get(lq);
+        k32x4(e, 0x0400_0400);
+        e.vop(op_sub[1]);
+        k32x4(e, 0x7800_7800);
+        e.vop(0x30);
+        e.get(lq);
+        k32x4(e, 0x7fff_7fff);
+        e.vop(v128_and);
+        k128(e, 0, 0);
+        e.vop(op_eq[1]);
+        e.vop(v128_or);
+        if (lanes == 1) {
+            k128(e, 0xffff_ffff_ffff_0000, ~@as(u64, 0));
+            e.vop(v128_or);
+        } else if (lanes == 4) {
+            k128(e, 0, ~@as(u64, 0));
+            e.vop(v128_or);
+        }
+        e.vop(0x83);
+    } else {
+        e.get(lq);
+        k32x4(e, 0x0080_0000);
+        e.vop(cm.S.i32x4_sub);
+        k32x4(e, 0x7f00_0000);
+        e.vop(cm.S.i32x4_lt_u);
+        e.get(lq);
+        k32x4(e, 0x7fff_ffff);
+        e.vop(v128_and);
+        k128(e, 0, 0);
+        e.vop(cm.S.i32x4_eq);
+        e.vop(v128_or);
+        if (lanes == 1) {
+            k128(e, 0xffff_ffff_0000_0000, ~@as(u64, 0));
+            e.vop(v128_or);
+        } else if (lanes == 2) {
+            k128(e, 0, ~@as(u64, 0));
+            e.vop(v128_or);
+        }
+        e.vop(cm.S.i32x4_all_true);
+    }
+    e.open(W.@"if", W.void_t);
+    e.k32(0);
+    e.set(lw); // any_zero flag for FPSR.DZC
+    k128(e, 0, 0);
+    for (0..lanes) |i| {
+        const li: u8 = @intCast(i);
+        e.get(lq);
+        e.vlane(if (is_h) i16x8_extract_u else cm.S.i32x4_extract_lane, li);
+        e.tee(lw + 1); // u
+        e.k32(if (is_h) 0x7fff else 0x7fff_ffff);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.i32_t);
+        e.k32(1);
+        e.set(lw);
+        e.get(lw + 1);
+        e.k32(if (is_h) 0x7c00 else 0x7f80_0000);
+        e.op(W.i32_or);
+        e.op(W.@"else");
+        e.k32(if (is_h) 44 else 380);
+        e.get(lw + 1);
+        e.k32(if (is_h) 10 else 23);
+        e.op(W.i32_shr_u);
+        e.op(W.i32_sub);
+        e.k32(1);
+        e.op(W.i32_shr_u);
+        e.k32(if (is_h) 10 else 23);
+        e.op(W.i32_shl);
+        e.get(jc.l_cpu);
+        e.get(lw + 1);
+        e.k32(if (is_h) 3 else 16);
+        e.op(W.i32_shr_u);
+        e.k32(0xff);
+        e.op(W.i32_and);
+        e.op(W.i64_ext_u);
+        e.op(W.i64_add);
+        e.addr();
+        e.mem(0x2d, 0, rsqrt_off);
+        e.k32(if (is_h) 2 else 15);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        e.close();
+        e.vlane(if (is_h) i16x8_replace else cm.S.i32x4_replace_lane, li);
+    }
+    cm.setV(e, v.d);
+    e.get(lw);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_x);
+    e.addr();
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpsr_off);
+    e.k32(@bitCast(c.FPSR_DZC));
+    e.op(W.i32_or);
+    e.mem(W.i32_store, 2, fpsr_off);
+    e.close();
+    e.op(W.@"else");
+    vecFpSlow(e, v, at);
+    e.close();
+}
+
 /// FABS (x=0) and FNEG (x=1) on .4H/.8H: pure bit ops, never fault or set FPSR.
 fn emitFpHalfUn(e: *Emit, v: V) void {
     get(e, v.n);
@@ -4156,7 +4305,7 @@ fn emitFpHalfUn(e: *Emit, v: V) void {
 /// Widen 4x f16 from the low (or high) half of src_v into dst_f32, leaving
 /// an i32x4 mask of valid (zero or normal f16) lanes on the stack.
 /// Clobbers tmp1, tmp2.
-fn widenHalf4ToF32(e: *Emit, src_v: u32, high: bool, dst_f32: u32, tmp1: u32, tmp2: u32) void {
+fn widenHalf4ToF32(e: *Emit, src_v: u32, high: bool, allow_inf: bool, dst_f32: u32, tmp1: u32, tmp2: u32) void {
     e.get(src_v);
     e.vop(if (high) cm.S.i32x4_extend_high_i16x8_u else cm.S.i32x4_extend_low_i16x8_u);
     e.tee(tmp1);
@@ -4171,13 +4320,20 @@ fn widenHalf4ToF32(e: *Emit, src_v: u32, high: bool, dst_f32: u32, tmp1: u32, tm
     k32x4(e, 0);
     e.vop(cm.S.i32x4_eq);
     e.tee(dst_f32); // temporary z_mask
-    e.vop(v128_or); // leaves ok_mask on stack
+    e.vop(v128_or);
+    if (allow_inf) {
+        e.get(tmp2);
+        k32x4(e, 0x7c00);
+        e.vop(cm.S.i32x4_eq);
+        e.vop(v128_or);
+    }
     // f32 = sign32 | ((m + ((127-15)<<10)) << 13) & ~z_mask
     e.get(tmp1);
     e.get(tmp2);
     e.vop(v128_xor);
     e.k32(16);
     e.vop(cm.S.i32x4_shl);
+    e.tee(tmp1); // sign32
     e.get(tmp2);
     k32x4(e, (127 - 15) << 10);
     e.vop(cm.S.i32x4_add);
@@ -4186,6 +4342,17 @@ fn widenHalf4ToF32(e: *Emit, src_v: u32, high: bool, dst_f32: u32, tmp1: u32, tm
     e.get(dst_f32);
     e.vop(v128_andnot);
     e.vop(v128_or);
+    if (allow_inf) {
+        e.set(dst_f32);
+        e.get(tmp1);
+        k32x4(e, 0x7f80_0000);
+        e.vop(v128_or);
+        e.get(dst_f32);
+        e.get(tmp2);
+        k32x4(e, 0x7c00);
+        e.vop(cm.S.i32x4_eq);
+        e.vop(v128_bitselect);
+    }
     e.set(dst_f32);
 }
 
@@ -4203,9 +4370,10 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
     const t1 = lq + 4;
     const t2 = lq + 5;
     const fused = (v.x == 0 or v.x == 1 or (v.x >= 5 and v.x <= 8));
+    const allow_inf = (v.x == 2 or v.x == 7);
     get(e, v.n);
     e.set(r_loc);
-    widenHalf4ToF32(e, r_loc, false, a_loc, t1, t2); // pushes ok_a
+    widenHalf4ToF32(e, r_loc, false, allow_inf, a_loc, t1, t2); // pushes ok_a
     if (v.x == 9) {
         // Scalar FADDP Hd, Vn.2H: lane 0 = a[0] + a[1]; mask lanes 2..3 as valid
         k128(e, 0, ~@as(u64, 0));
@@ -4214,12 +4382,12 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
     } else {
         getM(e, v);
         e.set(r_loc);
-        widenHalf4ToF32(e, r_loc, false, b_loc, t1, t2); // pushes ok_b
+        widenHalf4ToF32(e, r_loc, false, allow_inf, b_loc, t1, t2); // pushes ok_b
         e.vop(v128_and);
         if (v.x == 5 or v.x == 6) {
             get(e, v.d);
             e.set(r_loc);
-            widenHalf4ToF32(e, r_loc, false, d_loc, t1, t2); // pushes ok_d
+            widenHalf4ToF32(e, r_loc, false, false, d_loc, t1, t2); // pushes ok_d
             e.vop(v128_and);
         }
         if (isSc(v)) {
@@ -4310,6 +4478,26 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
                         if (v.x == 7) {
                             k64x2(e, 0x3fe0_0000_0000_0000);
                             e.vop(cm.S.f64x2_mul);
+                            // FRSQRTS(+/-0, +/-Inf) = 1.5 with no FPSR flags
+                            e.set(dst64);
+                            k64x2(e, 0x3ff8_0000_0000_0000);
+                            e.get(dst64);
+                            e.get(a_loc);
+                            if (half_i == 1) { e.get(a_loc); shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 }); }
+                            e.vop(cm.S.f64x2_promote_low_f32x4);
+                            e.set(d_loc);
+                            e.get(b_loc);
+                            if (half_i == 1) { e.get(b_loc); shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 }); }
+                            e.vop(cm.S.f64x2_promote_low_f32x4);
+                            e.set(r_loc);
+                            isZeroMask(e, d_loc, true);
+                            isInfMask(e, r_loc, true);
+                            e.vop(v128_and);
+                            isInfMask(e, d_loc, true);
+                            isZeroMask(e, r_loc, true);
+                            e.vop(v128_and);
+                            e.vop(v128_or);
+                            e.vop(v128_bitselect);
                         }
                     }
                 }
@@ -4363,6 +4551,15 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
         e.vop(cm.S.i32x4_eq);
         e.tee(t2); // z_mask
         e.vop(v128_or);
+        if (v.x == 2) {
+            isInfMask(e, r_loc, false);
+            isInfMask(e, a_loc, false);
+            isInfMask(e, b_loc, false);
+            e.vop(v128_or);
+            e.vop(v128_and);
+            e.tee(d_loc); // inf_ok_mask
+            e.vop(v128_or);
+        }
         if (fused) {
             e.get(t1);
             k32x4(e, 0x1fff);
@@ -4395,6 +4592,19 @@ fn emitFpHalfBin(e: *Emit, v: V, at: At) void {
             e.get(t2);
             e.vop(v128_andnot);
             e.vop(v128_or);
+            if (v.x == 2) {
+                e.set(a_loc);
+                e.get(r_loc);
+                e.k32(16);
+                e.vop(cm.S.i32x4_shr_u);
+                k32x4(e, 0x8000);
+                e.vop(v128_and);
+                k32x4(e, 0x7c00);
+                e.vop(v128_or);
+                e.get(a_loc);
+                e.get(d_loc);
+                e.vop(v128_bitselect);
+            }
             k128(e, 0, 0);
             if (isSc(v) or v.x == 9) {
                 shuffle(e, .{ 0, 1, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17, 16, 17 });
@@ -6656,7 +6866,13 @@ test "a64 jit vec: FP16, FCVTN, FRSQRTS, FRSQRTE match runRef" {
         0x0ea2fc20, // frsqrts v0.2s, v1.2s, v2.2s
         0x4ea2fc20, // frsqrts v0.4s, v1.4s, v2.4s
         0x2ea1d820, // frsqrte v0.2s, v1.2s
+        0x6ea1d820, // frsqrte v0.4s, v1.4s
+        0x7ea1d820, // frsqrte s0, s1
         0x2ef9d820, // frsqrte v0.4h, v1.4h
+        0x6ef9d820, // frsqrte v0.8h, v1.8h
+        0x7ef9d820, // frsqrte h0, h1
+        0x2e22dc20, // fmul v0.2s, v1.2s, v2.2s
+        0x6e22dc20, // fmul v0.4s, v1.4s, v2.4s
         0x1ee22020, // fcmp h1, h2
         0x1ee24c20, // fcsel h0, h1, h2, mi
         0x1e23c020, // fcvt h0, s1
